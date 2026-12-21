@@ -83,6 +83,78 @@ def future_result_once(fut: Any, timeout_s: float) -> Any:
     return result_fn()
 
 
+def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) -> None:
+    """
+    Synchronously abort pending requests and close a `FiretitanSamplingClient` (or test double)
+    BEFORE deleting the owning training session (closes Astra Pass 4 cleanup race!).
+
+    `FiretitanSamplingClient.close()` defaults to `drain_timeout_s > 0`, which spawns a
+    background drain thread and returns immediately with pending requests still alive.
+    Passing `drain_timeout_s=0.0` triggers synchronous `_shutdown_loop()`, cancelling every
+    pending task and closing the underlying HTTP client before returning.
+    """
+    if sampler is None:
+        return
+    # Copy pending futures under `_pending_lock`, then cancel OUTSIDE the lock because
+    # `pfut.cancel()` synchronously invokes `_discard_pending`, which reacquires non-reentrant `_pending_lock`!
+    pending_lock = getattr(sampler, "_pending_lock", None)
+    pending_set = getattr(sampler, "_pending", None)
+    pending_copy: list[Any] = []
+    if pending_lock is not None and pending_set is not None:
+        try:
+            with pending_lock:
+                pending_copy = list(pending_set)
+        except Exception:
+            pending_copy = []
+    for pfut in pending_copy:
+        try:
+            pfut.cancel()
+        except Exception:
+            pass
+
+    close_fn = getattr(sampler, "close", None)
+    if callable(close_fn):
+        accepts_drain = False
+        try:
+            sig = inspect.signature(close_fn)
+            params = sig.parameters
+            accepts_drain = "drain_timeout_s" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_drain = False
+        if accepts_drain:
+            close_fn(drain_timeout_s=0.0)
+        else:
+            close_fn()
+
+    # Wait for any background SDK loop/drain thread to terminate before returning.
+    for attr in ("_drain_thread", "_loop_thread"):
+        th = getattr(sampler, attr, None)
+        if th is not None and getattr(th, "is_alive", lambda: False)():
+            th.join(timeout=max(0.05, join_timeout_s))
+
+
+def sampler_has_pending_work(sampler: Any) -> bool:
+    """Return True if a FiretitanSamplingClient still has unfinished pending futures or live drain threads."""
+    if sampler is None:
+        return False
+    pending_lock = getattr(sampler, "_pending_lock", None)
+    pending_set = getattr(sampler, "_pending", None)
+    if pending_lock is not None and pending_set is not None:
+        try:
+            with pending_lock:
+                if any(not getattr(f, "done", lambda: True)() for f in pending_set):
+                    return True
+        except Exception:
+            return True
+    for attr in ("_drain_thread", "_loop_thread"):
+        th = getattr(sampler, attr, None)
+        if th is not None and getattr(th, "is_alive", lambda: False)():
+            return True
+    return False
+
+
 class BillingGuardError(RuntimeError):
     """Fail-closed exception raised whenever an action would risk unintended paid Fireworks billing."""
 
@@ -197,9 +269,30 @@ def _matches_free_tier_value(val: Any) -> bool:
     return str(val or "").strip().upper() in ("FREE", "TRAINING_TIER_FREE")
 
 
-def _matches_run_identity(raw: Any, expected_run_id: str) -> bool:
+def _collect_populated(obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+    """Collect EVERY populated alias value without short-circuiting so contradictory camelCase/snake_case keys cannot hide."""
+    vals: list[str] = []
+    for k in keys:
+        if k in obj and obj[k] is not None:
+            s = str(obj[k]).strip()
+            if s:
+                vals.append(s)
+    return vals
+
+
+def _matches_run_identity(raw: Any, expected_run_id: str, *, account_id: str) -> bool:
+    """
+    Match ONLY bare `expected_run_id` OR an account-scoped resource path belonging strictly
+    to `accounts/<account_id>/.../<expected_run_id>` (rejects cross-account full run names — Astra Pass 4 C1!).
+    """
     s = str(raw or "").strip()
-    return s == expected_run_id or s.endswith(f"/{expected_run_id}")
+    if not s:
+        return False
+    if "/" not in s:
+        return s == expected_run_id
+    if ".." in s.split("/"):
+        return False
+    return s.startswith(f"accounts/{account_id}/") and s.endswith(f"/{expected_run_id}")
 
 
 def build_active_free_session_probe(
@@ -215,17 +308,7 @@ def build_active_free_session_probe(
 ) -> Callable[[], bool]:
     """
     Shared, strictly fail-closed active-free-session admission probe used by BOTH
-    Gate 2 and Gate 3 (closes Astra CRITICAL C1 completely).
-
-    Requires AFFIRMATIVE evidence of:
-      1. Unchanged free-only config and environment (`assert_fail_closed_billing`).
-      2. Matching `tc.run_id`, `tc.session_id` (8-hex), and `service.training_session_name`.
-      3. Affirmative local SDK serverless run ownership (`service._owns_serverless_run(run_id) is True`).
-      4. Affirmative SDK free-tier flag (`tc._queue_state_logger.free_tier is True`).
-      5. Live control-plane session lookup returning READY/ACTIVE/RUNNING for exact `session_name`,
-         with zero contradictory `trainingTier`, `baseModel`, or `runId` fields.
-      6. When `fw.get_training_run` is available, matching run identity, ACTIVE/RUNNING/READY state,
-         FREE tier, and non-contradictory `baseModel`.
+    Gate 2 and Gate 3 (closes Astra CRITICAL C1 completely, including Pass 4 dual-alias & cross-account checks).
     """
 
     def _call(fn: Callable[[], Any], label: str) -> Any:
@@ -264,16 +347,16 @@ def build_active_free_session_probe(
         if state not in ("READY", "ACTIVE", "RUNNING"):
             return False
 
-        # Reject any contradictory metadata present on the session object.
-        sess_tier = sess_obj.get("trainingTier") or sess_obj.get("training_tier")
-        if sess_tier is not None and str(sess_tier).strip() and not _matches_free_tier_value(sess_tier):
-            return False
-        sess_model = sess_obj.get("baseModel") or sess_obj.get("base_model")
-        if sess_model is not None and str(sess_model).strip() and str(sess_model).strip() != cfg.base_model:
-            return False
-        sess_rid = sess_obj.get("runId") or sess_obj.get("run_id")
-        if sess_rid is not None and str(sess_rid).strip() and not _matches_run_identity(sess_rid, run_id):
-            return False
+        # Reject ANY contradictory metadata across ALL populated camelCase + snake_case aliases!
+        for tier_val in _collect_populated(sess_obj, ("trainingTier", "training_tier")):
+            if not _matches_free_tier_value(tier_val):
+                return False
+        for model_val in _collect_populated(sess_obj, ("baseModel", "base_model")):
+            if model_val != cfg.base_model:
+                return False
+        for rid_val in _collect_populated(sess_obj, ("runId", "run_id")):
+            if not _matches_run_identity(rid_val, run_id, account_id=cfg.account_id):
+                return False
 
         # Run-level reconciliation when exposed by the client.
         get_run = getattr(fw, "get_training_run", None)
@@ -281,22 +364,20 @@ def build_active_free_session_probe(
             run_obj = _call(lambda: get_run(run_id), "get_training_run")
             if not isinstance(run_obj, dict):
                 return False
-            id_fields = [
-                run_obj.get(k)
-                for k in ("name", "runId", "run_id", "id")
-                if run_obj.get(k) is not None and str(run_obj.get(k)).strip()
-            ]
-            if not id_fields or not all(_matches_run_identity(v, run_id) for v in id_fields):
+            id_fields = _collect_populated(run_obj, ("name", "runId", "run_id", "id"))
+            if not id_fields or not all(
+                _matches_run_identity(v, run_id, account_id=cfg.account_id) for v in id_fields
+            ):
                 return False
             r_state = str(run_obj.get("state") or "").strip().upper()
-            r_tier = run_obj.get("trainingTier") or run_obj.get("training_tier")
             if r_state not in ("ACTIVE", "RUNNING", "READY"):
                 return False
-            if not _matches_free_tier_value(r_tier):
+            tier_fields = _collect_populated(run_obj, ("trainingTier", "training_tier"))
+            if not tier_fields or not all(_matches_free_tier_value(v) for v in tier_fields):
                 return False
-            r_model = run_obj.get("baseModel") or run_obj.get("base_model")
-            if r_model is not None and str(r_model).strip() and str(r_model).strip() != cfg.base_model:
-                return False
+            for model_val in _collect_populated(run_obj, ("baseModel", "base_model")):
+                if model_val != cfg.base_model:
+                    return False
 
         return True
 

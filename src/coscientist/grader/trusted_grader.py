@@ -21,7 +21,10 @@ from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 _POLICY_VERSION = "v3_replay_spec_and_candidate"
 _SOURCE_SORRY_RE = re.compile(
-    r"(?<![A-Za-z0-9_.'])(?:sorry|admit|sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler)(?![A-Za-z0-9_'])"
+    r"(?:"
+    r"(?<![A-Za-z0-9_.'])(?:_root_\.)?(?:sorry|admit)"
+    r"|(?<![A-Za-z0-9_'])(?:sorryAx|ofReduceBool|trustCompiler)"
+    r")(?![A-Za-z0-9_'])"
 )
 _WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+(?:warn\.sorry|debug\.skipKernelTC)\b")
 _SPEC_META_CMD_RE = re.compile(r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC)(?![A-Za-z0-9_'])")

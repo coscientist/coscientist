@@ -182,6 +182,7 @@ def execute_gate3_baseline(
         "completed_problems": 0,
         "valid_problems": 0,
         "invalid_problems": 0,
+        "prompt_budget_exceeded_problems": 0,
         "ordinary_solved": 0,
         "persistent_solved": 0,
         "ordinary_premature_stops": 0,
@@ -222,6 +223,28 @@ def execute_gate3_baseline(
             op_timeout_s,
             "build_renderer",
         )
+
+        # Preflight prompt-budget fit check BEFORE reserving ANY remote Fireworks session (closes Astra Pass 4)!
+        def _exact_prompt_len(messages: list[dict[str, str]]) -> int:
+            prompt = renderer.build_generation_prompt(messages)
+            if hasattr(prompt, "length"):
+                return int(prompt.length)
+            if hasattr(prompt, "to_ints"):
+                return len(prompt.to_ints())
+            if isinstance(prompt, list):
+                return len(prompt)
+            raise TypeError(f"Cannot determine exact token length from rendered prompt type {type(prompt).__name__}")
+
+        pre_ord = OrchestrationHarness(grader=active_grader, mode=HarnessMode.ORDINARY, prompt_token_counter=_exact_prompt_len)
+        pre_per = OrchestrationHarness(grader=active_grader, mode=HarnessMode.PERSISTENT, prompt_token_counter=_exact_prompt_len)
+        for case in active_cases:
+            for mode_name, h_chk in (("ordinary", pre_ord), ("persistent", pre_per)):
+                p_len = _exact_prompt_len(h_chk._build_initial_messages(case.spec))
+                if p_len >= budget.max_tokens:
+                    raise ValueError(
+                        f"Preflight rejected before session reservation: {mode_name} initial prompt for "
+                        f"{case.spec.problem_id!r} requires {p_len} tokens >= max_tokens ({budget.max_tokens})."
+                    )
 
         session_id = f"ts-cosci-g3-{uuid.uuid4().hex[:10]}"
         marker = f"cosci-g3-{run_tag}"
@@ -333,13 +356,16 @@ def execute_gate3_baseline(
 
             ord_infra = d_ord.usage.infrastructure_failures > 0 or d_ord.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
             per_infra = d_per.usage.infrastructure_failures > 0 or d_per.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
-            pair_valid = not (ord_infra or per_infra)
+            ord_zero = d_ord.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET or d_ord.usage.turns_used == 0
+            per_zero = d_per.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET or d_per.usage.turns_used == 0
+            pair_valid = not (ord_infra or per_infra or ord_zero or per_zero)
 
             row = {
                 "problem_id": case.spec.problem_id,
                 "ground_truth": case.ground_truth,
                 "category": case.category,
                 "pair_valid": pair_valid,
+                "prompt_budget_exceeded": bool(ord_zero or per_zero),
                 "ordinary": d_ord.model_dump(mode="json"),
                 "persistent": d_per.model_dump(mode="json"),
             }
@@ -352,6 +378,7 @@ def execute_gate3_baseline(
         summary["completed_problems"] = len(rows)
         summary["valid_problems"] = sum(1 for r in rows if r["pair_valid"])
         summary["invalid_problems"] = sum(1 for r in rows if not r["pair_valid"])
+        summary["prompt_budget_exceeded_problems"] = sum(1 for r in rows if r["prompt_budget_exceeded"])
         summary["ordinary_infra_failures"] = sum(r["ordinary"]["usage"]["infrastructure_failures"] for r in rows)
         summary["persistent_infra_failures"] = sum(r["persistent"]["usage"]["infrastructure_failures"] for r in rows)
         summary["total_infra_failures"] = summary["ordinary_infra_failures"] + summary["persistent_infra_failures"]
@@ -396,7 +423,11 @@ def execute_gate3_baseline(
 
         if solver is not None:
             try:
-                _run_with_deadline(lambda: solver.close(), cleanup_timeout_s, "close_solver")
+                _run_with_deadline(
+                    lambda: solver.close(timeout_s=cleanup_timeout_s),
+                    cleanup_timeout_s + 2.0,
+                    "close_solver",
+                )
                 summary["solver_closed"] = True
             except Exception as exc:
                 summary["solver_closed"] = False
@@ -487,6 +518,7 @@ def execute_gate3_baseline(
         summary["gate_passed"] = (
             summary["error"] is None
             and summary["completed_problems"] == len(active_cases)
+            and summary["valid_problems"] == len(active_cases)
             and summary["invalid_problems"] == 0
             and summary["session_deleted"] is True
             and summary["service_closed"] is True

@@ -320,3 +320,109 @@ def test_gate3_persists_token_trajectories_malformed_classification_and_cleanup_
         cfg, tmp_path / "sec", "Approved", max_turns=1, grader=grader, cases=[case], sdk_factory=sdk_sec
     )
     assert "SECRET_G3_TOKEN_999" not in json.dumps(r_sec)
+
+
+def test_pass4_gate3_one_token_budget_dual_tier_and_real_sdk_cleanup_race(tmp_path: Path) -> None:
+    """
+    Astra Pass 4 Gate 3 regressions:
+    1. 1-token budget across all 6 default cases MUST be rejected before reservation with 0 valid problems!
+    2. Dual alias `trainingTier='FREE'` + `training_tier='PAID'` AND cross-account run name MUST block sampling!
+    3. Real `FiretitanSamplingClient` timeout across ordinary + persistent MUST drain to 0 pending samples
+       BEFORE `delete_training_session()` AND send 0 new requests after deletion!
+    """
+    import asyncio
+    import threading
+    from fireworks.training.sdk.client import FiretitanSamplingClient
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache")
+
+    # (1) One-token test across all 6 default seed cases -> rejected BEFORE session reservation!
+    sdk_1tok, ev_1tok = _make_gate3_sdk_double()
+    r_1tok = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "one_tok", "Approved", max_turns=2, max_tokens=1, grader=grader, sdk_factory=sdk_1tok
+    )
+    assert r_1tok["gate_passed"] is False
+    assert r_1tok["valid_problems"] == 0
+    assert ev_1tok["reserved_sessions"] == []
+    assert ev_1tok["sample_calls"] == 0
+
+    # (2) Dual alias contradiction + cross-account run name
+    sdk_dual, ev_dual = _make_gate3_sdk_double()
+    orig_fw = sdk_dual["FireworksClient"]
+
+    class _DualFW(orig_fw):  # type: ignore[valid-type,misc]
+        def get_training_session(self, name: str):
+            row = super().get_training_session(name)
+            row["trainingTier"] = "FREE"
+            row["training_tier"] = "PAID"
+            return row
+
+    sdk_dual["FireworksClient"] = _DualFW
+    r_dual = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "dual", "Approved", max_turns=1, grader=grader, cases=[_make_gate3_case()], sdk_factory=sdk_dual
+    )
+    assert r_dual["gate_passed"] is False
+    assert ev_dual["sample_calls"] == 0
+
+    # (3) REAL FiretitanSamplingClient cleanup race on BOTH timed-out harnesses!
+    sdk_race, _ = _make_gate3_sdk_double()
+    state = {"pending_at_delete": None, "post_delete_requests": 0, "deleted": False}
+
+    class _SlowDeploymentSampler:
+        async def sample_async(self, *args, **kwargs):
+            if state["deleted"]:
+                state["post_delete_requests"] += 1
+            await asyncio.sleep(30.0)
+            raise AssertionError("Should have been cancelled")
+
+        async def aclose(self):
+            pass
+
+        def close(self):
+            pass
+
+    real_sampler = FiretitanSamplingClient.__new__(FiretitanSamplingClient)
+    real_sampler._closed = False
+    real_sampler._pending_lock = threading.Lock()
+    real_sampler._pending = set()
+    real_sampler._loop = None
+    real_sampler._loop_thread = None
+    real_sampler._drain_thread = None
+    real_sampler._loop_lock = threading.Lock()
+    real_sampler.deployment_sampler = _SlowDeploymentSampler()
+    real_sampler._check_topk_prompt_logprobs_supported = lambda *a, **kw: None
+    real_sampler._aclose_sampler = real_sampler.deployment_sampler.aclose
+    real_sampler._sample_async_impl = real_sampler.deployment_sampler.sample_async
+
+    orig_svc = sdk_race["FiretitanServiceClient"]
+
+    class _RealRaceSvc(orig_svc):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return real_sampler
+
+        def delete_training_session(self):
+            with real_sampler._pending_lock:
+                state["pending_at_delete"] = sum(1 for f in real_sampler._pending if not f.done())
+            state["deleted"] = True
+            return super().delete_training_session()
+
+    sdk_race["FiretitanServiceClient"] = _RealRaceSvc
+
+    r_race = gate3_free_baseline.execute_gate3_baseline(
+        cfg,
+        tmp_path / "g3_race",
+        "Approved",
+        max_turns=1,
+        max_wall_clock_s=0.06,
+        cleanup_timeout_s=5.0,
+        grader=grader,
+        cases=[_make_gate3_case()],
+        sdk_factory=sdk_race,
+    )
+    assert r_race["session_deleted"] is True
+    assert r_race["solver_closed"] is True
+    assert r_race["invalid_problems"] == 1
+    assert r_race["gate_passed"] is False
+    assert state["pending_at_delete"] == 0, f"Gate 3 deleted with pending samples: {state}"
+    assert state["post_delete_requests"] == 0, f"Gate 3 sent sample after delete: {state}"

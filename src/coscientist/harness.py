@@ -368,6 +368,12 @@ class OrchestrationHarness:
             try:
                 out = fut.result(timeout=max(0.001, rem_wall))
             except (concurrent.futures.TimeoutError, TimeoutError):
+                cancel_fn = getattr(model, "cancel_in_flight", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn()
+                    except Exception:
+                        pass
                 infra_failures += 1
                 if time.monotonic() >= deadline_s:
                     budget_overrun = True
@@ -789,10 +795,13 @@ def run_2x2_factorial(
             if dec.usage.infrastructure_failures > 0:
                 infra_counts[key] += dec.usage.infrastructure_failures
 
-        # Exclude any pair where an infrastructure fault invalidated a cell (Astra H13).
+        # Exclude any pair where an infrastructure fault OR prompt-exceeds-budget invalidated a cell (Astra H13 & Pass 4).
         if any(
             dec.usage.infrastructure_failures > 0
-            or dec.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
+            or dec.termination_reason in (
+                TerminationReason.INFRASTRUCTURE_FAILURE,
+                TerminationReason.PROMPT_EXCEEDS_BUDGET,
+            )
             for dec in (da, db, dc, dd)
         ):
             invalid_pairs += 1

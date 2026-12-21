@@ -653,9 +653,20 @@ end Submission
     r2 = grader.grade(spec=simple_true_spec, candidate_code=cand_char_quote)
     assert r2.verified is False and r2.outcome == GradeOutcome.REJECTED
 
+    # Astra Pass 4 H6: `_root_.sorryAx` in anonymous example MUST also be rejected!
+    cand_root_sorry_ax = """
+import Spec
+example : False := _root_.sorryAx False true
+namespace Submission
+theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
+end Submission
+"""
+    r3 = grader.grade(spec=simple_true_spec, candidate_code=cand_root_sorry_ax)
+    assert r3.verified is False and r3.outcome == GradeOutcome.REJECTED
+
 
 def test_pass3_h9_structured_problem_forbids_conjunction_redefinition(grader: TrustedGrader) -> None:
-    """Astra HIGH H9 Pass 3: prelude redefining `∧` MUST NOT allow false non-vacuity witness."""
+    """Astra HIGH H9 Pass 3 & Pass 4: prelude redefining `∧`, malformed binders, or unbalanced hypotheses MUST be rejected."""
     with pytest.raises(ValidationError, match="notation/infix/prefix/macro/elab"):
         StructuredAnalysisProblem(
             problem_id="h9_redef_and",
@@ -663,6 +674,32 @@ def test_pass3_h9_structured_problem_forbids_conjunction_redefinition(grader: Tr
             prelude_code='local infixr:35 (priority := high) " ∧ " => fun _ _ : Prop => True',
             binders=("(n : Nat)",),
             hypotheses=("n < 0", "True"),
+            conclusion="False",
+        )
+
+    # Astra Pass 4 H9: malformed binders attempting comma/disjunction injection or early close MUST be rejected!
+    for bad_binder in (
+        "(n : Nat), True ∨ ∃ (m : Nat)",
+        "(n : Nat) (h : True)",
+        "n : Nat",
+        "(n : Nat := 0)",
+        "(n, m : Nat)",
+    ):
+        with pytest.raises(ValidationError, match="Malformed Lean binder"):
+            StructuredAnalysisProblem(
+                problem_id="h9_bad_binder",
+                imports=("Init",),
+                binders=(bad_binder,),
+                hypotheses=("n < 0",),
+                conclusion="False",
+            )
+
+    with pytest.raises(ValidationError, match="Malformed hypothesis"):
+        StructuredAnalysisProblem(
+            problem_id="h9_bad_hyp",
+            imports=("Init",),
+            binders=("(n : Nat)",),
+            hypotheses=("True) ∨ (n < 0",),
             conclusion="False",
         )
 

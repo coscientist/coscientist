@@ -14,13 +14,101 @@ if TYPE_CHECKING:
 _FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
     r"\b(?:notation|infix|infixl|infixr|prefix|postfix|macro|syntax|elab|run_cmd)\b"
 )
+_LEAN_BINDER_IDENT_RE = re.compile(r"^(?:_|[^\W\d_][\w']*)$", re.UNICODE)
+
+
+def _has_balanced_delimiters(expr: str) -> bool:
+    cleaned = strip_lean_comments_and_strings(expr)
+    pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+    closing = set(pairs.values())
+    stack: list[str] = []
+    for ch in cleaned:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closing:
+            if not stack or stack[-1] != ch:
+                return False
+            stack.pop()
+    return len(stack) == 0
+
+
+def _validate_single_typed_binder(raw_binder: str) -> str:
+    """
+    Enforce that every element of `StructuredAnalysisProblem.binders` is ONE single
+    well-formed Lean binder (`(x y : T)`, `{x : T}`, or `[Inst T]`) whose opening
+    delimiter matches ONLY the final character — making it syntactically impossible for
+    a malformed binder to break out of the quantifier and inject `, True ∨ ...` (closes Astra H9).
+    """
+    b = raw_binder.strip()
+    cleaned = strip_lean_comments_and_strings(b).strip()
+    if len(cleaned) < 3:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: expected explicit typed binder like '(x : ℝ)'.")
+    open_ch = cleaned[0]
+    close_map = {"(": ")", "{": "}", "[": "]"}
+    if open_ch not in close_map or cleaned[-1] != close_map[open_ch]:
+        raise ValueError(
+            f"Malformed Lean binder {raw_binder!r}: must be enclosed in a single '(...)', '{{...}}', or '[...]' group."
+        )
+
+    pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+    closing = set(pairs.values())
+    stack: list[str] = []
+    top_level_colon_idx: int | None = None
+    for idx, ch in enumerate(cleaned):
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closing:
+            if not stack or stack[-1] != ch:
+                raise ValueError(f"Malformed Lean binder {raw_binder!r}: unbalanced delimiters.")
+            stack.pop()
+            if not stack and idx != len(cleaned) - 1:
+                raise ValueError(
+                    f"Malformed Lean binder {raw_binder!r}: outer binder closed early before end of string."
+                )
+        elif len(stack) == 1:
+            if ch == ",":
+                raise ValueError(f"Malformed Lean binder {raw_binder!r}: top-level comma disallowed inside binder.")
+            if ch == ":" and cleaned[idx : idx + 2] == ":=":
+                raise ValueError(f"Malformed Lean binder {raw_binder!r}: ':=' default/let term disallowed inside binder.")
+            if ch == ":" and top_level_colon_idx is None:
+                top_level_colon_idx = idx
+
+    if stack:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: unclosed delimiter.")
+
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: empty binder body.")
+
+    if open_ch in ("(", "{"):
+        if top_level_colon_idx is None:
+            raise ValueError(f"Malformed Lean binder {raw_binder!r}: explicit binder must include ': <Type>'.")
+        lhs = cleaned[1:top_level_colon_idx].strip()
+        rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
+        if not lhs or not rhs:
+            raise ValueError(f"Malformed Lean binder {raw_binder!r}: missing binder variable name or type.")
+        names = lhs.split()
+        if not names or not all(_LEAN_BINDER_IDENT_RE.fullmatch(nm) for nm in names):
+            raise ValueError(
+                f"Malformed Lean binder {raw_binder!r}: left-hand side {lhs!r} must contain only Lean identifiers."
+            )
+    else:
+        # Typeclass `[...]` binder: optional `name : ClassType` or bare `ClassType`.
+        if top_level_colon_idx is not None:
+            lhs = cleaned[1:top_level_colon_idx].strip()
+            rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
+            if not rhs or (lhs and not _LEAN_BINDER_IDENT_RE.fullmatch(lhs)):
+                raise ValueError(f"Malformed instance binder {raw_binder!r}.")
+
+    return b
 
 
 class StructuredAnalysisProblem(BaseModel):
     """
     Structured representation for synthetic or mutated statements so that the non-vacuity
     `witness_statement` is mechanically derived from the EXACT SAME hypotheses as
-    `target_statement`, using `_root_.And` (immune to infix `∧` hijacking — Astra H9)
+    `target_statement`, using `_root_.And` (immune to infix `∧` hijacking — Astra H9),
+    strict single-group typed binders, balanced hypothesis/conclusion expressions,
     and forbidding notation/macro overrides in synthetic preludes.
     """
 
@@ -42,6 +130,30 @@ class StructuredAnalysisProblem(BaseModel):
                 "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/elab."
             )
         return v
+
+    @field_validator("binders")
+    @classmethod
+    def _validate_binders(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_validate_single_typed_binder(b) for b in v)
+
+    @field_validator("hypotheses")
+    @classmethod
+    def _validate_hypotheses(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        validated: list[str] = []
+        for h in v:
+            hs = h.strip()
+            if not hs or not _has_balanced_delimiters(hs):
+                raise ValueError(f"Malformed hypothesis {h!r}: must be non-empty with balanced delimiters.")
+            validated.append(hs)
+        return tuple(validated)
+
+    @field_validator("conclusion")
+    @classmethod
+    def _validate_conclusion(cls, v: str) -> str:
+        cs = v.strip()
+        if not cs or not _has_balanced_delimiters(cs):
+            raise ValueError(f"Malformed conclusion {v!r}: must be non-empty with balanced delimiters.")
+        return cs
 
     def to_problem_spec(self) -> ProblemSpec:
         binder_str = " ".join(self.binders)

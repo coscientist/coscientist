@@ -586,3 +586,100 @@ def test_l1_plan_only_cli_includes_train_unembed_and_versions(tmp_path: Path) ->
     assert plan["train_unembed"] is False
     assert plan["loss_reduction"] == "mean"
     assert "fireworks-ai" in plan["installed_packages"]
+
+
+def test_pass4_c1_dual_alias_tier_and_cross_account_run_name_rejected(tmp_path: Path) -> None:
+    """Astra Pass 4 C1: contradictory trainingTier+training_tier AND cross-account full run name MUST block sampling."""
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) Dual alias contradiction: trainingTier='FREE' AND training_tier='PAID'
+    sdk1, ev1 = _make_sdk_faithful_double(omit_run_lookup=True)
+    orig_fw1 = sdk1["FireworksClient"]
+
+    class _DualTierFW(orig_fw1):  # type: ignore[valid-type,misc]
+        def get_training_session(self, name: str):
+            row = super().get_training_session(name)
+            row["trainingTier"] = "FREE"
+            row["training_tier"] = "PAID"
+            return row
+
+    sdk1["FireworksClient"] = _DualTierFW
+    r1 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "dual_tier", "Approved", sdk_factory=sdk1)
+    assert r1["evaluation"]["gate_passed"] is False
+    assert "sample" not in ev1["call_trace"]
+
+    # (b) Cross-account full run name ending in the same run_id
+    other_acct_run = "accounts/evil-other-account/trainingRuns/run-0123456789abcdef0123456789abcdef"
+    sdk2, ev2 = _make_sdk_faithful_double(run_id_returned_by_lookup=other_acct_run)
+    r2 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "cross_acct", "Approved", sdk_factory=sdk2)
+    assert r2["evaluation"]["gate_passed"] is False
+    assert "sample" not in ev2["call_trace"]
+
+
+def test_pass4_real_sdk_sampling_client_cleanup_zero_pending_at_delete(tmp_path: Path) -> None:
+    """
+    Astra Pass 4 cleanup race regression against the REAL installed `FiretitanSamplingClient`:
+    When a sample hangs past the deadline, Gate 2 MUST call `close(drain_timeout_s=0.0)` and
+    wait for all pending samples to cancel/terminate BEFORE `delete_training_session()` runs!
+    """
+    import asyncio
+    from fireworks.training.sdk.client import FiretitanSamplingClient
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+    sdk, events = _make_sdk_faithful_double()
+    state = {"pending_at_delete": None, "post_delete_requests": 0, "deleted": False, "sampler": None}
+
+    class _SlowDeploymentSampler:
+        async def sample_async(self, *args, **kwargs):
+            if state["deleted"]:
+                state["post_delete_requests"] += 1
+            await asyncio.sleep(30.0)
+            raise AssertionError("Should have been cancelled by close(drain_timeout_s=0.0)")
+
+        async def aclose(self):
+            pass
+
+        def close(self):
+            pass
+
+    real_sampler = FiretitanSamplingClient.__new__(FiretitanSamplingClient)
+    real_sampler._closed = False
+    real_sampler._pending_lock = __import__("threading").Lock()
+    real_sampler._pending = set()
+    real_sampler._loop = None
+    real_sampler._loop_thread = None
+    real_sampler._drain_thread = None
+    real_sampler._loop_lock = __import__("threading").Lock()
+    real_sampler.deployment_sampler = _SlowDeploymentSampler()
+    real_sampler._check_topk_prompt_logprobs_supported = lambda *a, **kw: None
+    real_sampler._aclose_sampler = real_sampler.deployment_sampler.aclose
+    real_sampler._sample_async_impl = real_sampler.deployment_sampler.sample_async
+    state["sampler"] = real_sampler
+
+    orig_svc = sdk["FiretitanServiceClient"]
+
+    class _RealSamplerSvc(orig_svc):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return real_sampler
+
+        def delete_training_session(self):
+            with real_sampler._pending_lock:
+                state["pending_at_delete"] = sum(1 for f in real_sampler._pending if not f.done())
+            state["deleted"] = True
+            return super().delete_training_session()
+
+    sdk["FiretitanServiceClient"] = _RealSamplerSvc
+
+    res = gate2_free_smoke.execute_smoke(
+        cfg,
+        tmp_path / "real_sdk_race",
+        "Approved",
+        run_timeout_s=0.12,
+        op_timeout_s=0.10,
+        cleanup_timeout_s=5.0,
+        sdk_factory=sdk,
+    )
+    assert res["deadline_exceeded"] is True
+    assert res["session_deleted"] is True
+    assert state["pending_at_delete"] == 0, f"Deleted with pending samples: {state}"
+    assert state["post_delete_requests"] == 0, f"Sample hit backend after delete: {state}"

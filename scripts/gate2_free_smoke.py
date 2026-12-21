@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -33,9 +34,11 @@ from coscientist.fireworks_guard import (
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
     build_active_free_session_probe,
+    close_sampler_synchronously,
     future_result_once,
     is_clean_parse_termination,
     redact_secrets,
+    sampler_has_pending_work,
     validate_checkpoint_name,
 )
 
@@ -260,24 +263,60 @@ def _submit_and_wait_bounded(
     label: str,
     *,
     future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+    submit_lock: threading.RLock | None = None,
+    abort_check: Callable[[], bool] | None = None,
 ) -> Any:
     """
     Execute BOTH future submission (`submit_fn()`) AND `future_result_once(...)` inside a
-    deadline-bounded worker so blocking submission calls cannot overrun deadlines and
-    `.result()` is never called twice on internal `TypeError` (closes Astra H1).
+    deadline-bounded worker so blocking submission calls cannot overrun deadlines,
+    `.result()` is never called twice on internal `TypeError`, and timed-out SDK futures
+    are immediately cancelled (closes Astra H1 & Pass 4 cleanup race).
     """
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
     op_deadline = time.monotonic() + timeout_s
+    sdk_fut_box: list[Any] = []
+    box_lock = threading.Lock()
 
     def _run() -> Any:
-        sdk_fut = submit_fn()
+        if submit_lock is not None:
+            with submit_lock:
+                if abort_check is not None and abort_check():
+                    raise RuntimeError(f"Aborted before submitting {label}.")
+                if time.monotonic() >= op_deadline:
+                    raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
+                sdk_fut = submit_fn()
+                with box_lock:
+                    sdk_fut_box.append(sdk_fut)
+        else:
+            if abort_check is not None and abort_check():
+                raise RuntimeError(f"Aborted before submitting {label}.")
+            sdk_fut = submit_fn()
+            with box_lock:
+                sdk_fut_box.append(sdk_fut)
         rem = op_deadline - time.monotonic()
         if rem <= 0:
+            cancel_fn = getattr(sdk_fut, "cancel", None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn()
+                except Exception:
+                    pass
             raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
         return future_result_once(sdk_fut, rem)
 
-    return _run_with_deadline(_run, timeout_s, label, future_sink=future_sink)
+    try:
+        return _run_with_deadline(_run, timeout_s, label, future_sink=future_sink)
+    except Exception:
+        with box_lock:
+            for sf in sdk_fut_box:
+                cancel_fn = getattr(sf, "cancel", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn()
+                    except Exception:
+                        pass
+        raise
 
 
 def _unwrap_rendered_datum(item: Any) -> Any:
@@ -457,11 +496,15 @@ def evaluate_smoke_assertions(summary: dict[str, Any]) -> dict[str, Any]:
         summary.get("session_deleted") is True
         and summary.get("service_closed") is True
         and summary.get("fw_closed") is True
+        and summary.get("pending_work_before_delete") is not True
     )
     checks["session_cleanup"] = (
         "PASS"
         if cleanup_ok
-        else f"FAIL (deleted={summary.get('session_deleted')}, service_closed={summary.get('service_closed')}, fw_closed={summary.get('fw_closed')})"
+        else (
+            f"FAIL (deleted={summary.get('session_deleted')}, service_closed={summary.get('service_closed')}, "
+            f"fw_closed={summary.get('fw_closed')}, pending_before_delete={summary.get('pending_work_before_delete')})"
+        )
     )
 
     journal_errs = summary.get("journal_errors") or []
@@ -533,6 +576,9 @@ def execute_smoke(
     deadline = t_start + run_timeout_s
     journal_errors: list[str] = []
     in_flight_remote: list[tuple[str, concurrent.futures.Future[Any]]] = []
+    created_samplers: list[Any] = []
+    sample_lock = threading.RLock()
+    teardown_started = False
 
     def _remaining(cap: float = op_timeout_s) -> float:
         rem = deadline - time.monotonic()
@@ -569,6 +615,7 @@ def execute_smoke(
         "session_deleted": False,
         "session_delete_fallback_used": False,
         "session_delete_error": None,
+        "pending_work_before_delete": False,
         "service_closed": False,
         "service_close_error": None,
         "fw_closed": False,
@@ -776,7 +823,10 @@ def execute_smoke(
             "create_sampler_b0",
             future_sink=in_flight_remote,
         )
+        created_samplers.append(sampler_b0)
         _check_deadline_after("create_sampler_b0")
+        b0_closed = False
+        b0_sample_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
         try:
             probe_prompt = _run_with_deadline(
                 lambda: renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1]),
@@ -784,9 +834,10 @@ def execute_smoke(
                 "build_prompt_b0",
             )
             _check_deadline_after("build_prompt_b0")
-            guard.assert_free_sampling_allowed(b0_path)
-            b0_out = _submit_and_wait_bounded(
-                lambda: sampler_b0.sample(
+
+            def _submit_b0() -> Any:
+                guard.assert_free_sampling_allowed(b0_path)
+                return sampler_b0.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -794,10 +845,15 @@ def execute_smoke(
                         temperature=0.0,
                         stop=renderer.get_stop_sequences(),
                     ),
-                ),
+                )
+
+            b0_out = _submit_and_wait_bounded(
+                _submit_b0,
                 _remaining(),
                 "sample_b0",
-                future_sink=in_flight_remote,
+                future_sink=b0_sample_sink,
+                submit_lock=sample_lock,
+                abort_check=lambda: b0_closed or teardown_started,
             )
             _check_deadline_after("sample_b0")
             msg_b0, term_b0 = _run_with_deadline(
@@ -820,10 +876,19 @@ def execute_smoke(
                 journal_errors,
             )
         finally:
+            in_flight_remote.extend(b0_sample_sink)
+            with sample_lock:
+                b0_closed = True
             try:
-                _run_with_deadline(lambda: sampler_b0.close(), min(cleanup_timeout_s, 10.0), "close_sampler_b0")
+                close_sampler_synchronously(sampler_b0, join_timeout_s=min(cleanup_timeout_s, 10.0))
             except Exception:
                 pass
+            for _lbl, sfut in b0_sample_sink:
+                if not sfut.done():
+                    try:
+                        sfut.result(timeout=min(cleanup_timeout_s, 10.0))
+                    except Exception:
+                        pass
 
         # 5. Run 2 SFT optimizer steps with grad norm telemetry.
         for step_idx in range(2):
@@ -893,7 +958,10 @@ def execute_smoke(
             "create_sampler_s1",
             future_sink=in_flight_remote,
         )
+        created_samplers.append(sampler_s1)
         _check_deadline_after("create_sampler_s1")
+        s1_closed = False
+        s1_sample_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
         try:
             probe_prompt = _run_with_deadline(
                 lambda: renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1]),
@@ -901,9 +969,10 @@ def execute_smoke(
                 "build_prompt_s1",
             )
             _check_deadline_after("build_prompt_s1")
-            guard.assert_free_sampling_allowed(s1_path)
-            s1_out = _submit_and_wait_bounded(
-                lambda: sampler_s1.sample(
+
+            def _submit_s1() -> Any:
+                guard.assert_free_sampling_allowed(s1_path)
+                return sampler_s1.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -911,10 +980,15 @@ def execute_smoke(
                         temperature=0.0,
                         stop=renderer.get_stop_sequences(),
                     ),
-                ),
+                )
+
+            s1_out = _submit_and_wait_bounded(
+                _submit_s1,
                 _remaining(),
                 "sample_s1",
-                future_sink=in_flight_remote,
+                future_sink=s1_sample_sink,
+                submit_lock=sample_lock,
+                abort_check=lambda: s1_closed or teardown_started,
             )
             _check_deadline_after("sample_s1")
             msg_s1, term_s1 = _run_with_deadline(
@@ -937,10 +1011,19 @@ def execute_smoke(
                 journal_errors,
             )
         finally:
+            in_flight_remote.extend(s1_sample_sink)
+            with sample_lock:
+                s1_closed = True
             try:
-                _run_with_deadline(lambda: sampler_s1.close(), min(cleanup_timeout_s, 10.0), "close_sampler_s1")
+                close_sampler_synchronously(sampler_s1, join_timeout_s=min(cleanup_timeout_s, 10.0))
             except Exception:
                 pass
+            for _lbl, sfut in s1_sample_sink:
+                if not sfut.done():
+                    try:
+                        sfut.result(timeout=min(cleanup_timeout_s, 10.0))
+                    except Exception:
+                        pass
 
         # 7. Bounded poll for exact, non-contradictory `s1-<sid>`, promote, and probe `:getDownloadEndpoint`.
         if cfg.output_model_id:
@@ -1034,9 +1117,19 @@ def execute_smoke(
         summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         _safe_append_journal(journal_path, "error", {"error": summary["error"]}, journal_errors)
     finally:
-        # Isolated cleanup blocks with race-free settlement, ownership verification, and REST fallback (Astra H1 & H2).
+        # Isolated cleanup blocks with race-free settlement, synchronous sampler shutdown,
+        # ownership verification, and REST fallback (Astra H1, H2 & Pass 4 cleanup race).
+        with sample_lock:
+            teardown_started = True
         if guard is not None:
             guard.mark_session_closed()
+
+        # Synchronously abort/drain ALL samplers (drain_timeout_s=0.0) BEFORE deleting the session!
+        for smplr in created_samplers:
+            try:
+                close_sampler_synchronously(smplr, join_timeout_s=cleanup_timeout_s)
+            except Exception:
+                pass
 
         # Wait boundedly for any in-flight reservation/remote future BEFORE deleting so `deleted -> reserved` cannot race!
         reserve_settled = True
@@ -1056,9 +1149,17 @@ def execute_smoke(
         for _lbl, inf_fut in in_flight_remote:
             if not inf_fut.done():
                 try:
-                    inf_fut.result(timeout=min(cleanup_timeout_s, 5.0))
+                    inf_res = inf_fut.result(timeout=min(cleanup_timeout_s, 10.0))
+                    if _lbl.startswith("create_sampler_") and inf_res is not None and inf_res not in created_samplers:
+                        created_samplers.append(inf_res)
+                        close_sampler_synchronously(inf_res, join_timeout_s=min(cleanup_timeout_s, 5.0))
+                except concurrent.futures.TimeoutError:
+                    summary["pending_work_before_delete"] = True
                 except Exception:
                     pass
+
+        if any(sampler_has_pending_work(s) for s in created_samplers):
+            summary["pending_work_before_delete"] = True
 
         def _close_timeout() -> float:
             if summary["error"] is None and not summary["deadline_exceeded"]:

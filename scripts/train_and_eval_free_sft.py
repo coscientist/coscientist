@@ -9,6 +9,7 @@ Cook -> Benchmark -> Harvest real failure/recovery trajectories -> Re-cook at $0
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -377,11 +378,12 @@ def main() -> int:
     )
     print(f"[setup] Run dir: {out_dir} | Eval items: {len(eval_items)} | Rollout items: {len(rollout_items)}", flush=True)
 
-    # Pre-warm local Lean 4.36.0 Spec cache for eval & rollout items BEFORE opening remote session!
+    # Pre-warm local Lean 4.36.0 Spec cache in parallel BEFORE opening remote session!
     grader = TrustedGrader(compile_timeout_s=45.0, verify_timeout_s=45.0, spec_timeout_s=60.0)
     preflight_items = eval_items + rollout_items
-    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(preflight_items)} problems...", flush=True)
-    for it in preflight_items:
+    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(preflight_items)} problems (8 workers)...", flush=True)
+
+    def _warm_one(it: dict[str, Any]) -> tuple[str, str | None]:
         sp = ProblemSpec(
             problem_id=it["problem_id"],
             imports=tuple(it["imports"]),
@@ -390,8 +392,12 @@ def main() -> int:
             spec_provenance_reviewed=True,
         )
         pr = grader.prepare_locked_spec(sp, verify_cached_audit=False)
-        if pr.error is not None:
-            raise RuntimeError(f"Spec failed local preflight for {it['problem_id']}: {pr.error}")
+        return it["problem_id"], pr.error
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for pid, err in ex.map(_warm_one, preflight_items):
+            if err is not None:
+                raise RuntimeError(f"Spec failed local preflight for {pid}: {err}")
 
     tok = load_tokenizer(cfg.tokenizer_model)
     renderer = _build_ink2_renderer(tok, cfg, build_renderer, args.reasoning_effort)
@@ -505,13 +511,13 @@ def main() -> int:
                 future_result_once(tc.load_state(args.resume_dcp), 180.0)
 
             probe = build_active_free_session_probe(
+                cfg=cfg,
                 fw=fw,
                 service=service,
                 tc=tc,
-                expected_account_id=cfg.account_id,
-                expected_session_name=session_name,
-                expected_run_id=run_id,
-                expected_base_model=cfg.base_model,
+                session_name=session_name,
+                run_id=run_id,
+                client_session_id=client_sid,
             )
             guard = FreeSessionGuard(
                 config=cfg,
@@ -720,7 +726,7 @@ def main() -> int:
                 poll_end = time.monotonic() + 90.0
                 chosen_name: str | None = None
                 while time.monotonic() < poll_end:
-                    rows = fw.list_session_checkpoints(session_name) or []
+                    rows = fw.list_training_session_checkpoints(session_name) or []
                     for r in rows:
                         if r.get("promotable") is True and r.get("checkpointName") == expected_cname:
                             chosen_name = r.get("name")

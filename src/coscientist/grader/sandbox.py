@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import platform
-import shlex
 import shutil
 import signal
 import subprocess
@@ -13,6 +12,10 @@ from pathlib import Path
 
 
 MAX_CAPTURED_OUTPUT_BYTES = 256 * 1024
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when require_os_sandbox=True and no real OS isolation backend is available."""
 
 
 @dataclass(frozen=True)
@@ -36,12 +39,12 @@ def build_macos_sandbox_profile(
     read_allow_override_paths: list[Path],
 ) -> str:
     """
-    Build a macOS Seatbelt (sandbox-exec) profile:
+    Build a macOS Seatbelt (`sandbox-exec`) profile:
     - Denies all network access.
     - Denies all file writes except inside `writable_dir` (if provided) and `/dev/null`.
-    - Denies reading sensitive directories (`$HOME`, repo root, `.env`, etc.), while explicitly
-      allowing `file-read-metadata` on exact ancestor directory literals (for `realpath()`) and
-      allowing reads strictly inside the Lean toolchain, Mathlib `.lake`, `Spec`, and `writable_dir`.
+    - Uses a targeted read denylist for `$HOME` and `repo_root` with explicit read-allow
+      overrides for the Lean toolchain, Mathlib `.lake`, `Spec`, and `writable_dir` (plus
+      `file-read-metadata` on exact ancestor directory literals so `realpath()` succeeds).
     """
     lines = [
         "(version 1)",
@@ -80,6 +83,47 @@ def build_macos_sandbox_profile(
     return "\n".join(lines) + "\n"
 
 
+def build_linux_bwrap_cmd(
+    *,
+    inner_cmd: list[str],
+    writable_dir: Path | None,
+    read_allow_paths: list[Path],
+    cwd: Path,
+) -> list[str]:
+    """Build a real Linux bubblewrap (`bwrap`) isolation wrapper with `--unshare-net` and minimal mounts."""
+    bwrap: list[str] = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+    ]
+    for sys_dir in ("/lib", "/lib64", "/etc/alternatives"):
+        if Path(sys_dir).exists():
+            bwrap.extend(["--ro-bind", sys_dir, sys_dir])
+    seen: set[str] = set()
+    for ro_p in read_allow_paths:
+        res = str(ro_p.resolve())
+        if res not in seen and Path(res).exists():
+            bwrap.extend(["--ro-bind", res, res])
+            seen.add(res)
+    if writable_dir is not None:
+        wres = str(writable_dir.resolve())
+        bwrap.extend(["--bind", wres, wres])
+        seen.add(wres)
+    bwrap.extend(["--chdir", str(cwd.resolve()), "--", *inner_cmd])
+    return bwrap
+
+
 def _read_bounded_file(path: Path, max_bytes: int = MAX_CAPTURED_OUTPUT_BYTES) -> str:
     try:
         with path.open("rb") as f:
@@ -105,23 +149,26 @@ def _run_isolated_process(
     """
     Thread-safe isolated process launcher:
     - NEVER uses `preexec_fn` (safe under multi-threaded Python 3.12 concurrency).
-    - Uses `start_new_session=True` + POSIX `ulimit` inside `sh -c 'ulimit ...; exec "$@"'`.
-    - Captures stdout/stderr to bounded temporary files (prevents unbounded RAM pipe buffering).
+    - Uses `start_new_session=True` + POSIX `ulimit` inside `/bin/sh -c 'ulimit ... && exec "$@"'`.
+    - Enforces real OS sandboxing (`macos-seatbelt` on Darwin, real `bwrap` on Linux) when
+      `require_os_sandbox=True`, failing closed BEFORE launching any process if unavailable.
+    - Captures stdout/stderr to bounded temporary files (256 KiB read cap per stream).
     - Enforces hard monotonic timeout with process-group SIGKILL and bounded reap deadline.
     """
     fsize_blocks_512 = max(1, max_fsize_bytes // 512)
     ulimit_cmd = [
         "/bin/sh",
         "-c",
-        f"ulimit -t {int(cpu_limit_s)} -f {int(fsize_blocks_512)} && exec \"$@\"",
+        f'ulimit -t {int(cpu_limit_s)} -f {int(fsize_blocks_512)} && exec "$@"',
         "coscientist_sandbox",
         *cmd,
     ]
 
+    sys_name = platform.system()
     sandbox_backend = "rlimit-only"
     final_cmd = ulimit_cmd
 
-    if platform.system() == "Darwin":
+    if sys_name == "Darwin":
         if shutil.which("sandbox-exec"):
             home_dir = Path.home().resolve()
             profile = build_macos_sandbox_profile(
@@ -132,15 +179,22 @@ def _run_isolated_process(
             final_cmd = ["sandbox-exec", "-p", profile, *ulimit_cmd]
             sandbox_backend = "macos-seatbelt"
         elif require_os_sandbox:
-            raise RuntimeError("macOS sandbox-exec is unavailable and require_os_sandbox=True.")
-    elif require_os_sandbox:
-        # On Linux, fail closed if bwrap/unshare isn't wired unless caller explicitly opts into rlimit-only.
-        if shutil.which("bwrap") and writable_dir is not None:
-            sandbox_backend = "linux-rlimit"
-        else:
-            raise RuntimeError(
-                f"OS sandbox backend is required (require_os_sandbox=True), but unsupported on {platform.system()}."
+            raise SandboxUnavailableError("macOS sandbox-exec is unavailable and require_os_sandbox=True.")
+    elif sys_name == "Linux":
+        if shutil.which("bwrap"):
+            final_cmd = build_linux_bwrap_cmd(
+                inner_cmd=ulimit_cmd,
+                writable_dir=writable_dir,
+                read_allow_paths=read_allow_paths,
+                cwd=cwd,
             )
+            sandbox_backend = "linux-bwrap"
+        elif require_os_sandbox:
+            raise SandboxUnavailableError("Linux bubblewrap (`bwrap`) is unavailable and require_os_sandbox=True.")
+    elif require_os_sandbox:
+        raise SandboxUnavailableError(
+            f"No supported OS sandbox backend available on {sys_name!r} and require_os_sandbox=True."
+        )
 
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="coscientist_io_") as io_tmp:
@@ -248,6 +302,7 @@ def run_sandboxed_checker(
     candidate_olean: Path,
     submission_const: str,
     expected_const: str,
+    claim_kind: str,
     trusted_lean_path: str,
     spec_dir: Path,
     candidate_dir: Path,
@@ -270,6 +325,8 @@ def run_sandboxed_checker(
         submission_const,
         "--expected-const",
         expected_const,
+        "--claim-kind",
+        claim_kind,
     ]
     clean_env = {
         "PATH": f"{lean_bin.parent}:/usr/bin:/bin",

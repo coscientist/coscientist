@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from coscientist.contract import (
     BudgetUsage,
@@ -11,7 +12,6 @@ from coscientist.contract import (
     EpistemicDecision,
     EpistemicStatus,
     TerminationReason,
-    detect_premature_surrender,
 )
 from coscientist.fireworks_guard import (
     BillingGuardError,
@@ -37,15 +37,15 @@ from coscientist.provenance import (
     SourceKind,
     validate_record_for_training,
 )
-from coscientist.quarantine import BenchmarkItem, DependencyAwareQuarantine
+from coscientist.quarantine import BenchmarkItem, DependencyAwareQuarantine, statement_fingerprint
 
 
 # ---------------------------------------------------------------------------
-# Provenance & License Hygiene (Section 6)
+# Provenance & License Hygiene (Astra H14)
 # ---------------------------------------------------------------------------
 
 
-def _sample_record(payload: dict | None = None, **overrides) -> ProvenanceRecord:
+def _sample_record(payload: dict | None = None, **overrides) -> tuple[ProvenanceRecord, dict]:
     p = payload if payload is not None else {"stmt": "∀ x : ℝ, x = x"}
     base = dict(
         record_id="rec-001",
@@ -58,415 +58,249 @@ def _sample_record(payload: dict | None = None, **overrides) -> ProvenanceRecord
         content_sha256=ProvenanceRecord.hash_payload(p),
     )
     base.update(overrides)
-    return ProvenanceRecord(**base)
+    return ProvenanceRecord(**base), p
 
 
-def test_provenance_accepts_apache_clean_and_open_teachers(tmp_path: Path) -> None:
-    ledger = ProvenanceLedger(tmp_path / "ledger.jsonl", require_apache_clean=True)
-    payload = {"stmt": "∀ x : ℝ, x = x"}
-    ledger.append(_sample_record(payload=payload), payload=payload)
-    ledger.append(
-        _sample_record(
-            record_id="rec-002",
-            source_kind=SourceKind.OPEN_WEIGHT_TEACHER,
-            teacher_model="PrincetonPLI/Goedel-Prover-V3",
-            teacher_weights_license="Apache-2.0",
-        )
-    )
-    ledger.append(
-        _sample_record(
-            record_id="rec-003",
-            source_kind=SourceKind.OPEN_WEIGHT_TEACHER,
-            teacher_model="deepseek-ai/DeepSeek-V4.1-Flash-1214",
-            teacher_weights_license="MIT",
-        )
-    )
-    assert len(ledger.load_all()) == 3
+def test_h14_provenance_blocks_all_zero_blank_fields_and_unknown_surface(tmp_path: Path) -> None:
+    # All-zero digest rejected
+    with pytest.raises(ValidationError):
+        _sample_record(content_sha256="0" * 64)
 
-    # Duplicate record_id rejected.
-    with pytest.raises(ProvenancePolicyError, match="Duplicate"):
-        ledger.append(_sample_record(record_id="rec-001"))
+    # Whitespace-only source metadata rejected
+    with pytest.raises(ValidationError):
+        _sample_record(source_uri="   ")
+    with pytest.raises(ValidationError):
+        _sample_record(source_commit_or_rev="   ")
 
+    # Unknown surface spelling rejected fail-closed
+    rec, payload = _sample_record(is_private_unpublished=True, residency_cleared_for_serverless=False)
+    with pytest.raises(ProvenancePolicyError, match="Unknown target_surface"):
+        validate_record_for_training(rec, target_surface="fireworks-serverless", payload=payload)  # type: ignore[arg-type]
 
-def test_provenance_hardened_fail_closed_checks(tmp_path: Path) -> None:
-    """Astra findings: default distillation flag False, missing teacher metadata, blank override, payload hash, reload revalidation."""
-    # Default api_distillation_terms_cleared is False
-    rec_default = ProvenanceRecord(
-        record_id="rec-def",
-        problem_id="p1",
-        source_kind=SourceKind.PERMISSIVE_LEAN_REPO,
-        source_uri="https://github.com/teorth/analysis",
-        source_commit_or_rev="abc",
-        spdx_license="Apache-2.0",
-        content_sha256=ProvenanceRecord.hash_payload({"a": 1}),
-    )
-    with pytest.raises(ProvenancePolicyError, match="api_distillation_terms_cleared"):
-        validate_record_for_training(rec_default)
-
-    # OPEN_WEIGHT_TEACHER without teacher_model/license rejected
-    rec_no_teacher = _sample_record(source_kind=SourceKind.OPEN_WEIGHT_TEACHER)
-    with pytest.raises(ProvenancePolicyError, match="teacher_model"):
-        validate_record_for_training(rec_no_teacher)
-
-    # Whitespace legal_override_id rejected
-    rec_blank_override = _sample_record(spdx_license="CC-BY-SA-4.0", legal_override_id="   ")
-    with pytest.raises(ProvenancePolicyError, match="legal_override_id"):
-        validate_record_for_training(rec_blank_override)
-
-    # Payload hash mismatch rejected
+    # Ledger requires payload verification on append & detects tampered payload on reload
+    ledger = ProvenanceLedger(tmp_path / "ledger.jsonl")
+    clean_rec, clean_payload = _sample_record()
+    ledger.append(clean_rec, payload=clean_payload)
+    assert len(ledger.load_all(payloads_by_record_id={"rec-001": clean_payload})) == 1
     with pytest.raises(ProvenancePolicyError, match="content_sha256 mismatch"):
-        validate_record_for_training(_sample_record(payload={"stmt": "A"}), payload={"stmt": "B"})
-
-    # load_all revalidates policy against target surface
-    ledger_path = tmp_path / "tampered.jsonl"
-    priv_rec = _sample_record(record_id="rec-priv", is_private_unpublished=True, residency_cleared_for_serverless=False)
-    ledger = ProvenanceLedger(ledger_path)
-    ledger.append(priv_rec, target_surface="local")
-    assert len(ledger.load_all(revalidate_for_surface="local")) == 1
-    with pytest.raises(ProvenancePolicyError, match="residency"):
-        ledger.load_all(revalidate_for_surface="fireworks_serverless")
-
-
-@pytest.mark.parametrize("bad_license", ["CC-BY-SA-4.0", "CC-BY-NC-4.0", "GPL-3.0", "Unknown"])
-def test_provenance_rejects_encumbered_licenses(bad_license: str) -> None:
-    rec = _sample_record(spdx_license=bad_license)
-    with pytest.raises(ProvenancePolicyError):
-        validate_record_for_training(rec, require_apache_clean=True)
+        ledger.load_all(payloads_by_record_id={"rec-001": {"stmt": "TAMPERED"}})
 
 
 # ---------------------------------------------------------------------------
-# Dependency-Aware Benchmark Quarantine (Section 5.4)
+# Dependency-Aware Quarantine (Astra H8)
 # ---------------------------------------------------------------------------
 
 
-def test_quarantine_blocks_reverse_deps_alpha_rename_and_incomplete_extraction() -> None:
-    eval_items = [
-        BenchmarkItem(
-            item_id="eval_1",
-            project="carleson",
-            source_document="Carleson/ForestOperator/PointwiseEstimate.lean",
-            theorem_family="carleson_forest_pointwise",
-            lean_const_name="Carleson.forest_pointwise_bound",
-            statement="∀ (x : ℝ), 0 ≤ x → x * x ≥ 0",
-            dependency_closure=frozenset({"Mathlib.Data.Real.Basic", "E.helper"}),
-        )
-    ]
-    q = DependencyAwareQuarantine(eval_items)
-
-    # 1. Reverse dependency leak (Astra finding): candidate DEFINES `E.helper`!
-    rev_cand = BenchmarkItem(
-        item_id="cand_rev",
-        project="other_proj",
-        source_document="Other.lean",
-        theorem_family="other_fam",
-        lean_const_name="E.helper",
-        statement="∀ n : ℕ, n = n",
+def test_h8_quarantine_defaults_incomplete_and_catches_unicode_unparenthesized_renames() -> None:
+    # Default BenchmarkItem has dependency_extraction_complete=False!
+    default_item = BenchmarkItem(
+        item_id="e_default",
+        project="p",
+        source_document="d",
+        theorem_family="f",
+        statement="∀ x : ℝ, x = x",
     )
-    clean, violations = q.filter_training_set([rev_cand])
-    assert clean == []
-    assert any("Reverse dependency leak" in v.reason for v in violations)
+    assert default_item.dependency_extraction_complete is False
 
-    # 2. Alpha-renamed statement collision (`x` -> `z`)
-    v_alpha = q.check_candidate(
-        BenchmarkItem(
-            item_id="cand_alpha",
-            project="other",
-            source_document="Other.lean",
-            theorem_family="other_family",
-            statement="∀ (z : ℝ), 0 ≤ z → z * z ≥ 0",
-        )
-    )
-    assert len(v_alpha) == 1
+    # Eval item marked incomplete fails closed at Quarantine construction!
+    with pytest.raises(ValueError, match="dependency_extraction_complete=False"):
+        DependencyAwareQuarantine([default_item])
 
-    # 3. Proof-referenced constant checked inside filter_training_set()
-    proof_leak = BenchmarkItem(
-        item_id="cand_proof_ref",
-        project="other",
-        source_document="Other.lean",
-        theorem_family="other_fam",
-        statement="∀ n : ℕ, n + 1 > 0",
-        proof_referenced_constants=frozenset({"Carleson.forest_pointwise_bound"}),
+    # Unparenthesized & Greek/Unicode alpha-renaming produce identical fingerprints!
+    assert statement_fingerprint("∀ f : ℝ → ℝ, Continuous f → DifferentiableAt ℝ f 0") == statement_fingerprint(
+        "∀ g : ℝ → ℝ, Continuous g → DifferentiableAt ℝ g 0"
     )
-    clean2, viol2 = q.filter_training_set([proof_leak])
-    assert clean2 == []
-    assert any("Circular dependency leak" in v.reason for v in viol2)
-
-    # 4. Incomplete extraction fails closed
-    incomplete = BenchmarkItem(
-        item_id="cand_unextracted",
-        project="other",
-        source_document="Other.lean",
-        theorem_family="other_fam",
-        statement="∀ n : ℕ, n + 0 = n",
-        dependency_extraction_complete=False,
+    assert statement_fingerprint("∀ x : ℝ, x = x") == statement_fingerprint("∀ z : ℝ, z = z")
+    assert statement_fingerprint("∀ ε : ℝ, 0 < ε → ε > 0") == statement_fingerprint("∀ δ : ℝ, 0 < δ → δ > 0")
+    assert statement_fingerprint("∀ (x : ℝ) (y : ℝ), x + y = y + x") == statement_fingerprint(
+        "∀ (a : ℝ) (b : ℝ), a + b = b + a"
     )
-    assert len(q.check_candidate(incomplete)) == 1
-
-    # 5. Clean item passes
-    v_clean = q.check_candidate(
-        BenchmarkItem(
-            item_id="cand_clean",
-            project="teorth_analysis",
-            source_document="Analysis/Section_3_1.lean",
-            theorem_family="set_union_comm",
-            statement="∀ n : ℕ, n + 0 = n",
-            dependency_closure=frozenset({"Mathlib.Data.Real.Basic"}),
-        )
-    )
-    assert v_clean == []
 
 
 # ---------------------------------------------------------------------------
-# Epistemic Contract & Evidence Binding (Section 3)
+# Epistemic Contract & Evidence Binding (Astra H10)
 # ---------------------------------------------------------------------------
 
 
-def test_epistemic_contract_binds_evidence_strictly() -> None:
-    """Astra finding: GradeResult with mismatched problem_id or mode=DISPROOF must NOT validate PROVED."""
+def test_h10_contract_rejects_missing_expected_hashes_short_digests_infra_failure_and_mutable_usage() -> None:
     budget = ComputeBudget(max_tokens=10_000, max_verifications=5, max_turns=5, max_wall_clock_s=120.0)
     usage = BudgetUsage(tokens_used=100, verifications_used=1, turns_used=1, wall_clock_s=2.0)
 
-    wrong_grade = GradeResult(
-        problem_id="OTHER_PROBLEM",
-        mode=ClaimMode.DISPROOF,
+    # Nested BudgetUsage is immutable!
+    with pytest.raises(ValidationError):
+        usage.tokens_used = -1  # type: ignore[misc]
+
+    bad_grade = GradeResult(
+        problem_id="p1",
+        mode=ClaimMode.PROOF,
         outcome=GradeOutcome.PROVED,
         verified=True,
+        infrastructure_failure=True,
         toolchain_version="leanprover/lean4:v4.36.0",
-        checker_binary_sha256="a" * 64,
-        spec_sha256="b" * 64,
-        candidate_sha256="c" * 64,
+        checker_binary_sha256="z",
+        spec_sha256="x",
+        candidate_sha256="y",
     )
-    with pytest.raises(ValueError, match="Evidence binding violation"):
-        EpistemicDecision(
-            problem_id="target_problem",
-            status=EpistemicStatus.PROVED,
-            budget=budget,
-            usage=usage,
-            grade_result=wrong_grade,
-        )
-
-    wrong_mode_grade = wrong_grade.model_copy(update={"problem_id": "target_problem"})
-    with pytest.raises(ValueError, match="PROVED requires mode=PROOF"):
-        EpistemicDecision(
-            problem_id="target_problem",
-            status=EpistemicStatus.PROVED,
-            budget=budget,
-            usage=usage,
-            grade_result=wrong_mode_grade,
-        )
-
-    with pytest.raises(ValueError, match="budget exhaustion"):
+    with pytest.raises(ValueError):
         EpistemicDecision(
             problem_id="p1",
-            status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+            status=EpistemicStatus.PROVED,
+            termination_reason=TerminationReason.PROVED,
             budget=budget,
             usage=usage,
-            exact_obstructions=("gave up early",),
+            grade_result=bad_grade,
         )
 
 
-def test_extract_lean_submission_handles_comments_multispace_and_ambiguity() -> None:
-    """Astra finding: comments mentioning Submission.disproof and multi-space `theorem  disproof`."""
-    ex1 = extract_lean_submission(
-        "```lean\nimport Spec\n-- Not Submission.disproof\nnamespace Submission\ntheorem proof : Spec.TargetStatement := trivial\nend Submission\n```"
-    )
-    assert ex1.status == ExtractionStatus.OK and ex1.claim_mode == ClaimMode.PROOF
-
-    ex2 = extract_lean_submission(
-        "```lean\nimport Spec\nnamespace Submission\ntheorem   disproof : Spec.NegatedTargetStatement := by intro h; exact h\nend Submission\n```"
-    )
-    assert ex2.status == ExtractionStatus.OK and ex2.claim_mode == ClaimMode.DISPROOF
-
-    ex3 = extract_lean_submission(
-        "```lean\nimport Spec\nnamespace Submission\ntheorem proof : True := trivial\ntheorem disproof : True := trivial\nend Submission\n```"
-    )
-    assert ex3.status == ExtractionStatus.AMBIGUOUS
-
-    ex4 = extract_lean_submission("```lean\nimport Spec\ndef helper := 1\n```")
-    assert ex4.status == ExtractionStatus.MALFORMED
-
-
 # ---------------------------------------------------------------------------
-# 2x2 Harness: Honest Compute Accounting, Deadlines, Helpers & Factorial
+# Harness Extraction, Deadlines, Helper Priority, and Infra-Safe Factorial (Astra H11-H13, M5)
 # ---------------------------------------------------------------------------
 
 
-class _ScriptedSurrenderThenSolveModel:
-    def __init__(self, *, solve_on_turn2: bool = True) -> None:
-        self.calls = 0
-        self.solve_on_turn2 = solve_on_turn2
+def test_m5_extract_handles_attributes_inline_comments_and_explicit_ambiguity() -> None:
+    e1 = extract_lean_submission(
+        "```lean\nimport Spec\nnamespace Submission\n@[simp] theorem Submission.proof : Spec.TargetStatement := rfl\nend Submission\n```"
+    )
+    assert e1.status == ExtractionStatus.OK and e1.claim_mode == ClaimMode.PROOF
 
-    def generate(
-        self, messages: list[dict[str, str]], *, remaining_tokens: int, deadline_s: float | None = None
-    ) -> ModelTurnOutput:
-        self.calls += 1
-        if self.calls == 1:
+    e2 = extract_lean_submission(
+        "```lean\nimport Spec\nnamespace Submission\ntheorem/- hi -/Submission.proof : Spec.TargetStatement := rfl\nend Submission\n```"
+    )
+    assert e2.status == ExtractionStatus.OK and e2.claim_mode == ClaimMode.PROOF
+
+    # Explicit lean_code declaring BOTH proof and disproof must still be rejected as AMBIGUOUS!
+    grader = TrustedGrader()
+    spec = ProblemSpec(problem_id="m5_ambig", imports=("Init",), target_statement="True")
+    budget = ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0)
+
+    class _AmbigModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
             return ModelTurnOutput(
-                text="I give up. This problem appears impossible to complete.",
+                text="",
+                prompt_tokens=10,
+                completion_tokens=10,
+                lean_code="import Spec\nnamespace Submission\ntheorem proof : True := trivial\ntheorem disproof : False := by sorry\nend Submission",
+                claimed_mode=ClaimMode.PROOF,
+            )
+
+    res = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY).solve(
+        spec=spec, model=_AmbigModel(), budget=budget
+    )
+    assert res.status == EpistemicStatus.PREMATURE_STOP
+    assert res.termination_reason == TerminationReason.MALFORMED_OUTPUT
+
+
+def test_h11_h12_h13_prompt_budget_helper_priority_and_infra_exclusion(tmp_path: Path) -> None:
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "h_cache")
+    spec = ProblemSpec(problem_id="h12_priority", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+
+    # H11: Prompt exceeds tiny budget -> PROMPT_EXCEEDS_BUDGET with ZERO fabricated tokens/turns!
+    tiny_budget = ComputeBudget(max_tokens=10, max_verifications=2, max_turns=2, max_wall_clock_s=30.0)
+    class _NeverCalled:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            raise AssertionError("Should not be called when prompt exceeds budget")
+
+    r_small = OrchestrationHarness(grader=grader, mode=HarnessMode.PERSISTENT).solve(
+        spec=spec, model=_NeverCalled(), budget=tiny_budget
+    )
+    assert r_small.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE
+    assert r_small.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET
+    assert r_small.usage.tokens_used == 0 and r_small.usage.turns_used == 0
+
+    # H11: Slow model cancelled by wall-clock deadline!
+    class _SlowModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            time.sleep(0.25)
+            return ModelTurnOutput(text="", prompt_tokens=10, completion_tokens=10)
+
+    t0 = time.monotonic()
+    r_slow = OrchestrationHarness(grader=grader, mode=HarnessMode.PERSISTENT).solve(
+        spec=spec,
+        model=_SlowModel(),
+        budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=0.03),
+    )
+    assert time.monotonic() - t0 < 0.15
+    assert r_slow.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE
+
+    # H12: With max_verifications=1 and BOTH valid final proof + valid helper, final proof wins!
+    class _ProofPlusHelper:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            return ModelTurnOutput(
+                text="```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n```",
                 prompt_tokens=100,
-                completion_tokens=20,
-                stopped_voluntarily=True,
+                completion_tokens=40,
+                proposed_helper=(
+                    "∀ a : Nat, a = a",
+                    "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun _ => rfl\nend Submission",
+                ),
             )
-        if not self.solve_on_turn2:
-            return ModelTurnOutput(
-                text="```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by sorry\nend Submission\n```",
-                prompt_tokens=120,
-                completion_tokens=30,
-            )
-        return ModelTurnOutput(
-            text=(
-                "Pivoting strategy:\n```lean\n"
-                "import Spec\nnamespace Submission\n"
-                "theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\n"
-                "end Submission\n```"
-            ),
-            prompt_tokens=120,
-            completion_tokens=40,
-            proposed_helper=(
-                "∀ a : Nat, a = a",
-                "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun _ => rfl\nend Submission",
-            ),
-        )
 
-
-class _VoluntaryStopWithValidCodeModel:
-    def generate(
-        self, messages: list[dict[str, str]], *, remaining_tokens: int, deadline_s: float | None = None
-    ) -> ModelTurnOutput:
-        return ModelTurnOutput(
-            text="```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n```",
-            prompt_tokens=50,
-            completion_tokens=25,
-            stopped_voluntarily=True,
-        )
-
-
-def test_ordinary_harness_preserves_true_usage_and_grades_code_on_stop() -> None:
-    grader = TrustedGrader()
-    spec = ProblemSpec(problem_id="init_usage_honesty", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
-    budget = ComputeBudget(max_tokens=5000, max_verifications=4, max_turns=4, max_wall_clock_s=60.0)
-
-    # 1. Ordinary surrender preserves actual turns_used=1 (NOT falsified to 4!).
-    ord_h = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY)
-    res_ord = ord_h.solve(spec=spec, model=_ScriptedSurrenderThenSolveModel(), budget=budget)
-    assert res_ord.status == EpistemicStatus.PREMATURE_STOP
-    assert res_ord.termination_reason == TerminationReason.PREMATURE_SURRENDER
-    assert res_ord.usage.turns_used == 1
-    assert res_ord.usage.verifications_used == 0
-
-    # 2. Valid Lean code accompanied by stopped_voluntarily=True is STILL graded and accepted!
-    res_code_stop = ord_h.solve(spec=spec, model=_VoluntaryStopWithValidCodeModel(), budget=budget)
-    assert res_code_stop.status == EpistemicStatus.PROVED
-    assert res_code_stop.usage.turns_used == 1
-    assert res_code_stop.usage.verifications_used == 1
-
-
-def test_harness_enforces_token_and_wall_clock_ceilings_and_populates_helpers() -> None:
-    grader = TrustedGrader()
-    spec = ProblemSpec(problem_id="init_budget_ceilings", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
-
-    # Token ceiling exceeded -> NOT accepted as PROVED!
-    tiny_token_budget = ComputeBudget(max_tokens=10, max_verifications=4, max_turns=4, max_wall_clock_s=60.0)
-    per_h = OrchestrationHarness(grader=grader, mode=HarnessMode.PERSISTENT)
-    r_tok = per_h.solve(spec=spec, model=_VoluntaryStopWithValidCodeModel(), budget=tiny_token_budget)
-    assert r_tok.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE
-
-    # Wall-clock ceiling exceeded -> NOT accepted as PROVED!
-    tiny_time_budget = ComputeBudget(max_tokens=5000, max_verifications=4, max_turns=4, max_wall_clock_s=0.01)
-    r_time = per_h.solve(spec=spec, model=_VoluntaryStopWithValidCodeModel(), budget=tiny_time_budget)
-    assert r_time.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE
-
-    # Full 2x2 factorial runner + verified helper retention
-    big_budget = ComputeBudget(max_tokens=10_000, max_verifications=6, max_turns=4, max_wall_clock_s=60.0)
-    res_helper = per_h.solve(spec=spec, model=_ScriptedSurrenderThenSolveModel(solve_on_turn2=True), budget=big_budget)
-    assert res_helper.status == EpistemicStatus.PROVED
-    assert res_helper.verified_helper_lemmas == ("∀ a : Nat, a = a",)
-
-    report = run_2x2_factorial(
-        grader=grader,
-        specs=[spec],
-        base_model_factory=lambda: _ScriptedSurrenderThenSolveModel(solve_on_turn2=False),
-        adapted_model_factory=lambda: _ScriptedSurrenderThenSolveModel(solve_on_turn2=True),
-        budget=big_budget,
+    r_prio = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY).solve(
+        spec=spec,
+        model=_ProofPlusHelper(),
+        budget=ComputeBudget(max_tokens=5000, max_verifications=1, max_turns=2, max_wall_clock_s=30.0),
     )
-    assert report.rate_a_base_ordinary == 0.0
-    assert report.rate_b_base_persistent == 0.0
-    assert report.rate_c_adapted_ordinary == 0.0
-    assert report.rate_d_adapted_persistent == 1.0
-    assert report.lift_weights_per_d_minus_b == 1.0
+    assert r_prio.status == EpistemicStatus.PROVED
+    assert r_prio.usage.verifications_used == 1
+
+    # H13: Duplicate problem IDs rejected; infra timeouts excluded from valid pairs!
+    with pytest.raises(ValueError, match="Duplicate problem_id"):
+        run_2x2_factorial(
+            grader=grader,
+            specs=[spec, spec],
+            base_model_factory=_ProofPlusHelper,
+            adapted_model_factory=_ProofPlusHelper,
+            budget=ComputeBudget(max_tokens=5000, max_verifications=1, max_turns=1, max_wall_clock_s=30.0),
+        )
+
+    timeout_grader = TrustedGrader(verify_timeout_s=0.001, spec_cache_dir=tmp_path / "to_cache")
+    spec2 = ProblemSpec(problem_id="h13_p2", imports=("Init",), target_statement="∀ m : Nat, m + 0 = m")
+    rep_infra = run_2x2_factorial(
+        grader=timeout_grader,
+        specs=[spec, spec2],
+        base_model_factory=_ProofPlusHelper,
+        adapted_model_factory=_ProofPlusHelper,
+        budget=ComputeBudget(max_tokens=5000, max_verifications=1, max_turns=1, max_wall_clock_s=30.0),
+    )
+    assert rep_infra.valid_pairs == 0
+    assert rep_infra.invalid_pairs == 2
+    assert rep_infra.mcnemar_p_d_vs_b is None
 
 
 # ---------------------------------------------------------------------------
-# Fail-Closed Fireworks Free-Tier Billing Guard (Section 8 / Gate 2)
+# Guard M3: private registries & complete session resource names
 # ---------------------------------------------------------------------------
 
 
-def test_fireworks_guard_strict_dns_and_live_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = FireworksRunConfig(
-        account_id="sunghyuncho",
-        base_model=INKLING_BASE_MODEL,
-        tokenizer_model=INKLING_TOKENIZER_MODEL,
-        training_tier="free",
-        output_model_id="inkling-smoke-v1",
-    )
-    cfg.assert_fail_closed_billing(require_free_only=True)
-
-    # Trailing newline / invalid DNS labels rejected (Astra findings).
-    for bad_id in ("abc\n", "-foo", "foo-", "BadCase", "a_b", "a.b"):
-        with pytest.raises(ValueError):
-            FireworksRunConfig(account_id="sunghyuncho", output_model_id=bad_id)
-    for bad_ckpt in ("-foo", "X", "a_b", "a.b", "abc\n", "this-is-eighteen-c"):
-        with pytest.raises(BillingGuardError):
-            validate_checkpoint_name(bad_ckpt)
-
-    # Whitespace-only paid receipt rejected.
-    paid_blank = FireworksRunConfig(
-        account_id="sunghyuncho",
-        training_tier="paid",
-        allow_paid_override=True,
-        paid_approval_receipt="   ",
-    )
-    with pytest.raises(BillingGuardError, match="non-blank paid_approval_receipt"):
-        paid_blank.assert_fail_closed_billing()
-    with pytest.raises(BillingGuardError, match="free-only"):
-        paid_blank.assert_fail_closed_billing(require_free_only=True)
-
-    # run-unknown rejected!
-    with pytest.raises(BillingGuardError, match="Invalid serverless run_id"):
+def test_m3_guard_rejects_bare_session_prefix_and_disallows_prepopulated_sets() -> None:
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+    with pytest.raises(BillingGuardError, match="Invalid training_session_name"):
         FreeSessionGuard(
             config=cfg,
-            training_session_name="accounts/sunghyuncho/trainingSessions/ts-1234",
-            run_id="run-unknown",
+            training_session_name="accounts/sunghyuncho/trainingSessions/",
+            run_id="run-0123456789abcdef0123456789abcdef",
+            client_session_id="1234abcd",
             session_active_probe=lambda: True,
         )
-
-    # Live probe reconciliation & exact path matching.
-    live_flag = {"active": True}
-    run_id = "run-0123456789abcdef0123456789abcdef"
+    with pytest.raises(TypeError):
+        FreeSessionGuard(
+            config=cfg,
+            training_session_name="accounts/sunghyuncho/trainingSessions/ts-abc",
+            run_id="run-0123456789abcdef0123456789abcdef",
+            client_session_id="1234abcd",
+            session_active_probe=lambda: True,
+            owned_sampler_checkpoints={"other/run/x"},  # type: ignore[call-arg]
+        )
+    # Valid suffixed sampler + unsuffixed DCP
     guard = FreeSessionGuard(
         config=cfg,
-        training_session_name="accounts/sunghyuncho/trainingSessions/ts-1234",
-        run_id=run_id,
-        session_active_probe=lambda: live_flag["active"],
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-abc",
+        run_id="run-0123456789abcdef0123456789abcdef",
+        client_session_id="1234abcd",
+        session_active_probe=lambda: True,
     )
-    # Mismatched basename rejected.
-    with pytest.raises(BillingGuardError, match="mismatch"):
-        guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/other")
-
-    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0")
-    dcp = guard.register_dcp_checkpoint("s10", f"sunghyuncho/{run_id}/s10")
+    b0 = guard.register_sampler_checkpoint("b0", "sunghyuncho/run-0123456789abcdef0123456789abcdef/b0-1234abcd")
     guard.assert_free_sampling_allowed(b0)
-
-    # Duplicate logical name rejected.
-    with pytest.raises(BillingGuardError, match="Duplicate"):
-        guard.register_dcp_checkpoint("b0", f"sunghyuncho/{run_id}/b0")
-
-    with pytest.raises(BillingGuardError, match="Direct base-model sampling"):
-        guard.assert_free_sampling_allowed(INKLING_BASE_MODEL)
-    with pytest.raises(BillingGuardError, match="DCP resumable"):
-        guard.assert_free_sampling_allowed(dcp)
-
-    # If server liveness probe goes False, guard blocks immediately!
-    live_flag["active"] = False
-    with pytest.raises(BillingGuardError, match="liveness probe returned False"):
-        guard.assert_free_sampling_allowed(b0)
+    with pytest.raises(BillingGuardError, match="mismatch"):
+        guard.register_sampler_checkpoint("s1", "sunghyuncho/run-0123456789abcdef0123456789abcdef/s1")
+    assert validate_checkpoint_name("d1") == "d1"

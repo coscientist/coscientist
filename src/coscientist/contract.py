@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 class EpistemicStatus(StrEnum):
     PROVED = "PROVED"
     DISPROVED = "DISPROVED"
@@ -21,9 +24,11 @@ class TerminationReason(StrEnum):
     PROVED = "PROVED"
     DISPROVED = "DISPROVED"
     BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    PROMPT_EXCEEDS_BUDGET = "PROMPT_EXCEEDS_BUDGET"
     VOLUNTARY_STOP = "VOLUNTARY_STOP"
     PREMATURE_SURRENDER = "PREMATURE_SURRENDER"
     MALFORMED_OUTPUT = "MALFORMED_OUTPUT"
+    INFRASTRUCTURE_FAILURE = "INFRASTRUCTURE_FAILURE"
 
 
 class ComputeBudget(BaseModel):
@@ -36,13 +41,18 @@ class ComputeBudget(BaseModel):
 
 
 class BudgetUsage(BaseModel):
-    tokens_used: int = 0
-    prompt_tokens_used: int = 0
-    completion_tokens_used: int = 0
-    verifications_used: int = 0
-    turns_used: int = 0
-    wall_clock_s: float = 0.0
+    """Strictly immutable, nonnegative compute usage accounting (closes Astra H10)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tokens_used: int = Field(default=0, ge=0)
+    prompt_tokens_used: int = Field(default=0, ge=0)
+    completion_tokens_used: int = Field(default=0, ge=0)
+    verifications_used: int = Field(default=0, ge=0)
+    turns_used: int = Field(default=0, ge=0)
+    wall_clock_s: float = Field(default=0.0, ge=0.0)
     budget_overrun: bool = False
+    infrastructure_failures: int = Field(default=0, ge=0)
 
     def is_exhausted(self, budget: ComputeBudget) -> bool:
         return (
@@ -69,9 +79,10 @@ class RepairProposal(BaseModel):
 
 class EpistemicDecision(BaseModel):
     """
-    Immutable, evidence-bound verdict enforcing the strict three-way epistemic contract (Section 3).
-    Binds GradeResult strictly to problem_id, expected_spec_sha256, claim mode, outcome, and
-    checker binary identity.
+    Immutable, strictly evidence-bound verdict enforcing the three-way epistemic contract (Section 3).
+    Closes Astra H10: requires valid 64-hex digests, independently supplied expected_spec_sha256
+    and expected_checker_binary_sha256, consistent termination_reason, zero infrastructure_failure,
+    and positive usage on PROVED/DISPROVED.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -81,13 +92,14 @@ class EpistemicDecision(BaseModel):
     termination_reason: TerminationReason = TerminationReason.BUDGET_EXHAUSTED
     allow_premature_stop: bool = False
     expected_spec_sha256: str | None = None
+    expected_checker_binary_sha256: str | None = None
     budget: ComputeBudget
     usage: BudgetUsage
     grade_result: GradeResult | None = None
     verified_helper_lemmas: tuple[str, ...] = Field(default_factory=tuple)
     exact_obstructions: tuple[str, ...] = Field(default_factory=tuple)
     failed_approaches: tuple[str, ...] = Field(default_factory=tuple)
-    surrender_intercepts: int = 0
+    surrender_intercepts: int = Field(default=0, ge=0)
     decoupled_repair: RepairProposal | None = None
 
     @model_validator(mode="after")
@@ -97,28 +109,45 @@ class EpistemicDecision(BaseModel):
                 raise ValueError(f"Contract violation: {self.status} requires a TrustedGrader GradeResult.")
             if self.grade_result.trusted is not True or not self.grade_result.verified:
                 raise ValueError(f"Contract violation: {self.status} requires trusted=True and verified=True.")
+            if self.grade_result.infrastructure_failure:
+                raise ValueError("Evidence binding violation: GradeResult with infrastructure_failure=True cannot verify.")
             if self.grade_result.problem_id != self.problem_id:
                 raise ValueError(
                     f"Evidence binding violation: GradeResult.problem_id ({self.grade_result.problem_id!r}) "
                     f"!= EpistemicDecision.problem_id ({self.problem_id!r})."
                 )
-            if self.expected_spec_sha256 and self.grade_result.spec_sha256 != self.expected_spec_sha256:
+            if not self.expected_spec_sha256 or not _SHA256_RE.fullmatch(self.expected_spec_sha256):
+                raise ValueError("Evidence binding violation: PROVED/DISPROVED requires valid 64-hex expected_spec_sha256.")
+            if not self.expected_checker_binary_sha256 or not _SHA256_RE.fullmatch(self.expected_checker_binary_sha256):
+                raise ValueError(
+                    "Evidence binding violation: PROVED/DISPROVED requires valid 64-hex expected_checker_binary_sha256."
+                )
+            if self.grade_result.spec_sha256 != self.expected_spec_sha256:
                 raise ValueError(
                     f"Evidence binding violation: GradeResult.spec_sha256 ({self.grade_result.spec_sha256!r}) "
                     f"!= expected_spec_sha256 ({self.expected_spec_sha256!r})."
                 )
-            if not self.grade_result.spec_sha256 or not self.grade_result.candidate_sha256:
-                raise ValueError("Evidence binding violation: missing spec_sha256 or candidate_sha256.")
-            if not self.grade_result.checker_binary_sha256:
-                raise ValueError("Evidence binding violation: missing checker_binary_sha256.")
+            if self.grade_result.checker_binary_sha256 != self.expected_checker_binary_sha256:
+                raise ValueError(
+                    f"Evidence binding violation: GradeResult.checker_binary_sha256 "
+                    f"({self.grade_result.checker_binary_sha256!r}) != expected_checker_binary_sha256."
+                )
+            if not _SHA256_RE.fullmatch(self.grade_result.candidate_sha256):
+                raise ValueError("Evidence binding violation: candidate_sha256 must be a valid 64-hex digest.")
+            if self.usage.turns_used < 1 or self.usage.verifications_used < 1:
+                raise ValueError("Evidence binding violation: PROVED/DISPROVED requires turns_used >= 1 and verifications_used >= 1.")
 
             if self.status == EpistemicStatus.PROVED:
+                if self.termination_reason != TerminationReason.PROVED:
+                    raise ValueError(f"Contract violation: PROVED requires termination_reason=PROVED, got {self.termination_reason}.")
                 if self.grade_result.mode != ClaimMode.PROOF or self.grade_result.outcome != GradeOutcome.PROVED:
                     raise ValueError(
                         f"Contract violation: PROVED requires mode=PROOF & outcome=PROVED, "
                         f"got mode={self.grade_result.mode}, outcome={self.grade_result.outcome}."
                     )
             else:
+                if self.termination_reason != TerminationReason.DISPROVED:
+                    raise ValueError(f"Contract violation: DISPROVED requires termination_reason=DISPROVED, got {self.termination_reason}.")
                 if self.grade_result.mode != ClaimMode.DISPROOF or self.grade_result.outcome != GradeOutcome.DISPROVED:
                     raise ValueError(
                         f"Contract violation: DISPROVED requires mode=DISPROOF & outcome=DISPROVED (¬P), "
@@ -126,10 +155,14 @@ class EpistemicDecision(BaseModel):
                     )
 
         elif self.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE:
-            if not self.usage.is_exhausted(self.budget):
+            allowed_non_exhausted = self.termination_reason in (
+                TerminationReason.PROMPT_EXCEEDS_BUDGET,
+                TerminationReason.INFRASTRUCTURE_FAILURE,
+            )
+            if not allowed_non_exhausted and not self.usage.is_exhausted(self.budget):
                 raise ValueError(
                     "Contract violation: UNRESOLVED_WITH_EVIDENCE is permitted ONLY upon genuine "
-                    "compute/token/verification/turn/wall-clock budget exhaustion — never premature surrender."
+                    "compute/token/verification/turn/wall-clock exhaustion (or prompt-exceeds-budget / infra fault)."
                 )
             if not self.exact_obstructions and not self.failed_approaches:
                 raise ValueError(

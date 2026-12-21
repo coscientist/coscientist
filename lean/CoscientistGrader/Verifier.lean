@@ -26,11 +26,17 @@ def forbiddenImportRoots : NameSet :=
     |>.insert `Lean
     |>.insert `Lake
 
+inductive ClaimKind where
+  | direct
+  | canonicalNegation
+  deriving Repr, BEq
+
 structure VerifyConfig where
   specModule : Name
   candidateOlean : System.FilePath
   submissionConst : Name
   expectedConst : Name
+  claimKind : ClaimKind := .direct
   deriving Repr
 
 structure VerifyReport where
@@ -171,15 +177,16 @@ private def mkFail (cfg : VerifyConfig) (msg : String)
 
 /--
 Verify an untrusted `Candidate.olean` against a locked trusted `Spec` module.
-NEVER executes untrusted environment extensions, plugins, tactics, or `initialize` hooks:
+Key security invariants:
 - Trusted `Spec` is loaded with `trustLevel := 0`, `plugins := #[]`, `loadExts := false`.
 - Untrusted `Candidate.olean` is read as raw `ModuleData` via `Lean.readModuleData`
-  (and the checker process itself runs inside an OS read-only no-network sandbox).
-- Requires direct import of `Spec` and clean whole-module zero-sorry / zero-extra-axiom hygiene
-  across EVERY constant declared in `Candidate.olean` as well as the locked `Spec` module.
-- Replays every candidate declaration through the Lean 4 kernel (`Kernel.Environment.replay`),
-  typechecks `_coscientist_kernel_verified_target : Spec.<Expected> := Submission.<Mode>`,
-  and audits transitive axioms strictly to `{propext, Classical.choice, Quot.sound}`.
+  inside an OS read-only no-network sandbox.
+- For `ClaimKind.canonicalNegation` (DISPROOF), the checker constructs the canonical kernel
+  expression `Expr.app (Expr.const `Not []) (Expr.const cfg.expectedConst [])` directly,
+  AND independently verifies that `Spec.NegatedTargetStatement` agrees structurally with
+  `_root_.Not Spec.TargetStatement` — defeating prelude/notation negation hijacking (Astra C4).
+- Requires direct import of `Spec` and whole-module zero-sorry / zero-extra-axiom hygiene
+  across every constant in `Candidate.olean` and `Spec`.
 -/
 def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
   let fail (msg : String) (imports : Array Name := #[]) (replayed : Nat := 0) : IO VerifyReport :=
@@ -205,6 +212,27 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
     | _ => pure ()
     if expectedInfo.type != Expr.sort Level.zero then
       return ← fail s!"Locked expected statement '{cfg.expectedConst}' must have type Prop (got non-Prop type)"
+
+    -- Construct the exact kernel target type (immune to source-level notation hijacking!).
+    let targetExpr : Expr ←
+      match cfg.claimKind with
+      | .direct => pure (Expr.const cfg.expectedConst [])
+      | .canonicalNegation =>
+        -- Verify core `Not` exists in Init (not shadowed in Spec).
+        if (baseKernelEnv.find? `Not).isNone then
+          return ← fail "Core constant `Not` missing from trusted base environment"
+        let canonicalNot := Expr.app (Expr.const `Not []) (Expr.const cfg.expectedConst [])
+        -- Also verify that Spec.NegatedTargetStatement (if exported) matches canonical `Not expectedConst`!
+        let negName := Name.str cfg.specModule "NegatedTargetStatement"
+        match baseKernelEnv.find? negName with
+        | some (.defnInfo negInfo) =>
+          if negInfo.value != canonicalNot then
+            return ← fail s!"Spec integrity violation: '{negName}' does not elaborate to canonical `_root_.Not {cfg.expectedConst}` (possible notation/prelude hijacking)"
+        | some _ =>
+          return ← fail s!"Spec integrity violation: '{negName}' is not a definition"
+        | none =>
+          return ← fail s!"Spec integrity violation: '{negName}' missing from spec module '{cfg.specModule}'"
+        pure canonicalNot
 
     -- Audit all locally-declared constants in the locked Spec module so no unused `sorry` can lurk in Spec.
     let specModIdx? := baseEnv.getModuleIdx? cfg.specModule
@@ -285,7 +313,6 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
       candidateNameSet := candidateNameSet.insert nm
       newConstants := newConstants.insert nm ci
 
-    -- Pre-validate inductive/ctor/rec internal consistency so malformed oleans produce clean errors instead of panics.
     for (nm, ci) in newConstants.toList do
       match ci with
       | .inductInfo info =>
@@ -304,14 +331,13 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
             return ← fail s!"Malformed recursor '{nm}': parent inductive '{m}' missing from candidate .olean" importedModules
       | _ => pure ()
 
-    -- Ensure the required submission constant was actually declared by the candidate.
     if !candidateNameSet.contains cfg.submissionConst then
       return ← fail s!"Required submission theorem '{cfg.submissionConst}' was not declared by candidate" importedModules
 
     -- 6. Replay all candidate declarations through the Lean 4.36.0 kernel from scratch.
     let replayedEnv ← Lean.Kernel.Environment.replay newConstants baseKernelEnv
 
-    -- 7. Confirm submissionConst is a universe-monomorphic kernel theorem matching expectedConst.
+    -- 7. Confirm submissionConst is a universe-monomorphic kernel theorem matching `targetExpr`.
     let some subInfo := replayedEnv.find? cfg.submissionConst
       | return ← fail s!"Submission constant '{cfg.submissionConst}' missing after kernel replay" importedModules newConstants.size
     match subInfo with
@@ -321,7 +347,6 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
     | _ =>
       return ← fail s!"Submission '{cfg.submissionConst}' must be a `theorem`/`lemma`, not a definition/opaque/inductive" importedModules newConstants.size
 
-    -- Synthesize a direct kernel check proving `expectedConst` from `submissionConst`.
     let witnessName := `_coscientist_kernel_verified_target
     if (replayedEnv.find? witnessName).isSome then
       return ← fail "Candidate unlawfully defined reserved verification symbol '_coscientist_kernel_verified_target'" importedModules newConstants.size
@@ -329,7 +354,7 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
     let checkDecl := Declaration.thmDecl {
       name := witnessName
       levelParams := []
-      type := Expr.const cfg.expectedConst []
+      type := targetExpr
       value := Expr.const cfg.submissionConst []
     }
     let finalEnv ←
@@ -337,10 +362,9 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
       | .ok env => pure env
       | .error ex =>
         let msg ← (ex.toMessageData {}).toString
-        return ← fail s!"Kernel rejected '{cfg.submissionConst}' as a proof of '{cfg.expectedConst}': {msg}" importedModules newConstants.size
+        return ← fail s!"Kernel rejected '{cfg.submissionConst}' as a proof of canonical target ({cfg.expectedConst}, kind={repr cfg.claimKind}): {msg}" importedModules newConstants.size
 
-    -- 8. Exhaustive transitive dependency & axiom audit over `witnessName` AND every candidate declaration
-    -- (whole-module zero-sorry / zero-extra-axiom hygiene so training artifacts stay completely clean).
+    -- 8. Exhaustive transitive dependency & axiom audit over `witnessName` AND every candidate declaration.
     let (_, targetAuditSt) ← (auditConst finalEnv witnessName).run {}
     if let some err := targetAuditSt.error then
       return ← fail err importedModules newConstants.size
@@ -366,7 +390,6 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         error := some s!"Disallowed axioms detected in proof dependency graph: [{badStr}]"
       }
 
-    -- Audit ALL other constants declared in Candidate.olean (prevents unused `sorry` / bad-axiom contamination).
     let (_, wholeAuditSt) ← (do
       for nm in modData.constNames do
         auditConst finalEnv nm

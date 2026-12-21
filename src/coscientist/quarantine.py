@@ -6,64 +6,82 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
-_BINDER_GROUP_RE = re.compile(r"(∀|∃|fun)\s+((?:\([^()]+\)|[A-Za-z_][A-Za-z0-9_']*)+)\s*(,|=>)")
+
+# Matches Unicode Lean identifiers (including Greek letters like ε, δ, α, β — closes Astra H8).
+_IDENT_RE = re.compile(r"[^\W\d_][\w']*|\b_[\w']+", re.UNICODE)
+_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s+([^,=>]+?)(,|\s=>)")
+
+
+def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter: list[int]) -> str:
+    """
+    Canonicalize bound variable names inside BOTH parenthesized (`(x y : ℝ) (f : ℝ → ℝ)`)
+    and unparenthesized (`x y : ℝ`, `f : ℝ → ℝ`, `ε : ℝ`) Lean binder lists.
+    """
+    if "(" in seg:
+        def _ren_paren(pm: re.Match[str]) -> str:
+            inner = pm.group(1)
+            if ":" in inner:
+                lhs, rhs = inner.split(":", 1)
+                renamed = []
+                for tok in lhs.split():
+                    if _IDENT_RE.fullmatch(tok):
+                        if tok not in var_map:
+                            counter[0] += 1
+                            var_map[tok] = f"__v{counter[0]}"
+                        renamed.append(var_map[tok])
+                    else:
+                        renamed.append(tok)
+                return f"({' '.join(renamed)} :{rhs})"
+            return pm.group(0)
+
+        return re.sub(r"\(([^()]+)\)", _ren_paren, seg)
+
+    if ":" in seg:
+        lhs, rhs = seg.split(":", 1)
+        renamed = []
+        for tok in lhs.split():
+            if _IDENT_RE.fullmatch(tok):
+                if tok not in var_map:
+                    counter[0] += 1
+                    var_map[tok] = f"__v{counter[0]}"
+                renamed.append(var_map[tok])
+            else:
+                renamed.append(tok)
+        return f"{' '.join(renamed)} :{rhs}"
+
+    renamed = []
+    for tok in seg.split():
+        if _IDENT_RE.fullmatch(tok):
+            if tok not in var_map:
+                counter[0] += 1
+                var_map[tok] = f"__v{counter[0]}"
+            renamed.append(var_map[tok])
+        else:
+            renamed.append(tok)
+    return " ".join(renamed)
 
 
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, and simple bound variable names (`∀`/`∃`/`fun`)
-    so trivial alpha-renaming (`∀ x : ℝ, ...` vs `∀ y : ℝ, ...`) produces matching fingerprints.
-    Note: full semantic equivalence still relies on theorem-family and elaborated-dependency quarantine.
+    Canonicalize comments, whitespace, and bound variable names (`∀`/`∃`/`fun`,
+    parenthesized or unparenthesized, ASCII or Greek/Unicode) for statement fingerprinting.
     """
-    no_line_comments = re.sub(r"--[^\n]*", "", statement)
-    no_block_comments = re.sub(r"/-.*?-/", "", no_line_comments, flags=re.DOTALL)
-    text = re.sub(r"\s+", " ", no_block_comments).strip()
+    cleaned = strip_lean_comments_and_strings(statement)
+    text = re.sub(r"\s+", " ", cleaned).strip()
 
-    # Alpha-canonicalize bound variable identifiers in binder groups.
     var_map: dict[str, str] = {}
-    counter = 0
+    counter = [0]
 
-    def _collect_binders(match: re.Match[str]) -> str:
-        nonlocal counter
-        quant, binder_part, sep = match.group(1), match.group(2), match.group(3)
+    def _sub_quant(m: re.Match[str]) -> str:
+        quant, bseg, sep = m.group(1), m.group(2).strip(), m.group(3)
+        new_seg = _canonicalize_binders_in_segment(bseg, var_map, counter)
+        return f"{quant} {new_seg}{sep}"
 
-        def _ren_paren(pm: re.Match[str]) -> str:
-            nonlocal counter
-            inner = pm.group(1)
-            if ":" in inner:
-                lhs, rhs = inner.split(":", 1)
-                names = lhs.split()
-                renamed = []
-                for nm in names:
-                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
-                        if nm not in var_map:
-                            counter += 1
-                            var_map[nm] = f"__v{counter}"
-                        renamed.append(var_map[nm])
-                    else:
-                        renamed.append(nm)
-                return f"({' '.join(renamed)} :{rhs})"
-            return pm.group(0)
-
-        if "(" in binder_part:
-            new_binders = re.sub(r"\(([^()]+)\)", _ren_paren, binder_part)
-        else:
-            parts = []
-            for nm in binder_part.split():
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
-                    if nm not in var_map:
-                        counter += 1
-                        var_map[nm] = f"__v{counter}"
-                    parts.append(var_map[nm])
-                else:
-                    parts.append(nm)
-            new_binders = " ".join(parts)
-        return f"{quant} {new_binders} {sep}"
-
-    text = _BINDER_GROUP_RE.sub(_collect_binders, text)
+    text = _QUANT_BINDER_RE.sub(_sub_quant, text)
     for orig, canon in sorted(var_map.items(), key=lambda kv: len(kv[0]), reverse=True):
-        text = re.sub(rf"(?<![A-Za-z0-9_.']){re.escape(orig)}(?![A-Za-z0-9_'])", canon, text)
+        text = re.sub(rf"(?<![\w'.]){re.escape(orig)}(?![\w'])", canon, text, flags=re.UNICODE)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -88,10 +106,8 @@ class BenchmarkItem(BaseModel):
         default_factory=frozenset,
         description="Lean constants referenced inside the item's proof term.",
     )
-    dependency_extraction_complete: bool = Field(
-        default=True,
-        description="Must be True when fail-closed dependency extraction enforcement is active.",
-    )
+    # Fail-closed default: caller must positively attest dependency extraction completed (Astra H8).
+    dependency_extraction_complete: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,12 +120,7 @@ class QuarantineViolation:
 class DependencyAwareQuarantine:
     """
     Dependency-aware evaluation quarantine (Section 5.4).
-    Enforces five orthogonal isolation boundaries:
-      1. Alpha-normalized statement fingerprint collision
-      2. Project + source document isolation
-      3. Theorem family isolation (catches reformulations & mutations)
-      4. Forward & circular dependency isolation (training references eval target or domain-private helper)
-      5. Reverse dependency isolation (training defines a helper that an eval target depends on!)
+    Validates BOTH evaluation and training items fail-closed on dependency extraction completeness.
     """
 
     def __init__(
@@ -132,6 +143,11 @@ class DependencyAwareQuarantine:
         self._private_dep_to_eval: dict[str, str] = {}
 
         for item in self._eval_items:
+            if self._require_extraction and not item.dependency_extraction_complete:
+                raise ValueError(
+                    f"Eval item {item.item_id!r} has dependency_extraction_complete=False; "
+                    "cannot construct fail-closed quarantine over unextracted eval items."
+                )
             self._fp_to_eval[statement_fingerprint(item.statement)] = item.item_id
             self._doc_to_eval[(item.project.lower(), item.source_document.lower())] = item.item_id
             self._family_to_eval[item.theorem_family.lower()] = item.item_id
@@ -144,8 +160,6 @@ class DependencyAwareQuarantine:
     def _is_public_library(self, const_name: str) -> bool:
         if const_name in self._public_constants:
             return True
-        # Note: if an eval item itself lives inside Mathlib, it is ALREADY tracked in `_const_to_eval`,
-        # so direct/circular references to Mathlib eval theorems are still caught via `_const_to_eval`.
         return const_name.startswith(self._public_prefixes)
 
     def check_candidate(
@@ -204,7 +218,6 @@ class DependencyAwareQuarantine:
                         reason=f"Lean constant {candidate.lean_const_name!r} is a frozen eval target.",
                     )
                 )
-            # Reverse dependency leak: eval theorem depends on this candidate helper!
             if candidate.lean_const_name in self._private_dep_to_eval:
                 violations.append(
                     QuarantineViolation(

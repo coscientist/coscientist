@@ -16,7 +16,7 @@ class StructuredAnalysisProblem(BaseModel):
     Structured representation for synthetic or mutated statements so that the non-vacuity
     `witness_statement` (`∃ binders, hyps`) is mechanically derived from the EXACT SAME
     hypotheses used to generate `target_statement` (`∀ binders, hyps → conclusion`).
-    Eliminates disconnected `WitnessStatement := True` bypasses.
+    Eliminates disconnected `WitnessStatement := True` bypasses (Astra H9).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -46,35 +46,94 @@ class StructuredAnalysisProblem(BaseModel):
         )
 
 
-# Hard unconditional trap patterns that are ALWAYS flagged high-risk regardless of unrelated guards.
+def strip_lean_comments_and_strings(src: str) -> str:
+    """
+    Strip `--` line comments, nested `/- ... -/` block comments, and double-quoted string
+    literals, replacing comments with single spaces so adjacent tokens never merge (Astra M5/M6).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    depth = 0
+    in_string = False
+    while i < n:
+        if depth == 0 and not in_string:
+            if src[i] == '"':
+                in_string = True
+                out.append(" ")
+                i += 1
+            elif src[i : i + 2] == "--":
+                out.append(" ")
+                while i < n and src[i] != "\n":
+                    i += 1
+            elif src[i : i + 2] == "/-":
+                depth = 1
+                out.append(" ")
+                i += 2
+            else:
+                out.append(src[i])
+                i += 1
+        elif in_string:
+            if src[i] == "\\" and i + 1 < n:
+                i += 2
+            elif src[i] == '"':
+                in_string = False
+                out.append(" ")
+                i += 1
+            else:
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+        else:
+            if src[i : i + 2] == "/-":
+                depth += 1
+                i += 2
+            elif src[i : i + 2] == "-/":
+                depth -= 1
+                if depth == 0:
+                    out.append(" ")
+                i += 2
+            else:
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+    return "".join(out)
+
+
+def _strip_lean_comments(src: str) -> str:
+    return strip_lean_comments_and_strings(src)
+
+
+# Hard unconditional trap patterns (using DOTALL and matching arbitrary nested parens around 0
+# while NOT falsely triggering on `(0 + 1)` — closes Astra M6!).
 _UNCONDITIONAL_TRAPS: list[tuple[str, str, re.Pattern[str], str, str]] = [
     (
         "MATHLIB_LITERAL_DIV_ZERO",
-        "literal division by zero (`/ 0` or `0⁻¹`)",
-        re.compile(r"/\s*\(?0(?:\s*:\s*[^)]+)?\)?(?!\s*\.\d)|\b0\s*⁻¹"),
+        "literal division by zero (`/ 0`, `/ ((0 : ℝ))`, or `0⁻¹`)",
+        re.compile(
+            r"/\s*\(*\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*\)*(?=(?:\s|[),;=<>+\-*/]|$))(?!\s*(?:\.\d|\+|\*|/|\^))"
+            r"|\(*\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*\)*\s*⁻¹"
+        ),
         "Literal division by zero evaluates to 0 in Mathlib.",
         "Remove literal zero denominator or reformulate cleanly.",
     ),
     (
         "MATHLIB_SQRT_NONPOS_TRAP",
         "Real.sqrt on nonpositive premise",
-        re.compile(r"≤\s*0.*Real\.sqrt|Real\.sqrt.*≤\s*0|<\s*0.*Real\.sqrt"),
+        re.compile(r"(?:≤\s*0|<\s*0).*?\bReal\.sqrt\b|\bReal\.sqrt\b.*?(?:≤\s*0|<\s*0)", re.DOTALL),
         "In Mathlib, `Real.sqrt x = 0` for `x ≤ 0`; combining `x ≤ 0` with `Real.sqrt` is a classic junk-value trap.",
         "Restrict domain to `0 ≤ x` (and confirm variable matches the `Real.sqrt` argument).",
     ),
     (
         "MATHLIB_LOG_NONPOS_TRAP",
         "Real.log on nonpositive premise",
-        re.compile(r"≤\s*0.*Real\.log|<\s*0.*Real\.log"),
+        re.compile(r"(?:≤\s*0|<\s*0).*?\bReal\.log\b", re.DOTALL),
         "In Mathlib, `Real.log 0 = 0` and `Real.log (-x) = Real.log x`.",
         "Require `0 < x` on the exact argument passed to `Real.log`.",
     ),
 ]
 
 
-# Construct rules: note regex cannot prove operand-binding formally; when a construct appears
-# alongside a global guard keyword, we mark `advisory_review_required=True` rather than claiming
-# formal semantic faithfulness.
 _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], str, str]] = [
     (
         "MATHLIB_DIV_ZERO",
@@ -134,7 +193,7 @@ _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], s
         "MATHLIB_NAT_SUB",
         "medium",
         "Nat truncated subtraction",
-        re.compile(r":\s*(?:ℕ|Nat)\b.*(?:\s-\s)|\(\s*[a-zA-Z0-9_]+\s*:\s*(?:ℕ|Nat)\s*\).*\s-\s"),
+        re.compile(r":\s*(?:ℕ|Nat)\b.*(?:\s-\s)|\(\s*[a-zA-Z0-9_]+\s*:\s*(?:ℕ|Nat)\s*\).*\s-\s", re.DOTALL),
         re.compile(r"(≤|<|≥|>)"),
         "In Lean, `a - b = 0` on `ℕ` whenever `a ≤ b` (truncated subtraction).",
         "Confirm order guard (`b ≤ a`) or cast to `ℤ`/`ℝ` before subtracting.",
@@ -160,56 +219,27 @@ _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], s
 ]
 
 
-def _strip_lean_comments(src: str) -> str:
-    """Remove `--` line comments and nested `/- ... -/` block comments conservatively."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    depth = 0
-    while i < n:
-        if depth == 0 and src[i : i + 2] == "--":
-            while i < n and src[i] != "\n":
-                i += 1
-        elif src[i : i + 2] == "/-":
-            depth += 1
-            i += 2
-        elif depth > 0 and src[i : i + 2] == "-/":
-            depth -= 1
-            i += 2
-        elif depth == 0:
-            out.append(src[i])
-            i += 1
-        else:
-            if src[i] == "\n":
-                out.append("\n")
-            i += 1
-    return "".join(out)
-
-
 def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
     """
     Advisory triage screener for Mathlib total-default ('junk value') traps.
-    - Unconditional traps (e.g. `/ 0`, `x ≤ 0 → Real.sqrt x`) and unguarded high-risk constructs
-      produce `passed=False`, `status="blocked_high_risk"`.
-    - When a risky construct appears alongside a syntactic guard keyword, regex cannot formally
-      prove that the guard binds the exact operand (e.g. `0 < x → y / z`), so the report sets
-      `advisory_review_required=True` and `status="needs_semantic_review"` for independent
-      statement-faithfulness verification (Section 5.3).
+    Strips comments AND string literals before applying unconditional trap rules and
+    advisory construct triage.
     """
-    cleaned = _strip_lean_comments(statement)
+    cleaned = strip_lean_comments_and_strings(statement)
     findings: list[JunkValueFinding] = []
     lines = cleaned.splitlines() or [cleaned]
     advisory_review_required = False
 
     for rule_id, construct, trap_re, rationale, required_guard in _UNCONDITIONAL_TRAPS:
-        if trap_re.search(cleaned):
-            first_line = 1
-            snippet = cleaned.strip()[:120]
-            for idx, line in enumerate(lines, start=1):
-                if trap_re.search(line):
-                    first_line = idx
-                    snippet = line.strip()[:120]
-                    break
+        m = trap_re.search(cleaned)
+        if m is not None:
+            # Verify literal-zero match isn't part of a compound parenthesized expression like `(0 + 1)`
+            if rule_id == "MATHLIB_LITERAL_DIV_ZERO":
+                matched_text = m.group(0)
+                if matched_text.count("(") != matched_text.count(")"):
+                    continue
+            first_line = cleaned[: m.start()].count("\n") + 1
+            snippet = lines[min(first_line - 1, len(lines) - 1)].strip()[:120]
             findings.append(
                 JunkValueFinding(
                     rule_id=rule_id,
@@ -226,7 +256,6 @@ def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
         if not trigger_re.search(cleaned):
             continue
         if guard_re.search(cleaned):
-            # Guard keyword exists somewhere in statement, but regex cannot guarantee operand binding.
             advisory_review_required = True
             continue
         first_line = 1
@@ -269,24 +298,27 @@ def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
 
 def verify_non_vacuity(
     grader: TrustedGrader,
-    spec: ProblemSpec,
+    problem: StructuredAnalysisProblem,
     witness_candidate_code: str,
 ) -> tuple[bool, str]:
     """
-    Enforce non-vacuity for synthetic or mutated statements beyond heuristic tactics:
-    requires a kernel-verified witness theorem `Submission.witness : Spec.WitnessStatement`
-    checked through the same isolated Trusted Grader.
+    Enforce bound non-vacuity for synthetic/mutated statements (closes Astra H9):
+    requires a `StructuredAnalysisProblem` so `WitnessStatement` (`∃ binders, hyps`)
+    is mechanically derived from the exact hypotheses of `TargetStatement`, preventing
+    disconnected `WitnessStatement := True` bypasses.
     """
-    if not spec.witness_statement:
+    if not isinstance(problem, StructuredAnalysisProblem):
         return (
             False,
-            "Non-vacuity failed: synthetic/mutated ProblemSpec must define an explicit `witness_statement`.",
+            "Non-vacuity failed: synthetic/mutated statements must be verified via StructuredAnalysisProblem "
+            "so the witness obligation is mechanically bound to the theorem's hypotheses.",
         )
+    spec = problem.to_problem_spec()
     res = grader.grade(
         spec=spec,
         candidate_code=witness_candidate_code,
         mode=ClaimMode.WITNESS,
     )
     if res.verified and res.outcome == GradeOutcome.WITNESS_VERIFIED:
-        return True, f"Kernel-verified non-vacuity witness (axioms={list(res.axioms)})."
+        return True, f"Kernel-verified bound non-vacuity witness (axioms={list(res.axioms)})."
     return False, f"Non-vacuity witness rejected ({res.outcome}): {res.error}"

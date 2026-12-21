@@ -9,8 +9,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+
+VALID_SURFACES: frozenset[str] = frozenset({"local", "fireworks_serverless", "dedicated_cloud"})
 
 APACHE_CLEAN_LICENSES: frozenset[str] = frozenset(
     {
@@ -50,7 +52,7 @@ class SourceKind(StrEnum):
 
 
 class ProvenancePolicyError(ValueError):
-    """Raised when a training record violates license, teacher, or data-residency hygiene."""
+    """Raised when a training record violates license, teacher, payload, or data-residency hygiene."""
 
 
 class ProvenanceRecord(BaseModel):
@@ -72,6 +74,20 @@ class ProvenanceRecord(BaseModel):
     content_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     recorded_at_utc: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
+    @field_validator("record_id", "problem_id", "source_uri", "source_commit_or_rev", "spdx_license")
+    @classmethod
+    def _must_be_non_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Provenance metadata field must not be blank or whitespace-only.")
+        return v
+
+    @field_validator("content_sha256")
+    @classmethod
+    def _reject_null_digest(cls, v: str) -> str:
+        if v == "0" * 64:
+            raise ValueError("All-zero placeholder content_sha256 digest is forbidden.")
+        return v
+
     @staticmethod
     def hash_payload(payload: dict) -> str:
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -89,13 +105,21 @@ def validate_record_for_training(
     target_surface: Literal["local", "fireworks_serverless", "dedicated_cloud"] = "fireworks_serverless",
     authorized_overrides: frozenset[str] = frozenset(),
     payload: dict | None = None,
+    require_payload_verification: bool = False,
 ) -> None:
     """
     Fail-closed enforcement of Section 6 provenance, license hygiene, teacher policy,
-    payload integrity, and data residency rules.
+    runtime target_surface validation, payload integrity, and data residency rules (Astra H14).
     """
-    if not record.record_id.strip():
-        raise ProvenancePolicyError("Record ID must be non-blank.")
+    if target_surface not in VALID_SURFACES:
+        raise ProvenancePolicyError(
+            f"Unknown target_surface {target_surface!r}; must be one of {sorted(VALID_SURFACES)}."
+        )
+
+    if require_payload_verification and payload is None:
+        raise ProvenancePolicyError(
+            f"Record {record.record_id}: payload is required for cryptographic content_sha256 verification at admission."
+        )
 
     if payload is not None:
         expected_hash = ProvenanceRecord.hash_payload(payload)
@@ -122,11 +146,11 @@ def validate_record_for_training(
             f"Record {record.record_id}: api_distillation_terms_cleared must be explicitly True."
         )
 
-    if record.is_private_unpublished and target_surface == "fireworks_serverless":
+    if record.is_private_unpublished and target_surface != "local":
         if not record.residency_cleared_for_serverless:
             raise ProvenancePolicyError(
                 f"Record {record.record_id}: unpublished/private research data may not traverse "
-                "external serverless training without explicit residency clearance."
+                f"{target_surface!r} without explicit residency clearance."
             )
 
     if record.source_kind == SourceKind.OPEN_WEIGHT_TEACHER:
@@ -155,8 +179,8 @@ def validate_record_for_training(
 
 class ProvenanceLedger:
     """
-    Append-only, file-locked JSONL provenance ledger enforcing fail-closed admission,
-    record_id uniqueness, fsync durability, and policy revalidation on read/export.
+    Append-only, file-locked JSONL provenance ledger requiring payload hash verification
+    at admission, record_id uniqueness, fsync durability, and policy revalidation on load/export.
     """
 
     def __init__(
@@ -174,8 +198,8 @@ class ProvenanceLedger:
         self,
         record: ProvenanceRecord,
         *,
+        payload: dict,
         target_surface: Literal["local", "fireworks_serverless", "dedicated_cloud"] = "fireworks_serverless",
-        payload: dict | None = None,
     ) -> None:
         validate_record_for_training(
             record,
@@ -183,6 +207,7 @@ class ProvenanceLedger:
             target_surface=target_surface,
             authorized_overrides=self.authorized_overrides,
             payload=payload,
+            require_payload_verification=True,
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(self.path.suffix + ".lock")
@@ -191,7 +216,7 @@ class ProvenanceLedger:
             try:
                 existing_ids: set[str] = set()
                 if self.path.is_file():
-                    for line_no, raw in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
+                    for raw in self.path.read_text(encoding="utf-8").splitlines():
                         if not raw.strip():
                             continue
                         prev = ProvenanceRecord.model_validate_json(raw)
@@ -209,6 +234,7 @@ class ProvenanceLedger:
         self,
         *,
         revalidate_for_surface: Literal["local", "fireworks_serverless", "dedicated_cloud"] | None = "fireworks_serverless",
+        payloads_by_record_id: dict[str, dict] | None = None,
     ) -> list[ProvenanceRecord]:
         if not self.path.is_file():
             return []
@@ -225,11 +251,14 @@ class ProvenanceLedger:
                 raise ProvenancePolicyError(f"Duplicate provenance record_id {rec.record_id!r} at line {line_no}.")
             seen_ids.add(rec.record_id)
             if revalidate_for_surface is not None:
+                payload = payloads_by_record_id.get(rec.record_id) if payloads_by_record_id is not None else None
                 validate_record_for_training(
                     rec,
                     require_apache_clean=self.require_apache_clean,
                     target_surface=revalidate_for_surface,
                     authorized_overrides=self.authorized_overrides,
+                    payload=payload,
+                    require_payload_verification=(payloads_by_record_id is not None),
                 )
             records.append(rec)
         return records

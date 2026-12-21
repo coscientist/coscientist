@@ -21,10 +21,12 @@ FREE_SERVERLESS_MODELS: frozenset[str] = frozenset(
     }
 )
 MAX_SERVERLESS_CKPT_NAME_LEN = 17
-# Strict lowercase DNS-label patterns matching Fireworks SDK validation (using fullmatch, no trailing \n!).
+# Strict lowercase DNS-label patterns matching Fireworks SDK validation (fullmatch, no trailing \n).
 CHECKPOINT_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?")
 OUTPUT_MODEL_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 SERVERLESS_RUN_ID_RE = re.compile(r"run-[0-9a-f]{32}")
+CLIENT_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}")
+TRAINING_SESSION_NAME_RE = re.compile(r"accounts/([a-z0-9-]+)/trainingSessions/(ts-[A-Za-z0-9_-]+)")
 
 
 class BillingGuardError(RuntimeError):
@@ -39,14 +41,15 @@ class FireworksRunConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    account_id: str = Field(..., min_length=1)
+    account_id: str = Field(..., pattern=r"^[a-z0-9-]+$")
     base_model: str = Field(default=INKLING_BASE_MODEL)
     tokenizer_model: str = Field(default=INKLING_TOKENIZER_MODEL)
     renderer_name: str = Field(default=INKLING_RENDERER)
     training_tier: Literal["free", "paid"] = "free"
     lora_rank: int = Field(default=16, ge=4, le=64)
     lora_alpha: int = Field(default=32, ge=1)
-    max_seq_len: int = Field(default=8192, ge=256, le=INKLING_SERVERLESS_MAX_CTX)
+    train_unembed: bool = False
+    max_seq_len: int = Field(default=8192, ge=512, le=INKLING_SERVERLESS_MAX_CTX)
     emit_grad_norm_metrics: bool = True
     output_model_id: str | None = None
     allow_paid_override: bool = False
@@ -108,97 +111,144 @@ class FireworksRunConfig(BaseModel):
                 )
 
 
-def validate_checkpoint_name(name: str) -> str:
+def validate_checkpoint_name(name: str, *, max_len: int = MAX_SERVERLESS_CKPT_NAME_LEN) -> str:
     """
-    Validate a serverless checkpoint logical name against Fireworks SDK DNS-label rules
-    and the 17-character serverless promotion length ceiling.
+    Validate a serverless checkpoint name against Fireworks SDK DNS-label rules
+    and length cap (`<= 17` chars for promotable serverless checkpoints).
     """
-    if not CHECKPOINT_NAME_RE.fullmatch(name):
+    if not name or len(name) > max_len or not CHECKPOINT_NAME_RE.fullmatch(name):
         raise BillingGuardError(
-            f"Checkpoint name {name!r} invalid: must be a lowercase DNS label of 1..{MAX_SERVERLESS_CKPT_NAME_LEN} "
-            "chars matching ^[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?$."
+            f"Checkpoint name {name!r} invalid: must be a lowercase DNS label of 1..{max_len} chars."
         )
     return name
+
+
+def qualify_sampler_name(logical_name: str, client_session_id: str) -> str:
+    """
+    Match `fireworks.training.sdk.client.qualify_snapshot_name(session_id, name)`:
+    appends `-{8-char hex client_session_id}` and enforces total length `<= 17` chars
+    so the resulting sampler snapshot stays promotable on serverless!
+    """
+    if not CLIENT_SESSION_ID_RE.fullmatch(client_session_id):
+        raise BillingGuardError(
+            f"Invalid client_session_id {client_session_id!r}: expected 8 lowercase hex chars from tc.session_id."
+        )
+    validate_checkpoint_name(logical_name, max_len=MAX_SERVERLESS_CKPT_NAME_LEN - len(client_session_id) - 1)
+    qualified = f"{logical_name}-{client_session_id}"
+    validate_checkpoint_name(qualified, max_len=MAX_SERVERLESS_CKPT_NAME_LEN)
+    return qualified
 
 
 @dataclass
 class FreeSessionGuard:
     """
-    Synchronized guard for active Free Serverless Training sessions.
+    Synchronized, immutable-binding guard for active Free Serverless Training sessions.
     Enforces:
-      - Independently verified non-null `training_session_name` and canonical `run_id` (`run-<32 hex>`).
-        NEVER accepts `run-unknown` or derives `run_id` from a checkpoint string.
-      - Exact `<account_id>/<run_id>/<logical_name>` binding on every registered checkpoint.
-      - Distinct logical names within a session (serverless rejects same-name overwrites).
-      - Live liveness reconciliation (`session_active_probe`) checked under a lock before EVERY
-        sampling admission. Note: client-side checks still carry a narrow TOCTOU window versus
-        server-side session expiry; pair with an account-level Fireworks spend cap as defense-in-depth.
+      - Complete validated `training_session_name` (`accounts/<acct>/trainingSessions/ts-...`),
+        canonical `run_id` (`run-<32 hex>`), and independent 8-hex `client_session_id` (`tc.session_id`).
+      - Private, empty-at-construction checkpoint registries (cannot be pre-populated externally — Astra M3).
+      - Exact SDK-qualified `<acct>/<run_id>/<name>-<client_session_id>` binding for sampler
+        checkpoints and unsuffixed `<acct>/<run_id>/<name>` for DCP checkpoints (Astra C3).
+      - Mandatory live liveness probe reconciled under lock immediately before EVERY sampling call (Astra C1).
     """
 
     config: FireworksRunConfig
     training_session_name: str
     run_id: str
+    client_session_id: str
     session_active_probe: Callable[[], bool]
-    session_active: bool = True
-    owned_sampler_checkpoints: set[str] = field(default_factory=set)
-    owned_dcp_checkpoints: set[str] = field(default_factory=set)
-    used_logical_names: set[str] = field(default_factory=set)
     created_at_utc: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    _session_active: bool = field(default=True, init=False)
+    _owned_sampler_checkpoints: set[str] = field(default_factory=set, init=False, repr=False)
+    _owned_dcp_checkpoints: set[str] = field(default_factory=set, init=False, repr=False)
+    _used_logical_names: set[str] = field(default_factory=set, init=False, repr=False)
+    _sampler_qualified_by_logical: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.config.assert_fail_closed_billing(require_free_only=True)
-        if not self.training_session_name or not self.training_session_name.startswith(
-            f"accounts/{self.config.account_id}/trainingSessions/"
-        ):
-            raise BillingGuardError(f"Unexpected or empty training_session_name: {self.training_session_name!r}")
+        m = TRAINING_SESSION_NAME_RE.fullmatch(self.training_session_name or "")
+        if m is None or m.group(1) != self.config.account_id:
+            raise BillingGuardError(
+                f"Invalid training_session_name {self.training_session_name!r}: expected "
+                f"'accounts/{self.config.account_id}/trainingSessions/ts-<id>'."
+            )
         if not self.run_id or not SERVERLESS_RUN_ID_RE.fullmatch(self.run_id):
             raise BillingGuardError(
-                f"Invalid serverless run_id {self.run_id!r}: must be an independently established "
-                "server run ID matching ^run-[0-9a-f]{32}$."
+                f"Invalid serverless run_id {self.run_id!r}: must match ^run-[0-9a-f]{{32}}$."
             )
+        if not self.client_session_id or not CLIENT_SESSION_ID_RE.fullmatch(self.client_session_id):
+            raise BillingGuardError(
+                f"Invalid client_session_id {self.client_session_id!r}: must match ^[0-9a-f]{{8}}$."
+            )
+        if not callable(self.session_active_probe):
+            raise BillingGuardError("session_active_probe must be a callable returning bool.")
 
-    def _expected_path(self, logical_name: str) -> str:
-        validate_checkpoint_name(logical_name)
-        return f"{self.config.account_id}/{self.run_id}/{logical_name}"
+    @property
+    def session_active(self) -> bool:
+        with self._lock:
+            return self._session_active
+
+    def qualified_sampler_name(self, logical_name: str) -> str:
+        with self._lock:
+            if logical_name not in self._sampler_qualified_by_logical:
+                raise BillingGuardError(f"Sampler checkpoint {logical_name!r} has not been registered.")
+            return self._sampler_qualified_by_logical[logical_name]
 
     def register_sampler_checkpoint(self, logical_name: str, returned_path: str) -> str:
+        """
+        Register a sampler snapshot returned by `tc.save_weights_for_sampler(logical_name)`.
+        Matches the SDK's exact `qualify_snapshot_name(tc.session_id, logical_name)` path:
+        `<account_id>/<run_id>/<logical_name>-<client_session_id>`.
+        """
         with self._lock:
-            expected = self._expected_path(logical_name)
-            if logical_name in self.used_logical_names:
-                raise BillingGuardError(f"Duplicate checkpoint logical name {logical_name!r} within run {self.run_id!r}.")
+            qualified = qualify_sampler_name(logical_name, self.client_session_id)
+            expected = f"{self.config.account_id}/{self.run_id}/{qualified}"
+            if logical_name in self._used_logical_names:
+                raise BillingGuardError(
+                    f"Duplicate checkpoint logical name {logical_name!r} within run {self.run_id!r}."
+                )
             if returned_path != expected:
                 raise BillingGuardError(
                     f"Sampler checkpoint path mismatch: expected exact {expected!r}, got {returned_path!r}."
                 )
-            if returned_path in self.owned_dcp_checkpoints:
+            if returned_path in self._owned_dcp_checkpoints:
                 raise BillingGuardError(f"Snapshot type confusion: {returned_path!r} is a DCP path.")
-            self.used_logical_names.add(logical_name)
-            self.owned_sampler_checkpoints.add(returned_path)
+            self._used_logical_names.add(logical_name)
+            self._owned_sampler_checkpoints.add(returned_path)
+            self._sampler_qualified_by_logical[logical_name] = qualified
             return returned_path
 
     def register_dcp_checkpoint(self, logical_name: str, returned_path: str) -> str:
+        """
+        Register an unsuffixed resumable DCP checkpoint returned by `tc.save_state(logical_name)`:
+        `<account_id>/<run_id>/<logical_name>`.
+        """
         with self._lock:
-            expected = self._expected_path(logical_name)
-            if logical_name in self.used_logical_names:
-                raise BillingGuardError(f"Duplicate checkpoint logical name {logical_name!r} within run {self.run_id!r}.")
+            validate_checkpoint_name(logical_name)
+            expected = f"{self.config.account_id}/{self.run_id}/{logical_name}"
+            if logical_name in self._used_logical_names:
+                raise BillingGuardError(
+                    f"Duplicate checkpoint logical name {logical_name!r} within run {self.run_id!r}."
+                )
             if returned_path != expected:
                 raise BillingGuardError(
                     f"DCP checkpoint path mismatch: expected exact {expected!r}, got {returned_path!r}."
                 )
-            if returned_path in self.owned_sampler_checkpoints:
+            if returned_path in self._owned_sampler_checkpoints:
                 raise BillingGuardError(f"Snapshot type confusion: {returned_path!r} is a sampler path.")
-            self.used_logical_names.add(logical_name)
-            self.owned_dcp_checkpoints.add(returned_path)
+            self._used_logical_names.add(logical_name)
+            self._owned_dcp_checkpoints.add(returned_path)
             return returned_path
 
     def assert_free_sampling_allowed(self, model_path: str) -> None:
         """
-        Synchronized fail-closed admission check before EVERY `create_sampling_client` and `.sample()` call.
+        Synchronized fail-closed admission check executed immediately before EVERY
+        `create_sampling_client` AND EVERY `sampler.sample(...)` call.
         """
         with self._lock:
             self.config.assert_fail_closed_billing(require_free_only=True)
-            if not self.session_active:
+            if not self._session_active:
                 raise BillingGuardError(
                     "BLOCKED: Free training session is closed locally. Sampling now would incur paid sampler rates."
                 )
@@ -209,7 +259,7 @@ class FreeSessionGuard:
                     f"BLOCKED: Unable to reconcile active free training run status ({exc}); refusing sampling fail-closed."
                 ) from exc
             if not is_live:
-                self.session_active = False
+                self._session_active = False
                 raise BillingGuardError(
                     "BLOCKED: Active free run liveness probe returned False; refusing sampling to prevent paid fallback."
                 )
@@ -218,15 +268,20 @@ class FreeSessionGuard:
                     "BLOCKED: Direct base-model sampling incurs paid sampler rates. "
                     "Snapshot a step-0 adapter checkpoint (`b0`) inside the active free run instead."
                 )
-            if model_path in self.owned_dcp_checkpoints:
+            expected_prefix = f"{self.config.account_id}/{self.run_id}/"
+            if not model_path.startswith(expected_prefix):
+                raise BillingGuardError(
+                    f"BLOCKED: Checkpoint {model_path!r} does not belong to bound run prefix {expected_prefix!r}."
+                )
+            if model_path in self._owned_dcp_checkpoints:
                 raise BillingGuardError(
                     f"BLOCKED: {model_path!r} is a DCP resumable checkpoint, not a sampler snapshot."
                 )
-            if model_path not in self.owned_sampler_checkpoints:
+            if model_path not in self._owned_sampler_checkpoints:
                 raise BillingGuardError(
                     f"BLOCKED: Checkpoint {model_path!r} is not an owned sampler checkpoint of active free run {self.run_id!r}."
                 )
 
     def mark_session_closed(self) -> None:
         with self._lock:
-            self.session_active = False
+            self._session_active = False

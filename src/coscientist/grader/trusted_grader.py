@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult, ProblemSpec
-from coscientist.grader.sandbox import run_sandboxed_checker, run_sandboxed_lean_compile
+from coscientist.grader.sandbox import SandboxUnavailableError, run_sandboxed_checker, run_sandboxed_lean_compile
+from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
+
+
+_POLICY_VERSION = "v2_canonical_neg_source_hygiene"
+_SOURCE_SORRY_RE = re.compile(r"(?<![A-Za-z0-9_.'])(?:sorry|admit)(?![A-Za-z0-9_'])")
+_WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+warn\.sorry\s+false\b")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -45,11 +52,32 @@ def _check_soundness_patched_toolchain(version_text: str) -> None:
         )
 
 
+def _check_source_sorry_hygiene(source: str, *, label: str) -> str | None:
+    """
+    Source-level hygiene gate complementing the kernel axiom audit (closes Astra H6:
+    `example : False := by sorry` emits no constant into `.olean`, so source + warning
+    hygiene must reject it in both Spec and Candidate!).
+    """
+    cleaned = strip_lean_comments_and_strings(source)
+    if _WARN_SORRY_DISABLE_RE.search(cleaned):
+        return f"{label} source hygiene violation: `set_option warn.sorry false` is disallowed."
+    if _SOURCE_SORRY_RE.search(cleaned):
+        return f"{label} source hygiene violation: forbidden `sorry`/`admit` token detected in source (includes anonymous `example`)."
+    return None
+
+
+def _compiler_reported_sorry(stdout: str, stderr: str) -> bool:
+    combined = (stdout or "") + "\n" + (stderr or "")
+    return "declaration uses 'sorry'" in combined
+
+
 def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> str:
     """
     Generate the locked `Spec.lean` source compiled in an immutable read-only directory.
     - `Spec.TargetStatement : Prop` is the exact closed proposition P.
-    - `Spec.NegatedTargetStatement : Prop := ¬ Spec.TargetStatement` is the canonical universal-closure negation ¬P.
+    - `Spec.NegatedTargetStatement : Prop := _root_.Not TargetStatement` uses `_root_.Not`
+      directly (immune to local `¬` prefix notation hijacking!) AND `coscientist-checker`
+      independently checks DISPROOF against the kernel expression `Not Spec.TargetStatement`.
     - `Spec.WitnessStatement : Prop` (optional) is the non-vacuity satisfiability obligation.
     """
     lines: list[str] = [f"import {imp}" for imp in spec.imports]
@@ -62,7 +90,7 @@ def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> 
     for stmt_line in spec.target_statement.splitlines():
         lines.append(f"  {stmt_line}")
     lines.append("")
-    lines.append("def NegatedTargetStatement : Prop := ¬ TargetStatement")
+    lines.append("def NegatedTargetStatement : Prop := _root_.Not TargetStatement")
     if spec.witness_statement is not None:
         lines.append("")
         lines.append("def WitnessStatement : Prop :=")
@@ -74,6 +102,21 @@ def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> 
     return "\n".join(lines)
 
 
+def _acquire_lock_with_deadline(fd: int, deadline: float) -> bool:
+    """Deadline-aware non-blocking `fcntl.flock` loop (closes Astra H4)."""
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            time.sleep(min(0.01, rem))
+
+
 @dataclass(frozen=True)
 class PreparedSpec:
     spec_dir: Path
@@ -82,29 +125,15 @@ class PreparedSpec:
     spec_olean_sha256: str
     cache_hit: bool
     duration_s: float
+    sandbox_backend: str = "unknown"
     error: str | None = None
     timed_out: bool = False
+    infrastructure_failure: bool = False
 
 
 class TrustedGrader:
     """
     Isolated, kernel-replaying Lean 4 Trusted Grader (Gate 1).
-
-    Security & reliability architecture:
-    1. Enforces soundness-patched Lean version (>= v4.34.1) on BOTH `lean-toolchain`
-       and the actual resolved `lean --version` binary, pinning `coscientist-checker`
-       and `lake-manifest.json` SHA-256 digests on every GradeResult.
-    2. Compiles locked `Spec.lean` into a process-safe, content-addressed read-only cache
-       (atomic publication under `fcntl.flock`), eliminating redundant full-Mathlib recompiles
-       while hashing `Spec.olean` before and after candidate compilation.
-    3. Compiles untrusted `Candidate.lean` inside a thread-safe OS sandbox (no `preexec_fn`,
-       Seatbelt network/write/secret-read isolation, bounded output capture, hard process-group kill).
-    4. Runs `coscientist-checker` itself inside a read-only, no-network OS sandbox, never calling
-       `importModules` on candidate `.olean`, replaying every constant through the Lean 4.36.0 kernel,
-       and auditing both the target theorem AND every other candidate declaration to strictly
-       `{propext, Classical.choice, Quot.sound}`.
-    5. Converts all timeout paths (`spec_compile`, `candidate_compile`, `kernel_verify`) into
-       structured `GradeResult` verdicts tagged `infrastructure_failure=True` (never uncaught exceptions).
     """
 
     def __init__(
@@ -117,6 +146,7 @@ class TrustedGrader:
         max_heartbeats: int = 400_000,
         spec_cache_dir: Path | None = None,
         require_os_sandbox: bool = True,
+        require_reviewed_prelude: bool = False,
     ) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parents[3]).resolve()
         self.lean_dir = self.repo_root / "lean"
@@ -128,22 +158,57 @@ class TrustedGrader:
         self.spec_timeout_s = spec_timeout_s
         self.max_heartbeats = max_heartbeats
         self.require_os_sandbox = require_os_sandbox
+        self.require_reviewed_prelude = require_reviewed_prelude
 
         self.checker_bin = self.lean_dir / ".lake" / "build" / "bin" / "coscientist-checker"
         if not self.checker_bin.is_file():
             raise FileNotFoundError(
                 f"Trusted checker binary not built at {self.checker_bin}. Run `cd lean && lake build coscientist-checker`."
             )
-        self.checker_binary_sha256 = _sha256_file(self.checker_bin)
-        manifest_path = self.lean_dir / "lake-manifest.json"
-        self.lake_manifest_sha256 = _sha256_file(manifest_path) if manifest_path.is_file() else ""
+        self._manifest_path = self.lean_dir / "lake-manifest.json"
+        self._checker_stat: tuple[int, int] = (0, 0)
+        self._manifest_stat: tuple[int, int] = (0, 0)
+        self.checker_binary_sha256 = ""
+        self.lake_manifest_sha256 = ""
+        self.checker_binary_sha256, self.lake_manifest_sha256 = self._current_artifact_digests()
 
         self._base_lean_path, self._lean_bin, self._lean_binary_version, self._elan_dir = self._resolve_lake_env()
         _check_soundness_patched_toolchain(self._lean_binary_version)
+        self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v1"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v2"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _detect_sandbox_backend(self) -> str:
+        import platform as _plat
+        import shutil as _shutil
+
+        sys_name = _plat.system()
+        if sys_name == "Darwin":
+            return "macos-seatbelt" if _shutil.which("sandbox-exec") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
+        if sys_name == "Linux":
+            return "linux-bwrap" if _shutil.which("bwrap") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
+        return "unavailable" if self.require_os_sandbox else "rlimit-only"
+
+    def _current_artifact_digests(self) -> tuple[str, str]:
+        """Recompute checker & manifest SHA-256 digests whenever file stat (mtime_ns, size) changes (Astra M4)."""
+        cst = self.checker_bin.stat()
+        c_key = (cst.st_mtime_ns, cst.st_size)
+        if c_key != self._checker_stat or not self.checker_binary_sha256:
+            self.checker_binary_sha256 = _sha256_file(self.checker_bin)
+            self._checker_stat = c_key
+
+        if self._manifest_path.is_file():
+            mst = self._manifest_path.stat()
+            m_key = (mst.st_mtime_ns, mst.st_size)
+            if m_key != self._manifest_stat or not self.lake_manifest_sha256:
+                self.lake_manifest_sha256 = _sha256_file(self._manifest_path)
+                self._manifest_stat = m_key
+        else:
+            self.lake_manifest_sha256 = ""
+            self._manifest_stat = (0, 0)
+        return self.checker_binary_sha256, self.lake_manifest_sha256
 
     def _resolve_lake_env(self) -> tuple[str, Path, str, Path]:
         proc = subprocess.run(
@@ -164,13 +229,21 @@ class TrustedGrader:
         return lean_path, lean_bin, lean_version, elan_dir
 
     @staticmethod
-    def _expected_and_submission_names(mode: ClaimMode, spec_module: str = "Spec") -> tuple[str, str]:
+    def _expected_submission_and_kind(
+        mode: ClaimMode, spec_module: str = "Spec"
+    ) -> tuple[str, str, str]:
+        """
+        Return `(expected_const, submission_const, claim_kind)`.
+        For DISPROOF, `expected_const` is `Spec.TargetStatement` and `claim_kind` is
+        `"canonical_negation"`, instructing `coscientist-checker` to construct
+        `_root_.Not Spec.TargetStatement` directly inside the kernel (closes Astra C4).
+        """
         if mode == ClaimMode.PROOF:
-            return f"{spec_module}.TargetStatement", "Submission.proof"
+            return f"{spec_module}.TargetStatement", "Submission.proof", "direct"
         if mode == ClaimMode.DISPROOF:
-            return f"{spec_module}.NegatedTargetStatement", "Submission.disproof"
+            return f"{spec_module}.TargetStatement", "Submission.disproof", "canonical_negation"
         if mode == ClaimMode.WITNESS:
-            return f"{spec_module}.WitnessStatement", "Submission.witness"
+            return f"{spec_module}.WitnessStatement", "Submission.witness", "direct"
         raise ValueError(f"Unsupported mode: {mode}")
 
     def prepare_locked_spec(
@@ -182,18 +255,48 @@ class TrustedGrader:
     ) -> PreparedSpec:
         """
         Compile (or retrieve from immutable process-safe cache) the locked `Spec.olean`.
-        Never raises `TimeoutExpired` — returns a structured `PreparedSpec` with `timed_out=True`.
+        Enforces deadline-aware locking, source zero-sorry hygiene, and safe metadata validation.
         """
         t0 = time.monotonic()
+        effective_timeout = self.spec_timeout_s if timeout_s is None else max(0.001, timeout_s)
+        lock_deadline = t0 + effective_timeout
+
         spec_src = render_locked_spec_lean(spec, spec_module=spec_module)
         spec_sha = _sha256_bytes(spec_src.encode("utf-8"))
+
+        if self.require_reviewed_prelude and spec.prelude_code.strip() and not spec.spec_provenance_reviewed:
+            return PreparedSpec(
+                spec_dir=self.spec_cache_dir,
+                spec_olean=self.spec_cache_dir / "missing.olean",
+                spec_sha256=spec_sha,
+                spec_olean_sha256="",
+                cache_hit=False,
+                duration_s=time.monotonic() - t0,
+                error="Unreviewed Spec.prelude_code rejected under require_reviewed_prelude=True.",
+            )
+
+        hygiene_err = _check_source_sorry_hygiene(spec_src, label="Locked Spec")
+        if hygiene_err is not None:
+            return PreparedSpec(
+                spec_dir=self.spec_cache_dir,
+                spec_olean=self.spec_cache_dir / "missing.olean",
+                spec_sha256=spec_sha,
+                spec_olean_sha256="",
+                cache_hit=False,
+                duration_s=time.monotonic() - t0,
+                error=hygiene_err,
+            )
+
+        checker_sha, manifest_sha = self._current_artifact_digests()
         cache_key = _sha256_bytes(
             json.dumps(
                 {
+                    "policy_version": _POLICY_VERSION,
                     "spec_sha256": spec_sha,
                     "toolchain": self.toolchain,
                     "lean_binary_version": self._lean_binary_version,
-                    "lake_manifest_sha256": self.lake_manifest_sha256,
+                    "lake_manifest_sha256": manifest_sha,
+                    "checker_binary_sha256": checker_sha,
                     "spec_module": spec_module,
                 },
                 sort_keys=True,
@@ -205,12 +308,19 @@ class TrustedGrader:
         meta_file = entry_dir / "meta.json"
         lock_file = self.spec_cache_dir / f"{cache_key}.lock"
 
-        # Fast-path read-only cache check.
-        if spec_olean.is_file() and meta_file.is_file():
+        def _try_load_cache() -> PreparedSpec | None:
+            if not (spec_olean.is_file() and meta_file.is_file()):
+                return None
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    return None
                 actual_sha = _sha256_file(spec_olean)
-                if meta.get("spec_sha256") == spec_sha and meta.get("spec_olean_sha256") == actual_sha:
+                if (
+                    meta.get("policy_version") == _POLICY_VERSION
+                    and meta.get("spec_sha256") == spec_sha
+                    and meta.get("spec_olean_sha256") == actual_sha
+                ):
                     return PreparedSpec(
                         spec_dir=entry_dir,
                         spec_olean=spec_olean,
@@ -218,30 +328,49 @@ class TrustedGrader:
                         spec_olean_sha256=actual_sha,
                         cache_hit=True,
                         duration_s=time.monotonic() - t0,
+                        sandbox_backend=str(meta.get("sandbox_backend", "cached")),
                     )
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                return None
+            return None
 
-        effective_timeout = self.spec_timeout_s if timeout_s is None else max(0.001, timeout_s)
+        cached = _try_load_cache()
+        if cached is not None:
+            return cached
+
         with lock_file.open("a+b") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if not _acquire_lock_with_deadline(lf.fileno(), lock_deadline):
+                return PreparedSpec(
+                    spec_dir=entry_dir,
+                    spec_olean=spec_olean,
+                    spec_sha256=spec_sha,
+                    spec_olean_sha256="",
+                    cache_hit=False,
+                    duration_s=time.monotonic() - t0,
+                    sandbox_backend=self._default_sandbox_backend,
+                    error=f"Timed out waiting for Spec cache lock after {effective_timeout:.3f}s.",
+                    timed_out=True,
+                    infrastructure_failure=True,
+                )
             try:
-                # Re-check inside lock (single-producer build).
-                if spec_olean.is_file() and meta_file.is_file():
-                    try:
-                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                        actual_sha = _sha256_file(spec_olean)
-                        if meta.get("spec_sha256") == spec_sha and meta.get("spec_olean_sha256") == actual_sha:
-                            return PreparedSpec(
-                                spec_dir=entry_dir,
-                                spec_olean=spec_olean,
-                                spec_sha256=spec_sha,
-                                spec_olean_sha256=actual_sha,
-                                cache_hit=True,
-                                duration_s=time.monotonic() - t0,
-                            )
-                    except (OSError, json.JSONDecodeError):
-                        pass
+                cached_locked = _try_load_cache()
+                if cached_locked is not None:
+                    return cached_locked
+
+                rem_compile_s = lock_deadline - time.monotonic()
+                if rem_compile_s <= 0:
+                    return PreparedSpec(
+                        spec_dir=entry_dir,
+                        spec_olean=spec_olean,
+                        spec_sha256=spec_sha,
+                        spec_olean_sha256="",
+                        cache_hit=False,
+                        duration_s=time.monotonic() - t0,
+                        sandbox_backend=self._default_sandbox_backend,
+                        error=f"Spec deadline ({effective_timeout:.3f}s) exhausted while acquiring cache lock.",
+                        timed_out=True,
+                        infrastructure_failure=True,
+                    )
 
                 with tempfile.TemporaryDirectory(
                     prefix=f"build_{cache_key}_", dir=str(self.spec_cache_dir)
@@ -251,21 +380,33 @@ class TrustedGrader:
                     tmp_olean = build_dir / f"{spec_module}.olean"
                     tmp_lean.write_text(spec_src, encoding="utf-8")
 
-                    # Compile Spec.lean inside the OS sandbox (with write restricted to build_dir)
-                    # so even untrusted prelude/statement code cannot touch host or network.
-                    sb = run_sandboxed_lean_compile(
-                        lean_bin=self._lean_bin,
-                        candidate_file=tmp_lean,
-                        output_olean=tmp_olean,
-                        lean_path=f"{build_dir}{os.pathsep}{self._base_lean_path}",
-                        writable_dir=build_dir,
-                        spec_dir=build_dir,
-                        repo_root=self.repo_root,
-                        elan_dir=self._elan_dir,
-                        timeout_s=effective_timeout,
-                        max_heartbeats=self.max_heartbeats,
-                        require_os_sandbox=self.require_os_sandbox,
-                    )
+                    try:
+                        sb = run_sandboxed_lean_compile(
+                            lean_bin=self._lean_bin,
+                            candidate_file=tmp_lean,
+                            output_olean=tmp_olean,
+                            lean_path=f"{build_dir}{os.pathsep}{self._base_lean_path}",
+                            writable_dir=build_dir,
+                            spec_dir=build_dir,
+                            repo_root=self.repo_root,
+                            elan_dir=self._elan_dir,
+                            timeout_s=rem_compile_s,
+                            max_heartbeats=self.max_heartbeats,
+                            require_os_sandbox=self.require_os_sandbox,
+                        )
+                    except SandboxUnavailableError as exc:
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend="unavailable",
+                            error=str(exc),
+                            infrastructure_failure=True,
+                        )
+
                     if sb.timed_out:
                         return PreparedSpec(
                             spec_dir=entry_dir,
@@ -274,8 +415,10 @@ class TrustedGrader:
                             spec_olean_sha256="",
                             cache_hit=False,
                             duration_s=time.monotonic() - t0,
-                            error=f"Locked Spec.lean compilation timed out after {effective_timeout}s.",
+                            sandbox_backend=sb.sandbox_backend,
+                            error=f"Locked Spec.lean compilation timed out after {rem_compile_s:.3f}s.",
                             timed_out=True,
+                            infrastructure_failure=True,
                         )
                     if sb.returncode != 0 or not tmp_olean.is_file():
                         return PreparedSpec(
@@ -285,11 +428,22 @@ class TrustedGrader:
                             spec_olean_sha256="",
                             cache_hit=False,
                             duration_s=time.monotonic() - t0,
+                            sandbox_backend=sb.sandbox_backend,
                             error=f"Locked Spec.lean failed to compile (rc={sb.returncode}): {(sb.stderr or sb.stdout).strip()[:1000]}",
+                        )
+                    if _compiler_reported_sorry(sb.stdout, sb.stderr):
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=sb.sandbox_backend,
+                            error="Locked Spec.lean emitted `declaration uses 'sorry'` warning.",
                         )
 
                     olean_sha = _sha256_file(tmp_olean)
-                    # Atomically publish into entry_dir.
                     if entry_dir.exists():
                         try:
                             os.chmod(entry_dir, 0o700)
@@ -307,10 +461,12 @@ class TrustedGrader:
                     meta_tmp.write_text(
                         json.dumps(
                             {
+                                "policy_version": _POLICY_VERSION,
                                 "spec_sha256": spec_sha,
                                 "spec_olean_sha256": olean_sha,
                                 "toolchain": self.toolchain,
                                 "lean_binary_version": self._lean_binary_version,
+                                "sandbox_backend": sb.sandbox_backend,
                             },
                             sort_keys=True,
                         ),
@@ -329,6 +485,7 @@ class TrustedGrader:
                         spec_olean_sha256=olean_sha,
                         cache_hit=False,
                         duration_s=time.monotonic() - t0,
+                        sandbox_backend=sb.sandbox_backend,
                     )
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -343,18 +500,19 @@ class TrustedGrader:
     ) -> GradeResult:
         t_total = time.monotonic()
         spec_module = "Spec"
-        expected_const, submission_const = self._expected_and_submission_names(mode, spec_module)
+        expected_const, submission_const, claim_kind = self._expected_submission_and_kind(mode, spec_module)
         spec_src = render_locked_spec_lean(spec, spec_module=spec_module)
         spec_sha = _sha256_bytes(spec_src.encode("utf-8"))
         cand_sha = _sha256_bytes(candidate_code.encode("utf-8"))
+        checker_sha, manifest_sha = self._current_artifact_digests()
 
         base_fields = dict(
             problem_id=spec.problem_id,
             mode=mode,
             toolchain_version=self.toolchain,
             lean_binary_version=self._lean_binary_version,
-            checker_binary_sha256=self.checker_binary_sha256,
-            lake_manifest_sha256=self.lake_manifest_sha256,
+            checker_binary_sha256=checker_sha,
+            lake_manifest_sha256=manifest_sha,
             spec_sha256=spec_sha,
             candidate_sha256=cand_sha,
         )
@@ -369,12 +527,23 @@ class TrustedGrader:
                 error="ProblemSpec has no witness_statement defined for WITNESS mode.",
             )
 
+        # Source-level zero-sorry hygiene gate BEFORE compilation (catches `example : False := by sorry` & `set_option warn.sorry false`).
+        cand_hygiene_err = _check_source_sorry_hygiene(candidate_code, label="Candidate")
+        if cand_hygiene_err is not None:
+            return GradeResult(
+                **base_fields,
+                outcome=GradeOutcome.REJECTED,
+                verified=False,
+                failure_phase="candidate_compile",
+                total_duration_s=time.monotonic() - t_total,
+                error=cand_hygiene_err,
+            )
+
         def _remaining(default_timeout: float) -> float:
             if deadline_s is None:
                 return default_timeout
             return min(default_timeout, max(0.001, deadline_s - time.monotonic()))
 
-        # 1. Prepare or fetch locked Spec.olean from immutable process-safe cache.
         if deadline_s is not None and time.monotonic() >= deadline_s:
             return GradeResult(
                 **base_fields,
@@ -386,6 +555,7 @@ class TrustedGrader:
                 error="Wall-clock deadline already expired before spec preparation.",
             )
 
+        # 1. Prepare or fetch locked Spec.olean from immutable process-safe cache.
         prepared = self.prepare_locked_spec(
             spec,
             spec_module=spec_module,
@@ -398,17 +568,21 @@ class TrustedGrader:
                 verified=False,
                 infrastructure_failure=True,
                 failure_phase="spec_compile",
+                sandbox_backend=prepared.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_duration_s=prepared.duration_s,
                 total_duration_s=time.monotonic() - t_total,
                 error=prepared.error,
             )
         if prepared.error is not None:
+            outcome = GradeOutcome.SANDBOX_ERROR if prepared.infrastructure_failure else GradeOutcome.SPEC_ERROR
             return GradeResult(
                 **base_fields,
-                outcome=GradeOutcome.SPEC_ERROR,
+                outcome=outcome,
                 verified=False,
-                failure_phase="spec_compile",
+                infrastructure_failure=prepared.infrastructure_failure,
+                failure_phase="sandbox" if prepared.infrastructure_failure else "spec_compile",
+                sandbox_backend=prepared.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_duration_s=prepared.duration_s,
                 total_duration_s=time.monotonic() - t_total,
@@ -433,6 +607,7 @@ class TrustedGrader:
                     verified=False,
                     infrastructure_failure=True,
                     failure_phase="candidate_compile",
+                    sandbox_backend=prepared.sandbox_backend,
                     spec_cache_hit=prepared.cache_hit,
                     spec_olean_sha256_before=spec_olean_sha_before,
                     spec_duration_s=prepared.duration_s,
@@ -442,19 +617,34 @@ class TrustedGrader:
 
             # 2. Compile untrusted Candidate.lean inside OS sandbox.
             compile_timeout = _remaining(self.compile_timeout_s)
-            sb = run_sandboxed_lean_compile(
-                lean_bin=self._lean_bin,
-                candidate_file=cand_file,
-                output_olean=cand_olean,
-                lean_path=trusted_lean_path,
-                writable_dir=cand_dir,
-                spec_dir=spec_dir,
-                repo_root=self.repo_root,
-                elan_dir=self._elan_dir,
-                timeout_s=compile_timeout,
-                max_heartbeats=self.max_heartbeats,
-                require_os_sandbox=self.require_os_sandbox,
-            )
+            try:
+                sb = run_sandboxed_lean_compile(
+                    lean_bin=self._lean_bin,
+                    candidate_file=cand_file,
+                    output_olean=cand_olean,
+                    lean_path=trusted_lean_path,
+                    writable_dir=cand_dir,
+                    spec_dir=spec_dir,
+                    repo_root=self.repo_root,
+                    elan_dir=self._elan_dir,
+                    timeout_s=compile_timeout,
+                    max_heartbeats=self.max_heartbeats,
+                    require_os_sandbox=self.require_os_sandbox,
+                )
+            except SandboxUnavailableError as exc:
+                return GradeResult(
+                    **base_fields,
+                    outcome=GradeOutcome.SANDBOX_ERROR,
+                    verified=False,
+                    infrastructure_failure=True,
+                    failure_phase="sandbox",
+                    sandbox_backend="unavailable",
+                    spec_cache_hit=prepared.cache_hit,
+                    spec_olean_sha256_before=spec_olean_sha_before,
+                    spec_duration_s=prepared.duration_s,
+                    total_duration_s=time.monotonic() - t_total,
+                    error=str(exc),
+                )
 
             spec_olean_sha_after = _sha256_file(spec_olean)
             if spec_olean_sha_after != spec_olean_sha_before:
@@ -492,6 +682,24 @@ class TrustedGrader:
                     compiler_stderr=sb.stderr[-4000:] if sb.stderr else None,
                 )
 
+            if sb.returncode < 0:
+                return GradeResult(
+                    **base_fields,
+                    outcome=GradeOutcome.SANDBOX_ERROR,
+                    verified=False,
+                    infrastructure_failure=True,
+                    failure_phase="candidate_compile",
+                    sandbox_backend=sb.sandbox_backend,
+                    spec_cache_hit=prepared.cache_hit,
+                    spec_olean_sha256_before=spec_olean_sha_before,
+                    spec_olean_sha256_after=spec_olean_sha_after,
+                    spec_duration_s=prepared.duration_s,
+                    compile_duration_s=sb.duration_s,
+                    total_duration_s=time.monotonic() - t_total,
+                    error=f"Candidate Lean compiler terminated by signal {-sb.returncode}.",
+                    compiler_stderr=(sb.stderr or sb.stdout)[-4000:],
+                )
+
             if sb.returncode != 0 or not cand_olean.is_file():
                 return GradeResult(
                     **base_fields,
@@ -506,6 +714,23 @@ class TrustedGrader:
                     compile_duration_s=sb.duration_s,
                     total_duration_s=time.monotonic() - t_total,
                     error=f"Candidate failed Lean compilation (rc={sb.returncode}).",
+                    compiler_stderr=(sb.stderr or sb.stdout)[-4000:],
+                )
+
+            if _compiler_reported_sorry(sb.stdout, sb.stderr):
+                return GradeResult(
+                    **base_fields,
+                    outcome=GradeOutcome.REJECTED,
+                    verified=False,
+                    failure_phase="candidate_compile",
+                    sandbox_backend=sb.sandbox_backend,
+                    spec_cache_hit=prepared.cache_hit,
+                    spec_olean_sha256_before=spec_olean_sha_before,
+                    spec_olean_sha256_after=spec_olean_sha_after,
+                    spec_duration_s=prepared.duration_s,
+                    compile_duration_s=sb.duration_s,
+                    total_duration_s=time.monotonic() - t_total,
+                    error="Candidate emitted `declaration uses 'sorry'` compiler warning.",
                     compiler_stderr=(sb.stderr or sb.stdout)[-4000:],
                 )
 
@@ -531,21 +756,40 @@ class TrustedGrader:
 
             # 3. Run `coscientist-checker` itself inside a read-only, no-network OS sandbox.
             verify_timeout = _remaining(self.verify_timeout_s)
-            ver_sb = run_sandboxed_checker(
-                checker_bin=self.checker_bin,
-                lean_bin=self._lean_bin,
-                spec_module=spec_module,
-                candidate_olean=cand_olean,
-                submission_const=submission_const,
-                expected_const=expected_const,
-                trusted_lean_path=trusted_lean_path,
-                spec_dir=spec_dir,
-                candidate_dir=cand_dir,
-                repo_root=self.repo_root,
-                elan_dir=self._elan_dir,
-                timeout_s=verify_timeout,
-                require_os_sandbox=self.require_os_sandbox,
-            )
+            try:
+                ver_sb = run_sandboxed_checker(
+                    checker_bin=self.checker_bin,
+                    lean_bin=self._lean_bin,
+                    spec_module=spec_module,
+                    candidate_olean=cand_olean,
+                    submission_const=submission_const,
+                    expected_const=expected_const,
+                    claim_kind=claim_kind,
+                    trusted_lean_path=trusted_lean_path,
+                    spec_dir=spec_dir,
+                    candidate_dir=cand_dir,
+                    repo_root=self.repo_root,
+                    elan_dir=self._elan_dir,
+                    timeout_s=verify_timeout,
+                    require_os_sandbox=self.require_os_sandbox,
+                )
+            except SandboxUnavailableError as exc:
+                return GradeResult(
+                    **base_fields,
+                    outcome=GradeOutcome.SANDBOX_ERROR,
+                    verified=False,
+                    infrastructure_failure=True,
+                    failure_phase="sandbox",
+                    sandbox_backend="unavailable",
+                    spec_cache_hit=prepared.cache_hit,
+                    spec_olean_sha256_before=spec_olean_sha_before,
+                    spec_olean_sha256_after=spec_olean_sha_after,
+                    candidate_olean_sha256=cand_olean_sha,
+                    spec_duration_s=prepared.duration_s,
+                    compile_duration_s=sb.duration_s,
+                    total_duration_s=time.monotonic() - t_total,
+                    error=str(exc),
+                )
 
             if ver_sb.timed_out:
                 return GradeResult(
@@ -568,13 +812,39 @@ class TrustedGrader:
                 )
 
             raw_out = ver_sb.stdout.strip()
-            try:
-                # Strict single-JSON-object check: reject any unexpected extraneous stdout lines.
-                payload = json.loads(raw_out) if raw_out else {}
-                if not isinstance(payload, dict):
-                    payload = {}
-            except json.JSONDecodeError:
-                payload = {}
+            payload: dict | None = None
+            if raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool):
+                        payload = parsed
+                except json.JSONDecodeError:
+                    payload = None
+
+            # Distinguish real mathematical rejection (valid JSON with ok=False) from infra faults
+            # (killed process rc < 0, crash, missing/malformed JSON) — closes Astra H5!
+            if ver_sb.returncode < 0 or payload is None:
+                return GradeResult(
+                    **base_fields,
+                    outcome=GradeOutcome.SANDBOX_ERROR,
+                    verified=False,
+                    infrastructure_failure=True,
+                    failure_phase="kernel_verify",
+                    sandbox_backend=ver_sb.sandbox_backend,
+                    spec_cache_hit=prepared.cache_hit,
+                    spec_olean_sha256_before=spec_olean_sha_before,
+                    spec_olean_sha256_after=spec_olean_sha_after,
+                    candidate_olean_sha256=cand_olean_sha,
+                    spec_duration_s=prepared.duration_s,
+                    compile_duration_s=sb.duration_s,
+                    verify_duration_s=ver_sb.duration_s,
+                    total_duration_s=time.monotonic() - t_total,
+                    error=(
+                        f"Trusted checker infrastructure failure (rc={ver_sb.returncode}, "
+                        f"valid_json={payload is not None}): {(ver_sb.stderr or ver_sb.stdout).strip()[:1000]}"
+                    ),
+                    compiler_stderr=ver_sb.stderr[-2000:] if ver_sb.stderr else None,
+                )
 
             if ver_sb.returncode == 0 and payload.get("ok") is True:
                 if mode == ClaimMode.PROOF:
@@ -601,10 +871,7 @@ class TrustedGrader:
                     total_duration_s=time.monotonic() - t_total,
                 )
 
-            err_msg = payload.get("error") or (
-                f"coscientist-checker rejected candidate (rc={ver_sb.returncode}): "
-                f"{(ver_sb.stderr or ver_sb.stdout).strip()[:1000]}"
-            )
+            err_msg = payload.get("error") or f"coscientist-checker rejected candidate (rc={ver_sb.returncode})."
             return GradeResult(
                 **base_fields,
                 outcome=GradeOutcome.REJECTED,

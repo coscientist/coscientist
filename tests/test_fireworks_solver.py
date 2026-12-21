@@ -188,3 +188,104 @@ def test_pass3_solver_deadline_before_sampler_single_result_malformed_and_bearer
     with pytest.raises(BillingGuardError, match="closed"):
         solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=32)
     assert calls.count("sample") == prev_samples
+
+
+def test_pass5_solver_retains_pending_future_blocks_post_probe_expiry_and_rejects_nan_logprob() -> None:
+    """Astra Pass 5 M1 (future tracking), H6 (post-probe deadline), and M5 (NaN logprob) on solver."""
+    import concurrent.futures
+    import threading
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    probe_delay = {"s": 0.0}
+    sample_calls = {"n": 0}
+    return_nan = {"flag": False}
+    release_pending = threading.Event()
+
+    def _probe() -> bool:
+        if probe_delay["s"] > 0:
+            time.sleep(probe_delay["s"])
+        return True
+
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-p5",
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=_probe,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    class _UncancellableRunningFuture(concurrent.futures.Future):
+        def cancel(self) -> bool:
+            return False
+
+    class _FakeSampler:
+        def sample(self, **kwargs):
+            sample_calls["n"] += 1
+            if return_nan["flag"]:
+                seq = SimpleNamespace(tokens=[101, 200006], logprobs=[-0.1, float("nan")])
+                return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[seq]))
+            fut = _UncancellableRunningFuture()
+            fut.set_running_or_notify_cancel()
+
+            def _finish():
+                release_pending.wait(timeout=2.0)
+                if not fut.done():
+                    fut.set_exception(RuntimeError("finished"))
+
+            threading.Thread(target=_finish, daemon=True).start()
+            return fut
+
+        def close(self):
+            release_pending.set()
+
+    class _FakeService:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _FakeSampler()
+
+    class _FakeRenderer:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_FakeService(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_FakeRenderer(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+
+    # (a) M1: Timed-out pending future MUST stay tracked until done!
+    with pytest.raises(TimeoutError):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 0.05)
+    assert len(solver._active_sdk_futures) == 1
+    assert solver.has_pending_work() is True
+    release_pending.set()
+    time.sleep(0.05)
+    assert len(solver._active_sdk_futures) == 0
+
+    # (b) H6: Slow admission probe exceeding deadline MUST block sample() submission!
+    probe_delay["s"] = 0.08
+    before_calls = sample_calls["n"]
+    with pytest.raises(TimeoutError):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 0.03)
+    assert sample_calls["n"] == before_calls
+
+    # (c) M5: NaN completion logprob rejected!
+    probe_delay["s"] = 0.0
+    return_nan["flag"] = True
+    with pytest.raises(ValueError, match="non-finite logprob"):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16)
+
+    solver.close()

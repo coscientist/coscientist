@@ -683,3 +683,154 @@ def test_pass4_real_sdk_sampling_client_cleanup_zero_pending_at_delete(tmp_path:
     assert res["session_deleted"] is True
     assert state["pending_at_delete"] == 0, f"Deleted with pending samples: {state}"
     assert state["post_delete_requests"] == 0, f"Sample hit backend after delete: {state}"
+
+
+def test_pass5_gate2_h3_h4_h5_h6_m4_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 5 Gate 2 regressions:
+      - H3: Blocked sampler thread refuses to call delete_training_session() while thread_alive!
+      - H4: Real SDK `_MappedAPIFuture` wrapping slow future is settled (or blocks delete if unsettled)!
+      - H5: Service binding to different session fails with BillingGuardError and does NOT delete foreign session!
+      - H6: Sampler-close exceptions fail gate; slow second admission probe blocks sample submission!
+      - M4: Whitespace-padded promotion name, out-of-prefix checkpointName contradiction, and invalid-port URL rejected!
+    """
+    import concurrent.futures
+    import threading
+    from fireworks.training.sdk.client import AwaitableConcurrentFuture, _MappedAPIFuture
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H5: Service bound to a DIFFERENT same-account session MUST fail and NEVER delete foreign session!
+    sdk_h5, ev_h5 = _make_sdk_faithful_double()
+    orig_svc5 = sdk_h5["FiretitanServiceClient"]
+
+    class _MisboundSvc(orig_svc5):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            return cls(session_name="accounts/sunghyuncho/trainingSessions/ts-different")
+
+    sdk_h5["FiretitanServiceClient"] = _MisboundSvc
+    r_h5 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h5", "Approved", sdk_factory=sdk_h5)
+    assert r_h5["evaluation"]["gate_passed"] is False
+    assert "ts-different" not in str(ev_h5["deleted_sessions"])
+    assert len(ev_h5["deleted_sessions"]) == 1  # Original reserved session WAS safely cleaned up!
+
+    # (b) H6a: Sampler close raising exception MUST fail gate (never suppressed)!
+    sdk_h6a, _ = _make_sdk_faithful_double()
+    orig_svc6a = sdk_h6a["FiretitanServiceClient"]
+
+    class _RaiseCloseSvc(orig_svc6a):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s.close = lambda: (_ for _ in ()).throw(RuntimeError("sampler close boom"))
+            return s
+
+    sdk_h6a["FiretitanServiceClient"] = _RaiseCloseSvc
+    r_h6a = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h6a", "Approved", sdk_factory=sdk_h6a)
+    assert r_h6a["evaluation"]["gate_passed"] is False
+    assert len(r_h6a["sampler_close_errors"]) >= 1
+    assert "session_cleanup" in r_h6a["evaluation"]["hard_failures"]
+
+    # (c) H6b: Slow second admission probe exceeding op_timeout_s MUST NOT submit sample()!
+    sdk_h6b, ev_h6b = _make_sdk_faithful_double()
+    orig_fw6b = sdk_h6b["FireworksClient"]
+    probe_n = {"i": 0}
+
+    class _SlowSecondProbeFW(orig_fw6b):  # type: ignore[valid-type,misc]
+        def get_training_session(self, name: str):
+            probe_n["i"] += 1
+            if probe_n["i"] == 2:
+                time.sleep(0.12)
+            return super().get_training_session(name)
+
+    sdk_h6b["FireworksClient"] = _SlowSecondProbeFW
+    r_h6b = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "h6b", "Approved", run_timeout_s=1.0, op_timeout_s=0.05, sdk_factory=sdk_h6b
+    )
+    assert r_h6b["evaluation"]["gate_passed"] is False
+    assert "sample" not in ev_h6b["call_trace"]
+
+    # (d) H3: Blocked sampler background thread MUST block delete_training_session()!
+    sdk_h3, ev_h3 = _make_sdk_faithful_double()
+    orig_svc3 = sdk_h3["FiretitanServiceClient"]
+    release_bg = threading.Event()
+    bg_thread = threading.Thread(target=lambda: release_bg.wait(timeout=5.0), daemon=True)
+    bg_thread.start()
+
+    class _BlockedLoopSvc(orig_svc3):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s._loop_thread = bg_thread
+            return s
+
+    sdk_h3["FiretitanServiceClient"] = _BlockedLoopSvc
+    try:
+        r_h3 = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "h3", "Approved", cleanup_timeout_s=0.15, sdk_factory=sdk_h3
+        )
+        assert r_h3["pending_work_before_delete"] is True
+        assert r_h3["session_deleted"] is False
+        assert ev_h3["deleted_sessions"] == []
+        assert r_h3["evaluation"]["gate_passed"] is False
+    finally:
+        release_bg.set()
+        bg_thread.join(timeout=1.0)
+
+    # (e) H4: Real SDK `_MappedAPIFuture` wrapping unsettled `concurrent.futures.Future` blocks delete until settled!
+    sdk_h4, ev_h4 = _make_sdk_faithful_double()
+    orig_svc4 = sdk_h4["FiretitanServiceClient"]
+    release_fb = threading.Event()
+    inner_cf: concurrent.futures.Future[object] = concurrent.futures.Future()
+    inner_cf.set_running_or_notify_cancel()
+
+    def _finish_fb():
+        release_fb.wait(timeout=5.0)
+        if not inner_cf.done():
+            inner_cf.set_result(SimpleNamespace(metrics={"loss:sum": 0.4}))
+
+    fb_thread = threading.Thread(target=_finish_fb, daemon=True)
+
+    class _MappedFutureSvc(orig_svc4):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kwargs):
+            tc = super().create_lora_training_client(**kwargs)
+
+            def _slow_fb(batch, loss_name):
+                fb_thread.start()
+                return _MappedAPIFuture(AwaitableConcurrentFuture(inner_cf), lambda x: x)
+
+            tc.forward_backward = _slow_fb
+            return tc
+
+    sdk_h4["FiretitanServiceClient"] = _MappedFutureSvc
+    try:
+        r_h4 = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "h4", "Approved", op_timeout_s=0.08, cleanup_timeout_s=0.15, sdk_factory=sdk_h4
+        )
+        assert r_h4["pending_work_before_delete"] is True
+        assert r_h4["session_deleted"] is False
+        assert ev_h4["deleted_sessions"] == []
+        assert r_h4["evaluation"]["gate_passed"] is False
+    finally:
+        release_fb.set()
+        fb_thread.join(timeout=1.0)
+
+    # (f) M4: Whitespace-padded promotion name, out-of-prefix contradiction, and invalid-port URL rejected!
+    sname = "accounts/sunghyuncho/trainingSessions/ts-abc"
+    rid = "run-0123456789abcdef0123456789abcdef"
+    qual = "s1-1234abcd"
+    with pytest.raises(RuntimeError, match="Contradictory"):
+        gate2_free_smoke._select_exact_promotion_row(
+            [{"name": f" {sname}/checkpoints/{rid}-{qual} ", "checkpointName": f"{rid}-{qual}", "promotable": True}],
+            session_name=sname,
+            run_id=rid,
+            qualified_name=qual,
+        )
+    with pytest.raises(RuntimeError, match="Contradictory"):
+        gate2_free_smoke._select_exact_promotion_row(
+            [{"name": f"accounts/other/trainingSessions/ts-x/checkpoints/{rid}-other", "checkpointName": f"{rid}-{qual}", "promotable": True}],
+            session_name=sname,
+            run_id=rid,
+            qualified_name=qual,
+        )
+    assert gate2_free_smoke._is_valid_signed_https_url("https://example.com:99999/adapter.safetensors") is False
+    assert gate2_free_smoke._is_valid_signed_https_url("https://example.com:443/adapter.safetensors") is True

@@ -882,15 +882,15 @@ class TrustedGrader:
                 except json.JSONDecodeError:
                     payload = None
 
-            # Strict schema check for positive checker verdicts (closes Astra H5: bare `{"ok": true}` is rejected!).
+            # Strict schema check for positive checker verdicts (closes Astra H5 & Pass 5 L1: rejects bare `{"ok": true}` and boolean counts!).
             positive_schema_valid = (
                 payload is not None
                 and payload.get("ok") is True
                 and payload.get("submission_const") == submission_const
                 and payload.get("expected_const") == expected_const
-                and isinstance(payload.get("replayed_constants"), int)
+                and type(payload.get("replayed_constants")) is int
                 and payload["replayed_constants"] >= 1
-                and isinstance(payload.get("spec_replayed_constants"), int)
+                and type(payload.get("spec_replayed_constants")) is int
                 and payload["spec_replayed_constants"] >= 1
                 and isinstance(payload.get("axioms"), list)
                 and isinstance(payload.get("candidate_imports"), list)

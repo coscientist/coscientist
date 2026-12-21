@@ -554,6 +554,25 @@ class OrchestrationHarness:
                     surrender_intercepts=surrender_intercepts,
                 )
 
+            if grade.outcome == GradeOutcome.SPEC_ERROR:
+                memory.exact_obstructions.append(
+                    f"Turn {turns_used}: invalid locked specification (SPEC_ERROR): {grade.error or 'spec compile error'}"
+                )
+                return EpistemicDecision(
+                    problem_id=spec.problem_id,
+                    status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+                    termination_reason=TerminationReason.SPEC_ERROR,
+                    expected_spec_sha256=expected_spec_sha,
+                    expected_checker_binary_sha256=checker_sha,
+                    budget=budget,
+                    usage=_make_usage(),
+                    turn_traces=tuple(turn_traces),
+                    verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
+                    exact_obstructions=tuple(memory.exact_obstructions),
+                    failed_approaches=tuple(memory.failed_approaches),
+                    surrender_intercepts=surrender_intercepts,
+                )
+
             usage_after_grade = _make_usage()
             if usage_after_grade.wall_clock_s > budget.max_wall_clock_s or usage_after_grade.tokens_used > budget.max_tokens:
                 budget_overrun = True
@@ -795,12 +814,13 @@ def run_2x2_factorial(
             if dec.usage.infrastructure_failures > 0:
                 infra_counts[key] += dec.usage.infrastructure_failures
 
-        # Exclude any pair where an infrastructure fault OR prompt-exceeds-budget invalidated a cell (Astra H13 & Pass 4).
+        # Exclude any pair where an infrastructure fault, spec error, or prompt-exceeds-budget invalidated a cell (Astra H13, Pass 4 & Pass 5 H7).
         if any(
             dec.usage.infrastructure_failures > 0
             or dec.termination_reason in (
                 TerminationReason.INFRASTRUCTURE_FAILURE,
                 TerminationReason.PROMPT_EXCEEDS_BUDGET,
+                TerminationReason.SPEC_ERROR,
             )
             for dec in (da, db, dc, dd)
         ):

@@ -34,12 +34,14 @@ from coscientist.fireworks_guard import (
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
     build_active_free_session_probe,
+    cancel_sdk_future,
     close_sampler_synchronously,
     future_result_once,
     is_clean_parse_termination,
     redact_secrets,
     sampler_has_pending_work,
     validate_checkpoint_name,
+    wait_sdk_future_settled,
 )
 
 
@@ -201,7 +203,7 @@ def _require_append_journal(journal_path: Path, event: str, data: dict[str, Any]
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, sort_keys=True)
+        json.dump(payload, f, indent=2, sort_keys=True, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -219,12 +221,18 @@ def _extract_grad_norm(opt_metrics: dict[str, Any]) -> float | None:
 
 
 def _is_valid_signed_https_url(uval: Any) -> bool:
-    """Strict URL validation rejecting blank/whitespace-padded strings like 'https://     ' (Astra M1)."""
+    """Strict URL validation rejecting blank strings, whitespace, and invalid ports (Astra M1 & Pass 5 M4)."""
     if not isinstance(uval, str) or not uval or uval != uval.strip():
         return False
     if any(ch.isspace() for ch in uval):
         return False
     parsed = urllib.parse.urlparse(uval)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
     return parsed.scheme == "https" and bool(parsed.hostname) and bool(parsed.netloc)
 
 
@@ -263,14 +271,17 @@ def _submit_and_wait_bounded(
     label: str,
     *,
     future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+    sdk_future_sink: list[tuple[str, Any]] | None = None,
     submit_lock: threading.RLock | None = None,
     abort_check: Callable[[], bool] | None = None,
+    pre_submit_check: Callable[[], None] | None = None,
 ) -> Any:
     """
     Execute BOTH future submission (`submit_fn()`) AND `future_result_once(...)` inside a
     deadline-bounded worker so blocking submission calls cannot overrun deadlines,
-    `.result()` is never called twice on internal `TypeError`, and timed-out SDK futures
-    are immediately cancelled (closes Astra H1 & Pass 4 cleanup race).
+    `.result()` is never called twice on internal `TypeError`, post-probe deadlines are
+    re-checked BEFORE submitting, and timed-out SDK futures (including wrapped
+    `_MappedAPIFuture._inner`) are cancelled and tracked for teardown settlement (Astra H1, Pass 4 & Pass 5 H4/H6).
     """
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
@@ -279,29 +290,34 @@ def _submit_and_wait_bounded(
     box_lock = threading.Lock()
 
     def _run() -> Any:
-        if submit_lock is not None:
-            with submit_lock:
-                if abort_check is not None and abort_check():
-                    raise RuntimeError(f"Aborted before submitting {label}.")
-                if time.monotonic() >= op_deadline:
-                    raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
-                sdk_fut = submit_fn()
-                with box_lock:
-                    sdk_fut_box.append(sdk_fut)
-        else:
+        def _do_inner_submit() -> Any:
             if abort_check is not None and abort_check():
                 raise RuntimeError(f"Aborted before submitting {label}.")
-            sdk_fut = submit_fn()
+            if time.monotonic() >= op_deadline:
+                raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
+            if pre_submit_check is not None:
+                pre_submit_check()
+                # Re-check deadline AFTER pre-submit admission probe returns (Astra Pass 5 H6)!
+                if abort_check is not None and abort_check():
+                    raise RuntimeError(f"Aborted during pre-submit check for {label}.")
+                if time.monotonic() >= op_deadline:
+                    raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during pre-submit check.")
+            sf = submit_fn()
             with box_lock:
-                sdk_fut_box.append(sdk_fut)
+                sdk_fut_box.append(sf)
+            if sdk_future_sink is not None:
+                sdk_future_sink.append((label, sf))
+            return sf
+
+        if submit_lock is not None:
+            with submit_lock:
+                sdk_fut = _do_inner_submit()
+        else:
+            sdk_fut = _do_inner_submit()
+
         rem = op_deadline - time.monotonic()
         if rem <= 0:
-            cancel_fn = getattr(sdk_fut, "cancel", None)
-            if callable(cancel_fn):
-                try:
-                    cancel_fn()
-                except Exception:
-                    pass
+            cancel_sdk_future(sdk_fut)
             raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
         return future_result_once(sdk_fut, rem)
 
@@ -310,12 +326,7 @@ def _submit_and_wait_bounded(
     except Exception:
         with box_lock:
             for sf in sdk_fut_box:
-                cancel_fn = getattr(sf, "cancel", None)
-                if callable(cancel_fn):
-                    try:
-                        cancel_fn()
-                    except Exception:
-                        pass
+                cancel_sdk_future(sf)
         raise
 
 
@@ -355,9 +366,9 @@ def _select_exact_promotion_row(
     qualified_name: str,
 ) -> dict[str, Any] | None:
     """
-    Exact, contradiction-rejecting control-plane row matcher (closes Astra CRITICAL C3):
-    - Requires `promotable is True` and `name == f"{session_name}/checkpoints/{run_id}-{qualified_name}"`.
-    - Rejects ANY row where `name` and populated `checkpointName` disagree (in either direction!).
+    Exact, contradiction-rejecting control-plane row matcher (closes Astra C3 & Pass 5 M4):
+    - Requires `promotable is True` and exact unstripped `name == expected_full_name` (rejects whitespace padding!).
+    - Checks `checkpointName == composed_id` contradictions EVEN on out-of-prefix rows!
     """
     composed_id = f"{run_id}-{qualified_name}"
     expected_full_name = f"{session_name}/checkpoints/{composed_id}"
@@ -367,23 +378,28 @@ def _select_exact_promotion_row(
     for row in rows:
         if not isinstance(row, dict) or row.get("promotable") is not True:
             continue
-        rname = str(row.get("name") or "").strip()
-        cname = str(row.get("checkpointName") or "").strip()
-        if not rname.startswith(prefix):
-            continue
-        name_matches = rname == expected_full_name
-        cname_matches = bool(cname) and cname == composed_id
+        raw_name = row.get("name")
+        raw_cname = row.get("checkpointName")
+        rname = raw_name if isinstance(raw_name, str) else ""
+        cname = raw_cname if isinstance(raw_cname, str) else ""
 
-        if name_matches and cname and not cname_matches:
+        name_matches = rname == expected_full_name
+        cname_populated = bool(cname.strip())
+        cname_matches = cname == composed_id
+
+        # Check contradictions BEFORE prefix filter so out-of-prefix rows claiming our checkpointName fail closed!
+        if name_matches and cname_populated and not cname_matches:
             raise RuntimeError(
                 f"Contradictory promotion checkpoint row: name={rname!r} matched {expected_full_name!r} "
                 f"but checkpointName={cname!r} != {composed_id!r}."
             )
-        if cname_matches and not name_matches:
+        if (cname_matches or cname.strip() == composed_id) and not name_matches:
             raise RuntimeError(
                 f"Contradictory promotion checkpoint row: checkpointName={cname!r} matched {composed_id!r} "
                 f"but resource name={rname!r} != {expected_full_name!r}."
             )
+        if not rname.startswith(prefix):
+            continue
         if name_matches:
             matches.append(row)
 
@@ -492,18 +508,21 @@ def evaluate_smoke_assertions(summary: dict[str, Any]) -> dict[str, Any]:
         checks["promotion"] = "SKIPPED"
         checks["download_entitlement"] = "SKIPPED"
 
+    sampler_close_errors = summary.get("sampler_close_errors") or []
     cleanup_ok = (
         summary.get("session_deleted") is True
         and summary.get("service_closed") is True
         and summary.get("fw_closed") is True
         and summary.get("pending_work_before_delete") is not True
+        and len(sampler_close_errors) == 0
     )
     checks["session_cleanup"] = (
         "PASS"
         if cleanup_ok
         else (
             f"FAIL (deleted={summary.get('session_deleted')}, service_closed={summary.get('service_closed')}, "
-            f"fw_closed={summary.get('fw_closed')}, pending_before_delete={summary.get('pending_work_before_delete')})"
+            f"fw_closed={summary.get('fw_closed')}, pending_before_delete={summary.get('pending_work_before_delete')}, "
+            f"sampler_close_errors={len(sampler_close_errors)})"
         )
     )
 
@@ -575,7 +594,9 @@ def execute_smoke(
     t_start = time.monotonic()
     deadline = t_start + run_timeout_s
     journal_errors: list[str] = []
+    sampler_close_errors: list[str] = []
     in_flight_remote: list[tuple[str, concurrent.futures.Future[Any]]] = []
+    active_sdk_futures: list[tuple[str, Any]] = []
     created_samplers: list[Any] = []
     sample_lock = threading.RLock()
     teardown_started = False
@@ -616,6 +637,7 @@ def execute_smoke(
         "session_delete_fallback_used": False,
         "session_delete_error": None,
         "pending_work_before_delete": False,
+        "sampler_close_errors": sampler_close_errors,
         "service_closed": False,
         "service_close_error": None,
         "fw_closed": False,
@@ -632,6 +654,8 @@ def execute_smoke(
     reserved_session_name: str | None = None
     ownership_marker: str | None = None
     reservation_attempted = False
+    used_reserved_flow = False
+    service_session_verified = False
     reserve_fut: concurrent.futures.Future[Any] | None = None
 
     try:
@@ -702,6 +726,7 @@ def execute_smoke(
         from_reserved = getattr(FiretitanServiceClient, "from_reserved_training_session", None)
         if callable(reserve_fn) and callable(from_reserved):
             reservation_attempted = True
+            used_reserved_flow = True
             reserve_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
             try:
                 _run_with_deadline(
@@ -724,6 +749,14 @@ def execute_smoke(
                 "open_reserved_training_session",
                 future_sink=in_flight_remote,
             )
+            # Independently verify bound session identity matches our reservation (closes Astra Pass 5 H5)!
+            bound_sname = getattr(service, "training_session_name", None)
+            if bound_sname != reserved_session_name:
+                raise BillingGuardError(
+                    f"Reserved session identity mismatch: reserved {reserved_session_name!r}, "
+                    f"but service bound to {bound_sname!r}."
+                )
+            service_session_verified = True
         else:
             reservation_attempted = True
             service = _run_with_deadline(
@@ -735,6 +768,7 @@ def execute_smoke(
                 "init_training_service",
                 future_sink=in_flight_remote,
             )
+            service_session_verified = True
         _check_deadline_after("init_training_service")
 
         actual_session_name = getattr(service, "training_session_name", None) or reserved_session_name
@@ -761,6 +795,11 @@ def execute_smoke(
         _check_deadline_after("create_lora_training_client")
 
         session_name = getattr(service, "training_session_name", None) or actual_session_name
+        if used_reserved_flow and session_name != reserved_session_name:
+            service_session_verified = False
+            raise BillingGuardError(
+                f"Session identity drifted after create_lora_training_client: expected {reserved_session_name!r}, got {session_name!r}."
+            )
         run_id = getattr(tc, "run_id", None)
         client_session_id = getattr(tc, "session_id", None)
         summary["training_session_name"] = session_name
@@ -808,6 +847,7 @@ def execute_smoke(
             _remaining(),
             "save_b0",
             future_sink=in_flight_remote,
+            sdk_future_sink=active_sdk_futures,
         )
         _check_deadline_after("save_b0")
         b0_path = b0_res.path
@@ -815,7 +855,7 @@ def execute_smoke(
         summary["b0_path"] = b0_path
         _safe_append_journal(journal_path, "checkpoint_saved", {"kind": "sampler", "name": "b0", "path": b0_path}, journal_errors)
 
-        # Fresh admission check BEFORE create_sampling_client AND BEFORE sample() (Astra C1).
+        # Fresh admission check BEFORE create_sampling_client AND BEFORE sample() (Astra C1 & Pass 5 H6).
         guard.assert_free_sampling_allowed(b0_path)
         sampler_b0 = _run_with_deadline(
             lambda: service.create_sampling_client(model_path=b0_path, tokenizer=tok),
@@ -835,9 +875,8 @@ def execute_smoke(
             )
             _check_deadline_after("build_prompt_b0")
 
-            def _submit_b0() -> Any:
-                guard.assert_free_sampling_allowed(b0_path)
-                return sampler_b0.sample(
+            b0_out = _submit_and_wait_bounded(
+                lambda: sampler_b0.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -845,15 +884,14 @@ def execute_smoke(
                         temperature=0.0,
                         stop=renderer.get_stop_sequences(),
                     ),
-                )
-
-            b0_out = _submit_and_wait_bounded(
-                _submit_b0,
+                ),
                 _remaining(),
                 "sample_b0",
                 future_sink=b0_sample_sink,
+                sdk_future_sink=active_sdk_futures,
                 submit_lock=sample_lock,
                 abort_check=lambda: b0_closed or teardown_started,
+                pre_submit_check=lambda: guard.assert_free_sampling_allowed(b0_path),
             )
             _check_deadline_after("sample_b0")
             msg_b0, term_b0 = _run_with_deadline(
@@ -881,8 +919,8 @@ def execute_smoke(
                 b0_closed = True
             try:
                 close_sampler_synchronously(sampler_b0, join_timeout_s=min(cleanup_timeout_s, 10.0))
-            except Exception:
-                pass
+            except Exception as exc:
+                sampler_close_errors.append(f"close_sampler_b0: {type(exc).__name__}: {redact_secrets(str(exc))}")
             for _lbl, sfut in b0_sample_sink:
                 if not sfut.done():
                     try:
@@ -899,6 +937,7 @@ def execute_smoke(
                 _remaining(),
                 f"forward_backward_step_{step_idx + 1}",
                 future_sink=in_flight_remote,
+                sdk_future_sink=active_sdk_futures,
             )
             _check_deadline_after(f"forward_backward_step_{step_idx + 1}")
             opt = _submit_and_wait_bounded(
@@ -909,6 +948,7 @@ def execute_smoke(
                 _remaining(),
                 f"optim_step_{step_idx + 1}",
                 future_sink=in_flight_remote,
+                sdk_future_sink=active_sdk_futures,
             )
             _check_deadline_after(f"optim_step_{step_idx + 1}")
             step_rec = {
@@ -926,6 +966,7 @@ def execute_smoke(
             _remaining(),
             "save_d1",
             future_sink=in_flight_remote,
+            sdk_future_sink=active_sdk_futures,
         )
         _check_deadline_after("save_d1")
         d1_path = d1_res.path
@@ -938,6 +979,7 @@ def execute_smoke(
             _remaining(),
             "save_s1",
             future_sink=in_flight_remote,
+            sdk_future_sink=active_sdk_futures,
         )
         _check_deadline_after("save_s1")
         s1_path = s1_res.path
@@ -970,9 +1012,8 @@ def execute_smoke(
             )
             _check_deadline_after("build_prompt_s1")
 
-            def _submit_s1() -> Any:
-                guard.assert_free_sampling_allowed(s1_path)
-                return sampler_s1.sample(
+            s1_out = _submit_and_wait_bounded(
+                lambda: sampler_s1.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -980,15 +1021,14 @@ def execute_smoke(
                         temperature=0.0,
                         stop=renderer.get_stop_sequences(),
                     ),
-                )
-
-            s1_out = _submit_and_wait_bounded(
-                _submit_s1,
+                ),
                 _remaining(),
                 "sample_s1",
                 future_sink=s1_sample_sink,
+                sdk_future_sink=active_sdk_futures,
                 submit_lock=sample_lock,
                 abort_check=lambda: s1_closed or teardown_started,
+                pre_submit_check=lambda: guard.assert_free_sampling_allowed(s1_path),
             )
             _check_deadline_after("sample_s1")
             msg_s1, term_s1 = _run_with_deadline(
@@ -1016,8 +1056,8 @@ def execute_smoke(
                 s1_closed = True
             try:
                 close_sampler_synchronously(sampler_s1, join_timeout_s=min(cleanup_timeout_s, 10.0))
-            except Exception:
-                pass
+            except Exception as exc:
+                sampler_close_errors.append(f"close_sampler_s1: {type(exc).__name__}: {redact_secrets(str(exc))}")
             for _lbl, sfut in s1_sample_sink:
                 if not sfut.done():
                     try:
@@ -1118,48 +1158,65 @@ def execute_smoke(
         _safe_append_journal(journal_path, "error", {"error": summary["error"]}, journal_errors)
     finally:
         # Isolated cleanup blocks with race-free settlement, synchronous sampler shutdown,
-        # ownership verification, and REST fallback (Astra H1, H2 & Pass 4 cleanup race).
+        # wrapped SDK future draining (`_MappedAPIFuture`), ownership verification, and REST fallback
+        # (closes Astra Pass 5 H3, H4, H5, H6).
         with sample_lock:
             teardown_started = True
         if guard is not None:
             guard.mark_session_closed()
 
-        # Synchronously abort/drain ALL samplers (drain_timeout_s=0.0) BEFORE deleting the session!
-        for smplr in created_samplers:
-            try:
-                close_sampler_synchronously(smplr, join_timeout_s=cleanup_timeout_s)
-            except Exception:
-                pass
+        teardown_deadline = time.monotonic() + max(0.2, cleanup_timeout_s)
 
-        # Wait boundedly for any in-flight reservation/remote future BEFORE deleting so `deleted -> reserved` cannot race!
+        # 1. Synchronously abort/drain ALL samplers (drain_timeout_s=0.0) BEFORE deleting the session!
+        for smplr in created_samplers:
+            rem_td = max(0.05, teardown_deadline - time.monotonic())
+            try:
+                close_sampler_synchronously(smplr, join_timeout_s=rem_td)
+            except Exception as exc:
+                sampler_close_errors.append(f"teardown_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}")
+
+        # 2. Wait boundedly for any in-flight reservation/remote worker future AND wrapped SDK futures!
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
             try:
-                reserve_fut.result(timeout=cleanup_timeout_s)
+                reserve_fut.result(timeout=max(0.05, teardown_deadline - time.monotonic()))
             except concurrent.futures.TimeoutError:
                 reserve_settled = False
+                summary["pending_work_before_delete"] = True
                 summary["session_delete_error"] = (
                     f"Reservation future did not settle within cleanup timeout ({cleanup_timeout_s:.1f}s); "
-                    "cannot confirm safe session deletion."
+                    "refusing to delete while reservation is live."
                 )
             except Exception:
-                # Reservation itself failed; verify remote existence below before deciding deletion.
                 pass
 
         for _lbl, inf_fut in in_flight_remote:
             if not inf_fut.done():
+                rem_td = max(0.01, teardown_deadline - time.monotonic())
                 try:
-                    inf_res = inf_fut.result(timeout=min(cleanup_timeout_s, 10.0))
+                    inf_res = inf_fut.result(timeout=rem_td)
                     if _lbl.startswith("create_sampler_") and inf_res is not None and inf_res not in created_samplers:
                         created_samplers.append(inf_res)
-                        close_sampler_synchronously(inf_res, join_timeout_s=min(cleanup_timeout_s, 5.0))
+                        try:
+                            close_sampler_synchronously(inf_res, join_timeout_s=max(0.05, teardown_deadline - time.monotonic()))
+                        except Exception as exc:
+                            sampler_close_errors.append(
+                                f"late_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                            )
                 except concurrent.futures.TimeoutError:
                     summary["pending_work_before_delete"] = True
                 except Exception:
                     pass
 
+        for _lbl, sf in active_sdk_futures:
+            rem_td = max(0.0, teardown_deadline - time.monotonic())
+            if not wait_sdk_future_settled(sf, rem_td):
+                summary["pending_work_before_delete"] = True
+
         if any(sampler_has_pending_work(s) for s in created_samplers):
             summary["pending_work_before_delete"] = True
+
+        unsafe_to_delete = (not reserve_settled) or bool(summary["pending_work_before_delete"])
 
         def _close_timeout() -> float:
             if summary["error"] is None and not summary["deadline_exceeded"]:
@@ -1170,57 +1227,69 @@ def execute_smoke(
                 return min(cleanup_timeout_s, rem)
             return cleanup_timeout_s
 
-        if service is not None:
+        if service is not None and service_session_verified:
             target_sname = getattr(service, "training_session_name", None) or summary.get("training_session_name")
-            try:
-                _run_with_deadline(
-                    lambda: service.delete_training_session(),
-                    cleanup_timeout_s,
-                    "delete_training_session",
+            if unsafe_to_delete:
+                summary["session_deleted"] = False
+                summary["session_delete_error"] = (
+                    summary.get("session_delete_error")
+                    or "Refusing to delete training session while SDK sampler threads or remote futures remain active."
                 )
-                summary["session_deleted"] = True
-                _safe_append_journal(journal_path, "session_deleted", {"ok": True, "via": "service"}, journal_errors)
-            except Exception as svc_exc:
-                svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
-                # Mandatory REST fallback when `service.delete_training_session()` fails (closes Astra H2)!
-                del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
-                if target_sname and callable(del_rest):
-                    try:
-                        _run_with_deadline(
-                            lambda: del_rest(target_sname),
-                            cleanup_timeout_s,
-                            "delete_training_session_rest_fallback",
-                        )
-                        summary["session_deleted"] = True
-                        summary["session_delete_fallback_used"] = True
-                        summary["session_delete_error"] = f"service delete failed ({svc_err}); REST fallback succeeded"
-                        _safe_append_journal(
-                            journal_path,
-                            "session_deleted",
-                            {"ok": True, "via": "rest_fallback", "service_error": svc_err},
-                            journal_errors,
-                        )
-                    except Exception as rest_exc:
+                _safe_append_journal(
+                    journal_path,
+                    "session_delete_blocked_pending_work",
+                    {"error": summary["session_delete_error"]},
+                    journal_errors,
+                )
+            else:
+                try:
+                    _run_with_deadline(
+                        lambda: service.delete_training_session(),
+                        cleanup_timeout_s,
+                        "delete_training_session",
+                    )
+                    summary["session_deleted"] = True
+                    _safe_append_journal(journal_path, "session_deleted", {"ok": True, "via": "service"}, journal_errors)
+                except Exception as svc_exc:
+                    svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
+                    del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
+                    if target_sname and callable(del_rest):
+                        try:
+                            _run_with_deadline(
+                                lambda: del_rest(target_sname),
+                                cleanup_timeout_s,
+                                "delete_training_session_rest_fallback",
+                            )
+                            summary["session_deleted"] = True
+                            summary["session_delete_fallback_used"] = True
+                            summary["session_delete_error"] = f"service delete failed ({svc_err}); REST fallback succeeded"
+                            _safe_append_journal(
+                                journal_path,
+                                "session_deleted",
+                                {"ok": True, "via": "rest_fallback", "service_error": svc_err},
+                                journal_errors,
+                            )
+                        except Exception as rest_exc:
+                            summary["session_deleted"] = False
+                            summary["session_delete_error"] = (
+                                f"service delete failed ({svc_err}); REST fallback failed "
+                                f"({type(rest_exc).__name__}: {redact_secrets(str(rest_exc))})"
+                            )
+                            _safe_append_journal(
+                                journal_path,
+                                "session_delete_failed",
+                                {"error": summary["session_delete_error"]},
+                                journal_errors,
+                            )
+                    else:
                         summary["session_deleted"] = False
-                        summary["session_delete_error"] = (
-                            f"service delete failed ({svc_err}); REST fallback failed "
-                            f"({type(rest_exc).__name__}: {redact_secrets(str(rest_exc))})"
-                        )
+                        summary["session_delete_error"] = svc_err
                         _safe_append_journal(
                             journal_path,
                             "session_delete_failed",
-                            {"error": summary["session_delete_error"]},
+                            {"error": svc_err},
                             journal_errors,
                         )
-                else:
-                    summary["session_deleted"] = False
-                    summary["session_delete_error"] = svc_err
-                    _safe_append_journal(
-                        journal_path,
-                        "session_delete_failed",
-                        {"error": svc_err},
-                        journal_errors,
-                    )
 
             try:
                 ct = _close_timeout()
@@ -1232,11 +1301,27 @@ def execute_smoke(
                 summary["service_closed"] = False
                 summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         else:
-            # Service was never bound; only delete a reserved session AFTER verifying ownership_marker (closes Astra H2)!
+            # Service was never bound OR bound to wrong session (Astra Pass 5 H5):
+            # close misbound service if present, and ONLY delete our ownership-verified reserved_session_name!
+            if service is not None:
+                try:
+                    ct = _close_timeout()
+                    _run_with_deadline(lambda: service.close(), ct, "close_service")
+                    summary["service_closed"] = True
+                except Exception as exc:
+                    summary["service_closed"] = False
+                    summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+            else:
+                summary["service_closed"] = True
+
             if not reservation_attempted:
                 summary["session_deleted"] = True
-            elif not reserve_settled:
+            elif unsafe_to_delete:
                 summary["session_deleted"] = False
+                summary["session_delete_error"] = (
+                    summary.get("session_delete_error")
+                    or "Refusing to delete reserved session while remote operations remain live."
+                )
             elif reserved_session_name and fw is not None:
                 get_sess = getattr(fw, "get_training_session", None)
                 del_rest = getattr(fw, "delete_training_session", None)
@@ -1289,7 +1374,6 @@ def execute_smoke(
                     except Exception as exc:
                         summary["session_deleted"] = False
                         summary["session_delete_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-            summary["service_closed"] = True
 
         if fw is not None:
             close_fw = getattr(fw, "close", None)

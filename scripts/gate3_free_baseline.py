@@ -5,11 +5,11 @@ Gate 3 — Zero-Dollar Active-Session `b0` Baseline & Natural-Stall Diagnostic R
 Default mode (`--plan-only` or omitting `--execute`) performs ZERO Fireworks mutations and
 prints the resolved plan.
 Execution (`--execute --approval-quote "..."`) validates ALL local preflight invariants FIRST
-(billing guard, compute budget, TrustedGrader, diagnostic seed suite), then creates a single
-`training_tier="free"` session on `accounts/fireworks/models/inkling-2-small`, snapshots the
-zero-step adapter `b0-<sid>`, and runs matched `ORDINARY` vs `PERSISTENT` harness diagnostics
-at $0 while the free run is active—persisting full token-native trajectories (`prompt_token_ids`,
-`completion_token_ids`, `completion_logprobs`), infrastructure exclusions, and teardown audit.
+(billing guard, compute budget, TrustedGrader, unique diagnostic seed suite, prompt-budget fit),
+then creates a single `training_tier="free"` session on `accounts/fireworks/models/inkling-2-small`,
+snapshots the zero-step adapter `b0-<sid>`, and runs matched `ORDINARY` vs `PERSISTENT` harness
+diagnostics at $0 while the free run is active—persisting full token-native trajectories,
+strict pair-validity accounting, and race-free teardown.
 """
 
 from __future__ import annotations
@@ -35,8 +35,10 @@ from coscientist.fireworks_guard import (
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
     build_active_free_session_probe,
+    cancel_sdk_future,
     future_result_once,
     redact_secrets,
+    wait_sdk_future_settled,
 )
 from coscientist.fireworks_solver import GuardedFreeSessionSolver
 from coscientist.grader import TrustedGrader
@@ -46,7 +48,7 @@ from coscientist.harness import HarnessMode, OrchestrationHarness
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, sort_keys=True)
+        json.dump(payload, f, indent=2, sort_keys=True, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -57,14 +59,14 @@ def _run_with_deadline(
     timeout_s: float,
     label: str,
     *,
-    future_sink: list[concurrent.futures.Future[Any]] | None = None,
+    future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
 ) -> Any:
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     fut = ex.submit(fn)
     if future_sink is not None:
-        future_sink.append(fut)
+        future_sink.append((label, fut))
     try:
         return fut.result(timeout=timeout_s)
     except concurrent.futures.TimeoutError as exc:
@@ -110,6 +112,40 @@ def build_gate3_plan(
     }
 
 
+def _recompute_row_summary(summary: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Recompute all diagnostic counters directly from persisted `rows` (never stale on mid-run errors — Astra Pass 5 M5)."""
+    summary["completed_problems"] = len(rows)
+    summary["valid_problems"] = sum(1 for r in rows if r["pair_valid"])
+    summary["invalid_problems"] = sum(1 for r in rows if not r["pair_valid"])
+    summary["prompt_budget_exceeded_problems"] = sum(1 for r in rows if r.get("prompt_budget_exceeded"))
+    summary["spec_error_problems"] = sum(1 for r in rows if r.get("spec_error"))
+    summary["budget_overrun_problems"] = sum(1 for r in rows if r.get("budget_overrun"))
+    summary["ordinary_infra_failures"] = sum(r["ordinary"]["usage"]["infrastructure_failures"] for r in rows)
+    summary["persistent_infra_failures"] = sum(r["persistent"]["usage"]["infrastructure_failures"] for r in rows)
+    summary["total_infra_failures"] = summary["ordinary_infra_failures"] + summary["persistent_infra_failures"]
+    summary["ordinary_solved"] = sum(
+        1 for r in rows if r["pair_valid"] and r["ordinary"]["status"] == r["ground_truth"]
+    )
+    summary["persistent_solved"] = sum(
+        1 for r in rows if r["pair_valid"] and r["persistent"]["status"] == r["ground_truth"]
+    )
+    summary["ordinary_premature_stops"] = sum(
+        1
+        for r in rows
+        if r["pair_valid"]
+        and r["ordinary"]["status"] == EpistemicStatus.PREMATURE_STOP
+        and r["ordinary"]["termination_reason"] == TerminationReason.PREMATURE_SURRENDER
+    )
+    summary["ordinary_malformed_stops"] = sum(
+        1
+        for r in rows
+        if r["pair_valid"] and r["ordinary"]["termination_reason"] == TerminationReason.MALFORMED_OUTPUT
+    )
+    summary["persistent_surrender_intercepts"] = sum(
+        r["persistent"]["surrender_intercepts"] for r in rows if r["pair_valid"]
+    )
+
+
 def execute_gate3_baseline(
     cfg: FireworksRunConfig,
     run_root: Path,
@@ -126,8 +162,7 @@ def execute_gate3_baseline(
 ) -> dict[str, Any]:
     """
     Execute Gate 3 zero-dollar active-session `b0` baseline.
-    Performs ALL preflight checks (billing config, budget, TrustedGrader, cases) BEFORE
-    opening any Fireworks client or reserving any remote training session (closes Astra Gate 3 blockers).
+    Performs ALL local preflight checks BEFORE opening any Fireworks client or reserving any session.
     """
     # 1. STRICT LOCAL PREFLIGHT BEFORE ANY REMOTE CALL OR RESOURCE CREATION!
     cfg.assert_fail_closed_billing(require_free_only=True)
@@ -143,6 +178,13 @@ def execute_gate3_baseline(
     active_cases = cases if cases is not None else build_gate3_diagnostic_seed_suite()
     if not active_cases:
         raise ValueError("Diagnostic suite must be non-empty.")
+
+    # Reject duplicate problem IDs fail-closed BEFORE any remote calls (closes Astra Pass 5 H7)!
+    seen_ids: set[str] = set()
+    for c in active_cases:
+        if c.spec.problem_id in seen_ids:
+            raise ValueError(f"Duplicate problem_id {c.spec.problem_id!r} in Gate 3 diagnostic suite.")
+        seen_ids.add(c.spec.problem_id)
 
     active_grader = grader if grader is not None else TrustedGrader()
 
@@ -172,6 +214,9 @@ def execute_gate3_baseline(
 
     cleanup_errors: list[str] = []
     rows: list[dict[str, Any]] = []
+    in_flight_remote: list[tuple[str, concurrent.futures.Future[Any]]] = []
+    active_sdk_futures: list[tuple[str, Any]] = []
+
     summary: dict[str, Any] = {
         "run_dir": str(out_dir),
         "training_session_name": None,
@@ -183,6 +228,8 @@ def execute_gate3_baseline(
         "valid_problems": 0,
         "invalid_problems": 0,
         "prompt_budget_exceeded_problems": 0,
+        "spec_error_problems": 0,
+        "budget_overrun_problems": 0,
         "ordinary_solved": 0,
         "persistent_solved": 0,
         "ordinary_premature_stops": 0,
@@ -193,6 +240,7 @@ def execute_gate3_baseline(
         "total_infra_failures": 0,
         "session_deleted": False,
         "session_delete_fallback_used": False,
+        "pending_work_before_delete": False,
         "service_closed": False,
         "solver_closed": False,
         "fw_closed": False,
@@ -209,6 +257,7 @@ def execute_gate3_baseline(
     session_name: str | None = None
     marker: str | None = None
     reservation_attempted = False
+    service_session_verified = False
     reserve_fut: concurrent.futures.Future[Any] | None = None
 
     try:
@@ -224,7 +273,7 @@ def execute_gate3_baseline(
             "build_renderer",
         )
 
-        # Preflight prompt-budget fit check BEFORE reserving ANY remote Fireworks session (closes Astra Pass 4)!
+        # Preflight prompt-budget fit check BEFORE reserving ANY remote Fireworks session (Astra Pass 4)!
         def _exact_prompt_len(messages: list[dict[str, str]]) -> int:
             prompt = renderer.build_generation_prompt(messages)
             if hasattr(prompt, "length"):
@@ -258,7 +307,7 @@ def execute_gate3_baseline(
         )
 
         reservation_attempted = True
-        reserve_sink: list[concurrent.futures.Future[Any]] = []
+        reserve_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
         try:
             _run_with_deadline(
                 lambda: fw.reserve_training_session(session_id, display_name=marker),
@@ -268,7 +317,8 @@ def execute_gate3_baseline(
             )
         finally:
             if reserve_sink:
-                reserve_fut = reserve_sink[0]
+                reserve_fut = reserve_sink[0][1]
+
         service = _run_with_deadline(
             lambda: FiretitanServiceClient.from_reserved_training_session(
                 session_name,
@@ -277,9 +327,16 @@ def execute_gate3_baseline(
             ),
             op_timeout_s,
             "open_reserved_training_session",
+            future_sink=in_flight_remote,
         )
-        actual_session_name = getattr(service, "training_session_name", None) or session_name
-        summary["training_session_name"] = actual_session_name
+        # Independently bind reserved session identity (closes Astra Pass 5 H5)!
+        bound_sname = getattr(service, "training_session_name", None)
+        if bound_sname != session_name:
+            raise BillingGuardError(
+                f"Reserved session identity mismatch: reserved {session_name!r}, but service bound to {bound_sname!r}."
+            )
+        service_session_verified = True
+        summary["training_session_name"] = bound_sname
 
         tc = _run_with_deadline(
             lambda: service.create_lora_training_client(
@@ -291,7 +348,15 @@ def execute_gate3_baseline(
             ),
             op_timeout_s,
             "create_lora_training_client",
+            future_sink=in_flight_remote,
         )
+        if getattr(service, "training_session_name", None) != session_name:
+            service_session_verified = False
+            raise BillingGuardError(
+                f"Session identity drifted after create_lora_training_client: expected {session_name!r}, "
+                f"got {getattr(service, 'training_session_name', None)!r}."
+            )
+
         run_id = getattr(tc, "run_id", None)
         client_sid = getattr(tc, "session_id", None)
         summary["run_id"] = run_id
@@ -299,13 +364,13 @@ def execute_gate3_baseline(
         if not run_id or not client_sid:
             raise BillingGuardError(f"Incomplete server identity: run_id={run_id!r}, client_sid={client_sid!r}")
 
-        # Shared fail-closed active-free-session admission probe (closes Astra CRITICAL C1)!
+        # Shared fail-closed active-free-session admission probe (Astra C1)!
         probe = build_active_free_session_probe(
             cfg=cfg,
             fw=fw,
             service=service,
             tc=tc,
-            session_name=actual_session_name,
+            session_name=session_name,
             run_id=run_id,
             client_session_id=client_sid,
             run_bounded=lambda fn, lbl: _run_with_deadline(fn, min(30.0, op_timeout_s), lbl),
@@ -313,17 +378,22 @@ def execute_gate3_baseline(
 
         guard = FreeSessionGuard(
             config=cfg,
-            training_session_name=actual_session_name,
+            training_session_name=session_name,
             run_id=run_id,
             client_session_id=client_sid,
             session_active_probe=probe,
         )
 
-        b0_res = _run_with_deadline(
-            lambda: future_result_once(tc.save_weights_for_sampler("b0"), op_timeout_s),
-            op_timeout_s,
-            "save_b0",
-        )
+        def _save_b0() -> Any:
+            sf = tc.save_weights_for_sampler("b0")
+            active_sdk_futures.append(("save_b0", sf))
+            try:
+                return future_result_once(sf, op_timeout_s)
+            except Exception:
+                cancel_sdk_future(sf)
+                raise
+
+        b0_res = _run_with_deadline(_save_b0, op_timeout_s, "save_b0", future_sink=in_flight_remote)
         b0_path = b0_res.path
         guard.register_sampler_checkpoint("b0", b0_path)
         summary["b0_path"] = b0_path
@@ -356,110 +426,146 @@ def execute_gate3_baseline(
 
             ord_infra = d_ord.usage.infrastructure_failures > 0 or d_ord.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
             per_infra = d_per.usage.infrastructure_failures > 0 or d_per.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
-            ord_zero = d_ord.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET or d_ord.usage.turns_used == 0
-            per_zero = d_per.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET or d_per.usage.turns_used == 0
-            pair_valid = not (ord_infra or per_infra or ord_zero or per_zero)
+            ord_prompt = d_ord.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET
+            per_prompt = d_per.termination_reason == TerminationReason.PROMPT_EXCEEDS_BUDGET
+            ord_spec_err = d_ord.termination_reason == TerminationReason.SPEC_ERROR
+            per_spec_err = d_per.termination_reason == TerminationReason.SPEC_ERROR
+            ord_overrun = bool(d_ord.usage.budget_overrun)
+            per_overrun = bool(d_per.usage.budget_overrun)
+            ord_zero_turns = (d_ord.usage.turns_used == 0) and not ord_infra and not ord_prompt
+            per_zero_turns = (d_per.usage.turns_used == 0) and not per_infra and not per_prompt
+
+            pair_valid = not (
+                ord_infra
+                or per_infra
+                or ord_prompt
+                or per_prompt
+                or ord_spec_err
+                or per_spec_err
+                or ord_overrun
+                or per_overrun
+                or ord_zero_turns
+                or per_zero_turns
+            )
 
             row = {
                 "problem_id": case.spec.problem_id,
                 "ground_truth": case.ground_truth,
                 "category": case.category,
                 "pair_valid": pair_valid,
-                "prompt_budget_exceeded": bool(ord_zero or per_zero),
+                "prompt_budget_exceeded": bool(ord_prompt or per_prompt),
+                "spec_error": bool(ord_spec_err or per_spec_err),
+                "budget_overrun": bool(ord_overrun or per_overrun),
                 "ordinary": d_ord.model_dump(mode="json"),
                 "persistent": d_per.model_dump(mode="json"),
             }
-            rows.append(row)
+            encoded = json.dumps(row, allow_nan=False)
             with results_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row) + "\n")
+                f.write(encoded + "\n")
                 f.flush()
                 os.fsync(f.fileno())
-
-        summary["completed_problems"] = len(rows)
-        summary["valid_problems"] = sum(1 for r in rows if r["pair_valid"])
-        summary["invalid_problems"] = sum(1 for r in rows if not r["pair_valid"])
-        summary["prompt_budget_exceeded_problems"] = sum(1 for r in rows if r["prompt_budget_exceeded"])
-        summary["ordinary_infra_failures"] = sum(r["ordinary"]["usage"]["infrastructure_failures"] for r in rows)
-        summary["persistent_infra_failures"] = sum(r["persistent"]["usage"]["infrastructure_failures"] for r in rows)
-        summary["total_infra_failures"] = summary["ordinary_infra_failures"] + summary["persistent_infra_failures"]
-        summary["ordinary_solved"] = sum(
-            1 for r in rows if r["pair_valid"] and r["ordinary"]["status"] == r["ground_truth"]
-        )
-        summary["persistent_solved"] = sum(
-            1 for r in rows if r["pair_valid"] and r["persistent"]["status"] == r["ground_truth"]
-        )
-        summary["ordinary_premature_stops"] = sum(
-            1
-            for r in rows
-            if r["pair_valid"]
-            and r["ordinary"]["status"] == EpistemicStatus.PREMATURE_STOP
-            and r["ordinary"]["termination_reason"] == TerminationReason.PREMATURE_SURRENDER
-        )
-        summary["ordinary_malformed_stops"] = sum(
-            1
-            for r in rows
-            if r["pair_valid"] and r["ordinary"]["termination_reason"] == TerminationReason.MALFORMED_OUTPUT
-        )
-        summary["persistent_surrender_intercepts"] = sum(
-            r["persistent"]["surrender_intercepts"] for r in rows if r["pair_valid"]
-        )
+            rows.append(row)
     except Exception as exc:
         summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
     finally:
+        # Always compute row counts from persisted `rows` (even on mid-run errors — Astra Pass 5 M5)!
+        _recompute_row_summary(summary, rows)
+
         if guard is not None:
             guard.mark_session_closed()
 
+        teardown_deadline = time.monotonic() + max(0.2, cleanup_timeout_s)
+        unsafe_to_delete = False
+
+        # 1. Close solver synchronously with tracked deadline; NEVER delete session if close is still running (Astra Pass 5 H3)!
+        if solver is not None:
+            close_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+            try:
+                _run_with_deadline(
+                    lambda: solver.close(timeout_s=cleanup_timeout_s),
+                    cleanup_timeout_s + 1.0,
+                    "close_solver",
+                    future_sink=close_sink,
+                )
+                summary["solver_closed"] = True
+            except Exception as exc:
+                summary["solver_closed"] = False
+                cleanup_errors.append(f"solver.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
+                if (close_sink and not close_sink[0][1].done()) or solver.has_pending_work():
+                    unsafe_to_delete = True
+                    summary["pending_work_before_delete"] = True
+        else:
+            summary["solver_closed"] = True
+
+        # 2. Settle reservation, all in-flight remote operations (`create_lora`, `save_b0`), and wrapped SDK futures (Astra Pass 5 H4)!
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
             try:
-                reserve_fut.result(timeout=cleanup_timeout_s)
+                reserve_fut.result(timeout=max(0.05, teardown_deadline - time.monotonic()))
             except concurrent.futures.TimeoutError:
                 reserve_settled = False
+                unsafe_to_delete = True
+                summary["pending_work_before_delete"] = True
                 cleanup_errors.append(
                     f"reserve_training_session did not settle within cleanup timeout ({cleanup_timeout_s:.1f}s)."
                 )
             except Exception:
                 pass
 
-        if solver is not None:
-            try:
-                _run_with_deadline(
-                    lambda: solver.close(timeout_s=cleanup_timeout_s),
-                    cleanup_timeout_s + 2.0,
-                    "close_solver",
-                )
-                summary["solver_closed"] = True
-            except Exception as exc:
-                summary["solver_closed"] = False
-                cleanup_errors.append(f"solver.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
-        else:
-            summary["solver_closed"] = True
+        for lbl, inf_fut in in_flight_remote:
+            if not inf_fut.done():
+                rem_td = max(0.01, teardown_deadline - time.monotonic())
+                try:
+                    inf_fut.result(timeout=rem_td)
+                except concurrent.futures.TimeoutError:
+                    unsafe_to_delete = True
+                    summary["pending_work_before_delete"] = True
+                    cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
+                except Exception:
+                    pass
 
-        if service is not None:
+        for lbl, sf in active_sdk_futures:
+            rem_td = max(0.0, teardown_deadline - time.monotonic())
+            if not wait_sdk_future_settled(sf, rem_td):
+                unsafe_to_delete = True
+                summary["pending_work_before_delete"] = True
+                cleanup_errors.append(f"SDK future '{lbl}' did not settle before cleanup timeout.")
+
+        if service is not None and service_session_verified:
             target_sname = getattr(service, "training_session_name", None) or session_name
-            try:
-                _run_with_deadline(lambda: service.delete_training_session(), cleanup_timeout_s, "delete_training_session")
-                summary["session_deleted"] = True
-            except Exception as svc_exc:
-                svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
-                del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
-                if target_sname and callable(del_rest):
-                    try:
-                        _run_with_deadline(
-                            lambda: del_rest(target_sname),
-                            cleanup_timeout_s,
-                            "delete_training_session_rest_fallback",
-                        )
-                        summary["session_deleted"] = True
-                        summary["session_delete_fallback_used"] = True
-                    except Exception as rest_exc:
+            if unsafe_to_delete:
+                summary["session_deleted"] = False
+                cleanup_errors.append(
+                    "Refusing to delete training session while solver shutdown or remote training operations remain active."
+                )
+            else:
+                try:
+                    _run_with_deadline(
+                        lambda: service.delete_training_session(),
+                        cleanup_timeout_s,
+                        "delete_training_session",
+                    )
+                    summary["session_deleted"] = True
+                except Exception as svc_exc:
+                    svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
+                    del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
+                    if target_sname and callable(del_rest):
+                        try:
+                            _run_with_deadline(
+                                lambda: del_rest(target_sname),
+                                cleanup_timeout_s,
+                                "delete_training_session_rest_fallback",
+                            )
+                            summary["session_deleted"] = True
+                            summary["session_delete_fallback_used"] = True
+                        except Exception as rest_exc:
+                            summary["session_deleted"] = False
+                            cleanup_errors.append(
+                                f"delete_training_session: service={svc_err}; rest_fallback={type(rest_exc).__name__}: {redact_secrets(str(rest_exc))}"
+                            )
+                    else:
                         summary["session_deleted"] = False
-                        cleanup_errors.append(
-                            f"delete_training_session: service={svc_err}; rest_fallback={type(rest_exc).__name__}: {redact_secrets(str(rest_exc))}"
-                        )
-                else:
-                    summary["session_deleted"] = False
-                    cleanup_errors.append(f"delete_training_session: {svc_err}")
+                        cleanup_errors.append(f"delete_training_session: {svc_err}")
 
             try:
                 _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service")
@@ -468,10 +574,21 @@ def execute_gate3_baseline(
                 summary["service_closed"] = False
                 cleanup_errors.append(f"service.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
         else:
+            if service is not None:
+                try:
+                    _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service")
+                    summary["service_closed"] = True
+                except Exception as exc:
+                    summary["service_closed"] = False
+                    cleanup_errors.append(f"service.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
+            else:
+                summary["service_closed"] = True
+
             if not reservation_attempted:
                 summary["session_deleted"] = True
-            elif not reserve_settled:
+            elif unsafe_to_delete or not reserve_settled:
                 summary["session_deleted"] = False
+                cleanup_errors.append("Refusing to delete reserved session while remote operations remain active.")
             elif session_name and fw is not None:
                 get_sess = getattr(fw, "get_training_session", None)
                 del_rest = getattr(fw, "delete_training_session", None)
@@ -499,7 +616,6 @@ def execute_gate3_baseline(
                         summary["session_deleted"] = True
                     except Exception as exc:
                         cleanup_errors.append(f"delete_reserved_session: {type(exc).__name__}: {redact_secrets(str(exc))}")
-            summary["service_closed"] = True
 
         if fw is not None:
             close_fw = getattr(fw, "close", None)
@@ -521,6 +637,7 @@ def execute_gate3_baseline(
             and summary["valid_problems"] == len(active_cases)
             and summary["invalid_problems"] == 0
             and summary["session_deleted"] is True
+            and summary["pending_work_before_delete"] is False
             and summary["service_closed"] is True
             and summary["solver_closed"] is True
             and summary["fw_closed"] is True
@@ -595,7 +712,7 @@ def main() -> int:
         print(f"ERROR: {type(exc).__name__}: {redact_secrets(str(exc))}", file=sys.stderr)
         return 2
 
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return 0 if summary.get("gate_passed") is True else 1
 
 

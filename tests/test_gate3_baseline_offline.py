@@ -426,3 +426,188 @@ def test_pass4_gate3_one_token_budget_dual_tier_and_real_sdk_cleanup_race(tmp_pa
     assert r_race["gate_passed"] is False
     assert state["pending_at_delete"] == 0, f"Gate 3 deleted with pending samples: {state}"
     assert state["post_delete_requests"] == 0, f"Gate 3 sent sample after delete: {state}"
+
+
+def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 5 Gate 3 regressions:
+      - H3: Delayed transport closure prevents premature session deletion!
+      - H4: Delayed LoRA creation / snapshot save settles or blocks delete with cleanup_errors!
+      - H5: Misbound service session name rejected and foreign session untouched!
+      - H7: Duplicate cases rejected; budget_overrun and SPEC_ERROR marked invalid (`gate_passed=False`)!
+      - M5: Model timeouts do NOT increment `prompt_budget_exceeded_problems`; mid-run failure preserves `completed_problems=1`; NaN logprob fails gate!
+    """
+    import threading
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p5")
+    case1 = _make_gate3_case()
+
+    # (a) H7a: Duplicate supplied cases rejected BEFORE reserving any session!
+    sdk_dup, ev_dup = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="Duplicate problem_id"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "dup", "Approved", grader=grader, cases=[case1, case1], sdk_factory=sdk_dup
+        )
+    assert ev_dup["reserved_sessions"] == []
+
+    # (b) H7b: budget_overrun=True (5-token budget, 7 tokens returned) -> invalid_problems=1, gate_passed=False!
+    sdk_over, _ = _make_gate3_sdk_double()
+    r_over = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "overrun", "Approved", max_turns=1, max_tokens=5, grader=grader, cases=[case1], sdk_factory=sdk_over
+    )
+    assert r_over["budget_overrun_problems"] == 1
+    assert r_over["valid_problems"] == 0
+    assert r_over["invalid_problems"] == 1
+    assert r_over["gate_passed"] is False
+
+    # (c) H7c: Malformed supplied Spec -> SPEC_ERROR, valid_problems=0, gate_passed=False!
+    bad_spec_case = AnalysisBenchmarkCase(
+        spec=ProblemSpec(problem_id="g3_bad_spec", imports=("Init",), target_statement="UnknownSymbolNotAProp"),
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    sdk_spec, _ = _make_gate3_sdk_double()
+    r_spec = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "spec_err", "Approved", max_turns=1, grader=grader, cases=[bad_spec_case], sdk_factory=sdk_spec
+    )
+    assert r_spec["spec_error_problems"] == 1
+    assert r_spec["valid_problems"] == 0
+    assert r_spec["gate_passed"] is False
+
+    # (d) H5: Misbound service session name rejected and foreign session NOT deleted!
+    sdk_h5, ev_h5 = _make_gate3_sdk_double()
+    orig_svc5 = sdk_h5["FiretitanServiceClient"]
+
+    class _MisboundG3Svc(orig_svc5):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            return cls("accounts/sunghyuncho/trainingSessions/ts-different")
+
+    sdk_h5["FiretitanServiceClient"] = _MisboundG3Svc
+    r_h5 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h5", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_h5
+    )
+    assert r_h5["gate_passed"] is False
+    assert "ts-different" not in str(ev_h5["deleted_sessions"])
+
+    # (e) H4: Delayed create_lora exceeding op_timeout_s & cleanup_timeout_s blocks delete with cleanup_errors!
+    sdk_h4, ev_h4 = _make_gate3_sdk_double()
+    orig_svc4 = sdk_h4["FiretitanServiceClient"]
+    release_lora = threading.Event()
+
+    class _SlowLoraSvc(orig_svc4):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kwargs):
+            release_lora.wait(timeout=5.0)
+            return super().create_lora_training_client(**kwargs)
+
+    sdk_h4["FiretitanServiceClient"] = _SlowLoraSvc
+    try:
+        r_h4 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h4", "Approved", op_timeout_s=0.05, cleanup_timeout_s=0.12, grader=grader, cases=[case1], sdk_factory=sdk_h4
+        )
+        assert r_h4["session_deleted"] is False
+        assert r_h4["pending_work_before_delete"] is True
+        assert len(r_h4["cleanup_errors"]) >= 1
+        assert ev_h4["deleted_sessions"] == []
+    finally:
+        release_lora.set()
+
+    # (f) H3: Delayed transport closure in sampler.close() exceeding cleanup_timeout_s blocks premature deletion!
+    sdk_h3, ev_h3 = _make_gate3_sdk_double()
+    orig_svc3 = sdk_h3["FiretitanServiceClient"]
+    release_close = threading.Event()
+
+    class _SlowCloseSvc(orig_svc3):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s.close = lambda: release_close.wait(timeout=5.0)
+            return s
+
+    sdk_h3["FiretitanServiceClient"] = _SlowCloseSvc
+    try:
+        r_h3 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h3", "Approved", max_turns=1, cleanup_timeout_s=0.12, grader=grader, cases=[case1], sdk_factory=sdk_h3
+        )
+        assert r_h3["solver_closed"] is False
+        assert r_h3["session_deleted"] is False
+        assert ev_h3["deleted_sessions"] == []
+    finally:
+        release_close.set()
+
+    # (g) M5a: Model timeouts MUST NOT increment prompt_budget_exceeded_problems!
+    sdk_to, _ = _make_gate3_sdk_double()
+    orig_svc_to = sdk_to["FiretitanServiceClient"]
+
+    class _TimeoutSvc(orig_svc_to):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            def _to_sample(**kw):
+                raise TimeoutError("simulated timeout")
+            s.sample = _to_sample
+            return s
+
+    sdk_to["FiretitanServiceClient"] = _TimeoutSvc
+    r_to = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m5a", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_to
+    )
+    assert r_to["prompt_budget_exceeded_problems"] == 0
+    assert r_to["total_infra_failures"] >= 2
+
+    # (h) M5b: Mid-run transport failure after Problem 1 still reports completed_problems=1!
+    case2 = AnalysisBenchmarkCase(
+        spec=ProblemSpec(problem_id="g3_unit_add_zero_2", imports=("Init",), target_statement="∀ m : Nat, m + 0 = m"),
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    sdk_mid, _ = _make_gate3_sdk_double()
+    orig_svc_mid = sdk_mid["FiretitanServiceClient"]
+    scount = {"n": 0}
+
+    class _MidFailSvc(orig_svc_mid):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            orig_s = s.sample
+            def _mid_s(**kw):
+                scount["n"] += 1
+                if scount["n"] >= 3:
+                    raise RuntimeError("mid-run transport crash")
+                return orig_s(**kw)
+            s.sample = _mid_s
+            return s
+
+    sdk_mid["FiretitanServiceClient"] = _MidFailSvc
+    r_mid = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m5b", "Approved", max_turns=1, grader=grader, cases=[case1, case2], sdk_factory=sdk_mid
+    )
+    assert r_mid["completed_problems"] == 1
+    assert r_mid["valid_problems"] == 1
+    assert r_mid["gate_passed"] is False
+
+    # (i) M5c: Non-finite NaN logprob fails gate (never serialized as NaN)!
+    sdk_nan, _ = _make_gate3_sdk_double()
+    orig_svc_nan = sdk_nan["FiretitanServiceClient"]
+
+    class _NanLogprobSvc(orig_svc_nan):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s.sample = lambda **kw: SimpleNamespace(
+                result=lambda timeout=None: SimpleNamespace(
+                    sequences=[SimpleNamespace(tokens=[10, 20, 200006], logprobs=[-0.1, float("nan"), -0.05])]
+                )
+            )
+            return s
+
+    sdk_nan["FiretitanServiceClient"] = _NanLogprobSvc
+    r_nan = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m5c", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_nan
+    )
+    assert r_nan["gate_passed"] is False
+    assert r_nan["error"] is not None and "non-finite" in r_nan["error"].lower()

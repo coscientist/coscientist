@@ -464,3 +464,71 @@ def test_pass3_h8_h10_h11_h13_m5_and_turn_traces_malformed_handling(tmp_path: Pa
     assert rep_to.invalid_pairs == 1
     assert rep_to.mcnemar_p_d_vs_b is None
     assert sum(rep_to.infra_failures_by_cell.values()) == 4
+
+
+def test_pass5_h7_h8_m5_quarantine_comma_spec_error_and_nan_logprob(tmp_path: Path) -> None:
+    """Astra Pass 5 regressions: H8 comma spacing in quarantine, H7 SPEC_ERROR exclusion, M5 NaN logprob rejection."""
+    from coscientist.contract import TurnTrace
+
+    # H8: Removing space after quantifier comma MUST still collide in fingerprint & quarantine!
+    s_with_space = "∀ f : ℝ → ℝ, Continuous f → DifferentiableAt ℝ f 0"
+    s_no_space = "∀ f : ℝ → ℝ,Continuous f → DifferentiableAt ℝ f 0"
+    assert statement_fingerprint(s_with_space) == statement_fingerprint(s_no_space)
+
+    eval_item = BenchmarkItem(
+        item_id="eval_abs",
+        project="bench",
+        source_document="abs.lean",
+        theorem_family="abs_diff",
+        statement=s_with_space,
+        dependency_extraction_complete=True,
+    )
+    q = DependencyAwareQuarantine([eval_item])
+    cand_item = BenchmarkItem(
+        item_id="cand_abs",
+        project="other",
+        source_document="other.lean",
+        theorem_family="other_fam",
+        statement=s_no_space,
+        dependency_extraction_complete=True,
+    )
+    assert len(q.check_candidate(cand_item)) >= 1
+
+    # M5: TurnTrace rejects non-finite NaN/Inf logprobs!
+    with pytest.raises(ValidationError, match="Non-finite completion_logprob"):
+        TurnTrace(turn_index=1, prompt_tokens=5, completion_tokens=2, completion_logprobs=(-0.1, float("nan")))
+    with pytest.raises(ValidationError, match="Non-finite completion_logprob"):
+        TurnTrace(turn_index=1, prompt_tokens=5, completion_tokens=2, completion_logprobs=(float("-inf"),))
+
+    # H7: Malformed Spec -> SPEC_ERROR terminates immediately and is excluded from run_2x2_factorial valid_pairs!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "spec_err_cache")
+    bad_spec = ProblemSpec(
+        problem_id="pass5_h7_bad_spec",
+        imports=("Init",),
+        target_statement="NotATypeThatExistsInInit",
+    )
+
+    class _AnyProofModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            return ModelTurnOutput(
+                text="```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := trivial\nend Submission\n```",
+                prompt_tokens=10,
+                completion_tokens=10,
+            )
+
+    dec = OrchestrationHarness(grader=grader, mode=HarnessMode.PERSISTENT).solve(
+        spec=bad_spec,
+        model=_AnyProofModel(),
+        budget=ComputeBudget(max_tokens=5000, max_verifications=3, max_turns=3, max_wall_clock_s=30.0),
+    )
+    assert dec.termination_reason == TerminationReason.SPEC_ERROR
+    assert dec.usage.turns_used == 1
+
+    rep = run_2x2_factorial(
+        grader=grader,
+        specs=[bad_spec],
+        base_model_factory=_AnyProofModel,
+        adapted_model_factory=_AnyProofModel,
+        budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+    )
+    assert rep.valid_pairs == 0 and rep.invalid_pairs == 1

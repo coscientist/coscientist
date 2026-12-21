@@ -83,18 +83,117 @@ def future_result_once(fut: Any, timeout_s: float) -> Any:
     return result_fn()
 
 
+def unwrap_sdk_futures(fut: Any) -> list[Any]:
+    """
+    Recursively unwrap Fireworks SDK future wrappers (`_MappedAPIFuture._inner`,
+    `AwaitableConcurrentFuture._future` / `.future()`, `_APIFuture._future`,
+    `_CombinedAPIFuture.futures`) so cancellation and settlement reach the true
+    underlying `concurrent.futures.Future` objects (closes Astra Pass 5 H4).
+    """
+    if fut is None:
+        return []
+    result: list[Any] = []
+    seen: set[int] = set()
+    stack: list[Any] = [fut]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        result.append(cur)
+        for attr in ("_inner", "_future"):
+            child = getattr(cur, attr, None)
+            if child is not None and id(child) not in seen:
+                stack.append(child)
+        future_getter = getattr(cur, "future", None)
+        if callable(future_getter):
+            try:
+                child = future_getter()
+                if child is not None and id(child) not in seen:
+                    stack.append(child)
+            except Exception:
+                pass
+        children = getattr(cur, "futures", None)
+        if isinstance(children, (list, tuple, set)):
+            for child in children:
+                if child is not None and id(child) not in seen:
+                    stack.append(child)
+    return result
+
+
+def cancel_sdk_future(fut: Any) -> None:
+    """Cancel an SDK future AND every underlying wrapped future (e.g. `_MappedAPIFuture._inner`)."""
+    for item in unwrap_sdk_futures(fut):
+        cancel_fn = getattr(item, "cancel", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+
+
+def is_sdk_future_done(fut: Any) -> bool:
+    """Return True only if every unwrapped future exposing `.done()` reports done."""
+    for item in unwrap_sdk_futures(fut):
+        done_fn = getattr(item, "done", None)
+        if callable(done_fn):
+            try:
+                if not done_fn():
+                    return False
+            except Exception:
+                return False
+    return True
+
+
+def wait_sdk_future_settled(fut: Any, timeout_s: float) -> bool:
+    """
+    Cancel and wait (bounded by `timeout_s`) until an SDK future and ALL wrapped
+    underlying futures (e.g. `_MappedAPIFuture._inner`) have fully settled (Astra Pass 5 H4).
+    """
+    import time as _time
+
+    cancel_sdk_future(fut)
+    if is_sdk_future_done(fut):
+        return True
+    deadline = _time.monotonic() + max(0.0, timeout_s)
+    # Wait leaf-first (reversed unwrap order puts deepest concurrent.futures.Future first)
+    for item in reversed(unwrap_sdk_futures(fut)):
+        done_fn = getattr(item, "done", None)
+        if callable(done_fn):
+            try:
+                if done_fn():
+                    continue
+            except Exception:
+                pass
+        rem = deadline - _time.monotonic()
+        if rem <= 0:
+            return is_sdk_future_done(fut)
+        res_fn = getattr(item, "result", None)
+        if callable(res_fn):
+            try:
+                future_result_once(item, rem)
+            except TimeoutError:
+                return is_sdk_future_done(fut)
+            except Exception:
+                # CancelledError or task exception means the future has settled!
+                pass
+    return is_sdk_future_done(fut)
+
+
 def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) -> None:
     """
     Synchronously abort pending requests and close a `FiretitanSamplingClient` (or test double)
-    BEFORE deleting the owning training session (closes Astra Pass 4 cleanup race!).
+    BEFORE deleting the owning training session (closes Astra Pass 4 & Pass 5 H3).
 
-    `FiretitanSamplingClient.close()` defaults to `drain_timeout_s > 0`, which spawns a
-    background drain thread and returns immediately with pending requests still alive.
-    Passing `drain_timeout_s=0.0` triggers synchronous `_shutdown_loop()`, cancelling every
-    pending task and closing the underlying HTTP client before returning.
+    Raises `RuntimeError` if pending futures or SDK loop/drain threads are STILL alive after
+    shutdown, so callers NEVER proceed to delete a session while backend work is live!
     """
+    import time as _time
+
     if sampler is None:
         return
+    deadline = _time.monotonic() + max(0.05, join_timeout_s)
+
     # Copy pending futures under `_pending_lock`, then cancel OUTSIDE the lock because
     # `pfut.cancel()` synchronously invokes `_discard_pending`, which reacquires non-reentrant `_pending_lock`!
     pending_lock = getattr(sampler, "_pending_lock", None)
@@ -107,10 +206,7 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
         except Exception:
             pending_copy = []
     for pfut in pending_copy:
-        try:
-            pfut.cancel()
-        except Exception:
-            pass
+        cancel_sdk_future(pfut)
 
     close_fn = getattr(sampler, "close", None)
     if callable(close_fn):
@@ -132,11 +228,17 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     for attr in ("_drain_thread", "_loop_thread"):
         th = getattr(sampler, attr, None)
         if th is not None and getattr(th, "is_alive", lambda: False)():
-            th.join(timeout=max(0.05, join_timeout_s))
+            rem = max(0.01, deadline - _time.monotonic())
+            th.join(timeout=rem)
+
+    if sampler_has_pending_work(sampler):
+        raise RuntimeError(
+            "Sampler shutdown incomplete: pending futures or SDK background loop/drain thread still alive."
+        )
 
 
 def sampler_has_pending_work(sampler: Any) -> bool:
-    """Return True if a FiretitanSamplingClient still has unfinished pending futures or live drain threads."""
+    """Return True if a FiretitanSamplingClient still has unfinished pending futures or live drain/loop threads."""
     if sampler is None:
         return False
     pending_lock = getattr(sampler, "_pending_lock", None)
@@ -144,7 +246,7 @@ def sampler_has_pending_work(sampler: Any) -> bool:
     if pending_lock is not None and pending_set is not None:
         try:
             with pending_lock:
-                if any(not getattr(f, "done", lambda: True)() for f in pending_set):
+                if any(not is_sdk_future_done(f) for f in pending_set):
                     return True
         except Exception:
             return True

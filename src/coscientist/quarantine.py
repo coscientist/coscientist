@@ -71,11 +71,19 @@ def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter:
 
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, and bound variable names (`∀`/`∃`/`fun`,
-    parenthesized or unparenthesized, ASCII or Greek/Unicode) for statement fingerprinting.
+    Canonicalize comments, whitespace, punctuation spacing (`,`, `→`, `↔`, `:`),
+    and bound variable names (`∀`/`∃`/`fun`, parenthesized or unparenthesized,
+    ASCII or Greek/Unicode) for statement fingerprinting (closes Astra H8 & Pass 5 H8).
     """
     cleaned = strip_lean_comments_and_strings(statement)
     text = re.sub(r"\s+", " ", cleaned).strip()
+    # Canonicalize punctuation/operator spacing BEFORE quantifier binder matching so
+    # `∀ f : ℝ → ℝ,Continuous f` and `∀ f : ℝ → ℝ, Continuous f` normalize identically!
+    text = re.sub(r"\s*,\s*", ", ", text)
+    text = re.sub(r"\s*→\s*", " → ", text)
+    text = re.sub(r"\s*↔\s*", " ↔ ", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
 
     var_map: dict[str, str] = {}
     counter = [0]
@@ -88,6 +96,7 @@ def normalize_lean_statement(statement: str) -> str:
     text = _QUANT_BINDER_RE.sub(_sub_quant, text)
     for orig, canon in sorted(var_map.items(), key=lambda kv: len(kv[0]), reverse=True):
         text = re.sub(rf"(?<![\w'.]){re.escape(orig)}(?![\w'])", canon, text, flags=re.UNICODE)
+    text = re.sub(r"\s*,\s*", ", ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 

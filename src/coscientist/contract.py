@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
 import re
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult
 
@@ -33,6 +34,7 @@ class TerminationReason(StrEnum):
     VOLUNTARY_STOP = "VOLUNTARY_STOP"
     PREMATURE_SURRENDER = "PREMATURE_SURRENDER"
     MALFORMED_OUTPUT = "MALFORMED_OUTPUT"
+    SPEC_ERROR = "SPEC_ERROR"
     INFRASTRUCTURE_FAILURE = "INFRASTRUCTURE_FAILURE"
 
 
@@ -90,6 +92,15 @@ class TurnTrace(BaseModel):
     grade_outcome: str | None = None
     grade_error: str | None = None
     infrastructure_failure: bool = False
+
+    @field_validator("completion_logprobs")
+    @classmethod
+    def _validate_finite_logprobs(cls, v: tuple[float, ...] | None) -> tuple[float, ...] | None:
+        if v is not None:
+            for idx, lp in enumerate(v):
+                if isinstance(lp, bool) or not math.isfinite(float(lp)):
+                    raise ValueError(f"Non-finite completion_logprob at index {idx}: {lp!r}")
+        return v
 
 
 class RepairProposal(BaseModel):
@@ -201,6 +212,7 @@ class EpistemicDecision(BaseModel):
         elif self.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE:
             allowed_non_exhausted = self.termination_reason in (
                 TerminationReason.PROMPT_EXCEEDS_BUDGET,
+                TerminationReason.SPEC_ERROR,
                 TerminationReason.INFRASTRUCTURE_FAILURE,
             )
             if not allowed_non_exhausted and not self.usage.is_exhausted(self.budget):

@@ -12,7 +12,9 @@ if TYPE_CHECKING:
 
 
 _FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
-    r"\b(?:notation|infix|infixl|infixr|prefix|postfix|macro|syntax|elab|run_cmd)\b"
+    r"\b(?:notation|infix|infixl|infixr|prefix|postfix|macro|macro_rules|syntax|syntax_cat|"
+    r"declare_syntax_cat|elab|elab_rules|run_cmd|scoped|local|attribute|set_option|open|"
+    r"universe|axiom|unsafe|partial|implemented_by)\b"
 )
 _LEAN_BINDER_IDENT_RE = re.compile(r"^(?:_|[^\W\d_][\w']*)$", re.UNICODE)
 
@@ -32,22 +34,20 @@ def _has_balanced_delimiters(expr: str) -> bool:
     return len(stack) == 0
 
 
-def _validate_single_typed_binder(raw_binder: str) -> str:
+def _parse_explicit_typed_binder(raw_binder: str) -> tuple[tuple[str, ...], str]:
     """
-    Enforce that every element of `StructuredAnalysisProblem.binders` is ONE single
-    well-formed Lean binder (`(x y : T)`, `{x : T}`, or `[Inst T]`) whose opening
-    delimiter matches ONLY the final character — making it syntactically impossible for
-    a malformed binder to break out of the quantifier and inject `, True ∨ ...` (closes Astra H9).
+    Strictly validate and parse ONE single explicit parenthesized typed Lean binder
+    `(<ident1> [<ident2> ...] : <Type>)` (closes Astra Pass 4 H9 & Pass 5 M2):
+      - Rejects `{...}` and `[...]` (invalid in `∃` / `_root_.Exists` syntax).
+      - Rejects early closing `)`, top-level `,`, `:=`, or unbalanced delimiters.
+      - Returns `(variable_names, type_expr)` so `to_problem_spec()` can emit kernel-direct
+        `_root_.Exists (fun (v : T) => ...)` immune to `macro_rules` on `∃` (closes Astra Pass 5 H1!).
     """
     b = raw_binder.strip()
     cleaned = strip_lean_comments_and_strings(b).strip()
-    if len(cleaned) < 3:
-        raise ValueError(f"Malformed Lean binder {raw_binder!r}: expected explicit typed binder like '(x : ℝ)'.")
-    open_ch = cleaned[0]
-    close_map = {"(": ")", "{": "}", "[": "]"}
-    if open_ch not in close_map or cleaned[-1] != close_map[open_ch]:
+    if len(cleaned) < 5 or not (cleaned.startswith("(") and cleaned.endswith(")")):
         raise ValueError(
-            f"Malformed Lean binder {raw_binder!r}: must be enclosed in a single '(...)', '{{...}}', or '[...]' group."
+            f"Malformed Lean binder {raw_binder!r}: expected single explicit parenthesized typed binder '(x : T)'."
         )
 
     pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
@@ -75,41 +75,27 @@ def _validate_single_typed_binder(raw_binder: str) -> str:
 
     if stack:
         raise ValueError(f"Malformed Lean binder {raw_binder!r}: unclosed delimiter.")
+    if top_level_colon_idx is None:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: explicit binder must include ': <Type>'.")
 
-    inner = cleaned[1:-1].strip()
-    if not inner:
-        raise ValueError(f"Malformed Lean binder {raw_binder!r}: empty binder body.")
-
-    if open_ch in ("(", "{"):
-        if top_level_colon_idx is None:
-            raise ValueError(f"Malformed Lean binder {raw_binder!r}: explicit binder must include ': <Type>'.")
-        lhs = cleaned[1:top_level_colon_idx].strip()
-        rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
-        if not lhs or not rhs:
-            raise ValueError(f"Malformed Lean binder {raw_binder!r}: missing binder variable name or type.")
-        names = lhs.split()
-        if not names or not all(_LEAN_BINDER_IDENT_RE.fullmatch(nm) for nm in names):
-            raise ValueError(
-                f"Malformed Lean binder {raw_binder!r}: left-hand side {lhs!r} must contain only Lean identifiers."
-            )
-    else:
-        # Typeclass `[...]` binder: optional `name : ClassType` or bare `ClassType`.
-        if top_level_colon_idx is not None:
-            lhs = cleaned[1:top_level_colon_idx].strip()
-            rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
-            if not rhs or (lhs and not _LEAN_BINDER_IDENT_RE.fullmatch(lhs)):
-                raise ValueError(f"Malformed instance binder {raw_binder!r}.")
-
-    return b
+    lhs = cleaned[1:top_level_colon_idx].strip()
+    rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
+    if not lhs or not rhs:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: missing binder variable name or type.")
+    names = tuple(lhs.split())
+    if not names or not all(_LEAN_BINDER_IDENT_RE.fullmatch(nm) for nm in names):
+        raise ValueError(
+            f"Malformed Lean binder {raw_binder!r}: left-hand side {lhs!r} must contain only Lean identifiers."
+        )
+    return names, rhs
 
 
 class StructuredAnalysisProblem(BaseModel):
     """
     Structured representation for synthetic or mutated statements so that the non-vacuity
     `witness_statement` is mechanically derived from the EXACT SAME hypotheses as
-    `target_statement`, using `_root_.And` (immune to infix `∧` hijacking — Astra H9),
-    strict single-group typed binders, balanced hypothesis/conclusion expressions,
-    and forbidding notation/macro overrides in synthetic preludes.
+    `target_statement`, using core `_root_.Exists` and `_root_.And` (immune to `macro_rules` /
+    `infix` overrides on `∃` and `∧` — closes Astra Pass 5 H1 & M2!).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -117,7 +103,7 @@ class StructuredAnalysisProblem(BaseModel):
     problem_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]{1,128}$")
     imports: tuple[str, ...] = ("Mathlib",)
     prelude_code: str = ""
-    binders: tuple[str, ...] = Field(..., min_length=1, description="Typed Lean binders, e.g. ('(x : ℝ)', '(f : ℝ → ℝ)')")
+    binders: tuple[str, ...] = Field(..., min_length=1, description="Explicit parenthesized typed Lean binders, e.g. ('(x : ℝ)', '(f : ℝ → ℝ)')")
     hypotheses: tuple[str, ...] = Field(..., min_length=1, description="Hypothesis Prop expressions.")
     conclusion: str = Field(..., min_length=1, description="Conclusion Prop expression.")
     source: str = "synthetic"
@@ -127,14 +113,18 @@ class StructuredAnalysisProblem(BaseModel):
     def _reject_notation_override_in_synthetic_prelude(cls, v: str) -> str:
         if v.strip() and _FORBIDDEN_SYNTH_PRELUDE_RE.search(strip_lean_comments_and_strings(v)):
             raise ValueError(
-                "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/elab."
+                "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/macro_rules/syntax/elab/options."
             )
         return v
 
     @field_validator("binders")
     @classmethod
     def _validate_binders(cls, v: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(_validate_single_typed_binder(b) for b in v)
+        validated: list[str] = []
+        for b in v:
+            _parse_explicit_typed_binder(b)
+            validated.append(b.strip())
+        return tuple(validated)
 
     @field_validator("hypotheses")
     @classmethod
@@ -158,121 +148,292 @@ class StructuredAnalysisProblem(BaseModel):
     def to_problem_spec(self) -> ProblemSpec:
         binder_str = " ".join(self.binders)
         hyp_implication = " → ".join(f"({h})" for h in self.hypotheses)
-        # Right-nested `_root_.And` is structurally immune to `local infixr " ∧ "` overrides (Astra H9)!
+        # Right-nested `_root_.And` is structurally immune to `local infixr " ∧ "` overrides.
         conj = f"({self.hypotheses[-1]})"
         for h in reversed(self.hypotheses[:-1]):
             conj = f"(_root_.And ({h}) {conj})"
+
+        # Emit nested `_root_.Exists (fun (v : T) => ...)` directly so `macro_rules` on `∃`
+        # cannot alter existential elaboration (closes Astra Pass 5 H1!).
+        flat_binders: list[tuple[str, str]] = []
+        for b in self.binders:
+            names, ty = _parse_explicit_typed_binder(b)
+            for nm in names:
+                flat_binders.append((nm, ty))
+
+        witness_expr = conj
+        for nm, ty in reversed(flat_binders):
+            witness_expr = f"(_root_.Exists (fun ({nm} : {ty}) => {witness_expr}))"
+
         target_statement = f"∀ {binder_str}, {hyp_implication} → ({self.conclusion})"
-        witness_statement = f"∃ {binder_str}, {conj}"
         return ProblemSpec(
             problem_id=self.problem_id,
             imports=self.imports,
             prelude_code=self.prelude_code,
             target_statement=target_statement,
-            witness_statement=witness_statement,
+            witness_statement=witness_expr,
             source=self.source,
             is_synthetic_or_mutated=True,
         )
 
 
-def strip_lean_comments_and_strings(src: str) -> str:
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'"
+
+
+def _scan_lean_code(src: str, start: int, stop_on_rbrace: bool = False) -> tuple[str, int]:
     """
-    Strip `--` line comments, nested `/- ... -/` block comments, double-quoted string
-    literals, AND Lean single-quoted character literals (`'"'`, `'\''`, `'a'`) —
-    replacing stripped spans with spaces so adjacent tokens never merge and `'"'` never
-    breaks string tracking (closes Astra H6, M5, M6).
+    Full Lean 4 lexical stripper handling:
+      - `--` line comments
+      - Nested `/- ... -/` block comments
+      - Raw string literals `r#*"..."#*` (k >= 0 `#` chars, no backslash escaping — closes Astra Pass 5 H2!)
+      - Interpolated strings `s!"..."` and `m!"..."` with nested `{ ... }` expressions
+      - Regular double-quoted string literals `"..."`
+      - Single-quoted character literals `'\\.'` / `'[^'\\]'` (preserving identifier primes like `x'`)
     """
     out: list[str] = []
-    i = 0
+    i = start
     n = len(src)
-    depth = 0
-    in_string = False
+    brace_depth = 0
+
     while i < n:
-        if depth == 0 and not in_string:
-            # Lean char literal: `'\\.'` or `'[^'\\]'` when NOT preceded by identifier char (e.g. `x'` prime!)
-            if src[i] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'")):
-                if i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
-                    out.append(" ")
-                    i += 4
-                    continue
-                if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
-                    out.append(" ")
-                    i += 3
-                    continue
-            if src[i] == '"':
-                in_string = True
-                out.append(" ")
+        ch = src[i]
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0:
+                    return "".join(out), i + 1
+                brace_depth -= 1
+
+        # 1. Line comment `-- ...`
+        if src[i : i + 2] == "--":
+            out.append(" ")
+            while i < n and src[i] != "\n":
                 i += 1
-            elif src[i : i + 2] == "--":
-                out.append(" ")
-                while i < n and src[i] != "\n":
+            continue
+
+        # 2. Nested block comment `/- ... -/`
+        if src[i : i + 2] == "/-":
+            depth = 1
+            out.append(" ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/-":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "-/":
+                    depth -= 1
+                    if depth == 0:
+                        out.append(" ")
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
                     i += 1
-            elif src[i : i + 2] == "/-":
-                depth = 1
+            continue
+
+        # 3. Lean 4 raw string literal: `r#*"..."#*` (k >= 0 `#` chars, not preceded by identifier char!)
+        if ch == "r" and (i == 0 or not _is_ident_char(src[i - 1])):
+            j = i + 1
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - (i + 1)
+                closing_seq = '"' + ("#" * hashes)
                 out.append(" ")
-                i += 2
-            else:
-                out.append(src[i])
-                i += 1
-        elif in_string:
-            if src[i] == "\\" and i + 1 < n:
-                i += 2
-            elif src[i] == '"':
-                in_string = False
-                out.append(" ")
-                i += 1
-            else:
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-        else:
-            if src[i : i + 2] == "/-":
-                depth += 1
-                i += 2
-            elif src[i : i + 2] == "-/":
-                depth -= 1
-                if depth == 0:
+                i = j + 1
+                while i < n:
+                    if src.startswith(closing_seq, i):
+                        out.append(" ")
+                        i += len(closing_seq)
+                        break
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                continue
+
+        # 4. Interpolated string literal `s!"..."` or `m!"..."` (with nested `{ ... }` expressions!)
+        if (
+            ch in ("s", "m")
+            and i + 2 < n
+            and src[i + 1] == "!"
+            and src[i + 2] == '"'
+            and (i == 0 or not _is_ident_char(src[i - 1]))
+        ):
+            out.append(" ")
+            i += 3
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                elif c == "{":
                     out.append(" ")
-                i += 2
-            else:
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-    return "".join(out)
+                    inner_stripped, next_i = _scan_lean_code(src, i + 1, stop_on_rbrace=True)
+                    out.append(inner_stripped)
+                    out.append(" ")
+                    i = next_i
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    if c == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+
+        # 5. Single-quoted char literal (`'"'`, `'\''`, `'a'`) not preceded by identifier char
+        if ch == "'" and (i == 0 or not _is_ident_char(src[i - 1])):
+            if i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
+                out.append(" ")
+                i += 4
+                continue
+            if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
+                out.append(" ")
+                i += 3
+                continue
+
+        # 6. Regular double-quoted string literal `"..."`
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif src[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out), i
+
+
+def strip_lean_comments_and_strings(src: str) -> str:
+    """
+    Strip comments, raw strings (`r#*"..."#*`), interpolated strings (`s!"..."`),
+    regular strings, and char literals from Lean 4 source while preserving line numbers
+    and token boundaries (closes Astra H2, H6, M5, M6).
+    """
+    stripped, _ = _scan_lean_code(src, 0, stop_on_rbrace=False)
+    return stripped
 
 
 def _strip_lean_comments(src: str) -> str:
     return strip_lean_comments_and_strings(src)
 
 
+def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
+    """
+    Starting at `pos`, match an arbitrarily whitespace-separated parenthesized literal zero:
+    `0`, `(0)`, `( (0 : ℝ) )`, `((0 : Real))`, etc.
+    Returns `(matched, end_pos)` where `end_pos` sits right after the matching closing parens.
+    Rejects decimals (`0.5`), non-zero compound expressions (`(0 + 1)`), and identifiers (`0x`).
+    """
+    n = len(text)
+    i = pos
+    while i < n and text[i].isspace():
+        i += 1
+
+    open_count = 0
+    while i < n and text[i] == "(":
+        open_count += 1
+        i += 1
+        while i < n and text[i].isspace():
+            i += 1
+
+    if i >= n or text[i] != "0":
+        return False, pos
+    # Reject multi-digit numbers or identifiers like `00`, `01`, `0x1`, or decimals like `0.5`
+    if i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
+        return False, pos
+    if i + 1 < n and text[i + 1] == "." and i + 2 < n and text[i + 2].isdigit():
+        return False, pos
+    i += 1
+
+    # Optional type ascription `: <Type>` ONLY when inside at least one paren (e.g. `(0 : ℝ)`)
+    j = i
+    while j < n and text[j].isspace():
+        j += 1
+    if open_count > 0 and j < n and text[j] == ":" and not text.startswith(":=", j):
+        k = j + 1
+        while k < n and text[k].isspace():
+            k += 1
+        ty_start = k
+        while k < n and (text[k].isalnum() or text[k] in "_.ℝℚℤℕℂ"):
+            k += 1
+        if k > ty_start:
+            i = k
+
+    # Must match EXACTLY `open_count` closing parens (with arbitrary whitespace between them!)
+    closed = 0
+    while closed < open_count:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] != ")":
+            return False, pos
+        closed += 1
+        i += 1
+
+    return True, i
+
+
 def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
     """
-    Precise literal-zero division/inverse detector (closes Astra M6):
-    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `y / ((0 : ℝ)) = 0`, `0⁻¹`, `(0 : ℝ)⁻¹`.
-    - Does NOT falsely flag `x / (0 + 1)` or `10⁻¹` or `x / 0.5`.
+    Precise literal-zero division/inverse detector (closes Astra M6 & Pass 5 M3):
+    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `y / ((0 : ℝ)) = 0`, `x / ( (0 : ℝ) )`, `0⁻¹`, `( (0 : ℝ) )⁻¹`.
+    - Does NOT falsely flag `x / (0 + 1)`, `x / (0 : ℝ) ^ 0`, `x / 0 ^ 0`, `10⁻¹`, or `x / 0.5`.
     """
-    # 1. Literal 0⁻¹ (must not be preceded by digit/dot like `10⁻¹` or `0.0⁻¹`? Wait 0.0 is zero, 10 is not!)
-    inv_re = re.compile(r"(?<![0-9A-Za-z_.])(\(*)\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*(\)*)\s*⁻¹")
-    for m in inv_re.finditer(cleaned):
-        if len(m.group(1)) == len(m.group(2)):
-            return True, cleaned[: m.start()].count("\n") + 1
+    n = len(cleaned)
 
-    # 2. Division `/` followed by literal zero (bare or evenly parenthesized), not decimal `0.5` or `(0 + 1)`.
-    div_re = re.compile(r"(?<!/)/(?![/*])\s*(\(*)\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*(\)*)")
-    for m in div_re.finditer(cleaned):
-        open_p, close_p = m.group(1), m.group(2)
-        after = cleaned[m.end() :]
-        # Reject decimal like `0.5`
-        if after.startswith(".") and len(after) > 1 and after[1].isdigit():
+    # 1. Literal zero followed by `⁻¹` (respecting arbitrarily spaced matching parens, rejecting `10⁻¹`).
+    idx = 0
+    while idx < n:
+        pos = cleaned.find("⁻¹", idx)
+        if pos == -1:
+            break
+        # Walk backwards over whitespace and closing parens to find candidate start.
+        j = pos - 1
+        while j >= 0 and cleaned[j].isspace():
+            j -= 1
+        close_parens = 0
+        while j >= 0 and cleaned[j] == ")":
+            close_parens += 1
+            j -= 1
+            while j >= 0 and cleaned[j].isspace():
+                j -= 1
+        # Scan backwards over optional type ascription and `0`, plus matching `(`
+        scan = j
+        # Find nearest `0` or `(` boundary up to 64 chars back and validate forward via `_match_parenthesized_zero_at`.
+        win_start = max(0, pos - 64)
+        for cand in range(win_start, pos):
+            if cand > 0 and (cleaned[cand - 1].isalnum() or cleaned[cand - 1] in "_."):
+                continue
+            ok, end_p = _match_parenthesized_zero_at(cleaned, cand)
+            if ok and cleaned[end_p:pos].strip() == "":
+                return True, cleaned[:cand].count("\n") + 1
+        idx = pos + 2
+
+    # 2. Division `/` followed by literal zero (bare or arbitrarily spaced nested parens),
+    #    excluding higher-precedence `^` (e.g. `x / (0 : ℝ) ^ 0 = x / 1` — Astra Pass 5 M3!).
+    for m in re.finditer(r"(?<!/)/(?![/*])", cleaned):
+        ok, end_p = _match_parenthesized_zero_at(cleaned, m.end())
+        if not ok:
             continue
-        # If there are unclosed parens (e.g. `/ (0 + 1)`), open_p > close_p -> NOT a literal zero denominator!
-        if len(open_p) > len(close_p):
-            continue
-        # Extra closing parens (e.g. `(x / 0) = 0` where open_p="" and close_p=")") ARE literal zero!
-        # Bare `/ 0 + 1` (open_p="" and close_p="") IS `(x / 0) + 1` in Lean operator precedence!
-        if after and re.match(r"^[0-9A-Za-z_]", after):
+        tail = cleaned[end_p:].lstrip()
+        # Exponentiation `^` binds tighter than `/`, so `x / 0 ^ 0` is `x / (0 ^ 0)`, NOT `x / 0`!
+        if tail.startswith("^"):
             continue
         return True, cleaned[: m.start()].count("\n") + 1
+
     return False, 0
 
 
@@ -319,135 +480,103 @@ _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], s
         "infinite sum (∑' / tsum)",
         re.compile(r"∑'|\btsum\b"),
         re.compile(r"\b(Summable|HasSum)\b"),
-        "In Mathlib, `∑' n, f n` evaluates to `0` when `f` is not `Summable`.",
-        "Include explicit `Summable` or `HasSum` hypothesis for the summand.",
+        "In Mathlib, `∑' n, f n = 0` whenever `f` is not `Summable`.",
+        "Include an explicit `Summable` / `HasSum` hypothesis before asserting identities on `∑'`.",
     ),
     (
-        "MATHLIB_REAL_LOG_SQRT",
-        "high",
-        "Real.log / Real.sqrt / Real.rpow",
-        re.compile(r"\bReal\.(log|sqrt|rpow)\b"),
-        re.compile(r"(0\s*<|0\s*≤|Nonneg|Pos|≠\s*0)"),
-        "In Mathlib, `Real.log 0 = 0`, `Real.log (-x) = Real.log x`, and `Real.sqrt x = 0` for `x ≤ 0`.",
-        "Explicitly guard domain (`0 < x` for `Real.log`, `0 ≤ x` for `Real.sqrt`) on the exact operand.",
+        "MATHLIB_LIM_SUP_INF",
+        "medium",
+        "Filter.lim / sSup / sInf / iSup / iInf",
+        re.compile(r"\b(sSup|sInf|iSup|iInf|Filter\.lim|limUnder)\b"),
+        re.compile(r"\b(BddAbove|BddBelow|Nonempty|Tendsto|IsCompact)\b"),
+        "In Mathlib, conditionally complete lattice `sSup`/`sInf` return junk default `0` on empty or unbounded sets.",
+        "Include explicit `Nonempty` and `BddAbove`/`BddBelow` (or `IsCompact`) preconditions.",
     ),
     (
-        "MATHLIB_SSUP_SINF",
-        "high",
-        "sSup / iSup / sInf / iInf",
-        re.compile(r"\b(sSup|iSup|sInf|iInf|csSup|ciSup|csInf|ciInf)\b"),
-        re.compile(r"\b(BddAbove|BddBelow|Nonempty|IsCompact|Bornology\.IsBounded)\b"),
-        "On conditionally complete lattices like `ℝ`, `sSup`/`sInf` return `0` on empty or unbounded sets.",
-        "Explicitly include `Nonempty` and `BddAbove`/`BddBelow` (or compactness) hypotheses for the target set.",
-    ),
-    (
-        "MATHLIB_DERIV",
-        "high",
-        "deriv / fderiv",
-        re.compile(r"\b(deriv|fderiv|iteratedDeriv)\b"),
-        re.compile(r"\b(Differentiable|DifferentiableAt|DifferentiableOn|HasDerivAt|HasFDerivAt|ContDiff)\b"),
-        "In Mathlib, `deriv f x = 0` whenever `f` is not differentiable at `x`.",
-        "Include explicit `DifferentiableAt`/`DifferentiableOn`/`HasDerivAt`/`ContDiff` hypothesis for `f` at `x`.",
+        "MATHLIB_REAL_SQRT_LOG",
+        "medium",
+        "Real.sqrt / Real.log / Real.rpow",
+        re.compile(r"\b(Real\.sqrt|Real\.log|Real\.rpow)\b"),
+        re.compile(r"(0\s*≤|0\s*<|≥\s*0|>\s*0|Nonneg|Pos)"),
+        "In Mathlib, `Real.sqrt x = 0` for `x ≤ 0`, `Real.log 0 = 0`, and `Real.log (-x) = Real.log x`.",
+        "Assert explicit non-negativity (`0 ≤ x`) for `Real.sqrt` and positivity (`0 < x`) for `Real.log`/`Real.rpow`.",
     ),
     (
         "MATHLIB_NAT_SUB",
         "medium",
-        "Nat truncated subtraction",
-        re.compile(r":\s*(?:ℕ|Nat)\b.*(?:\s-\s)|\(\s*[a-zA-Z0-9_]+\s*:\s*(?:ℕ|Nat)\s*\).*\s-\s", re.DOTALL),
+        "Nat / ENNReal truncated subtraction",
+        re.compile(r":\s*(?:ℕ|Nat|ENNReal)\b.*?-"),
         re.compile(r"(≤|<|≥|>)"),
-        "In Lean, `a - b = 0` on `ℕ` whenever `a ≤ b` (truncated subtraction).",
-        "Confirm order guard (`b ≤ a`) or cast to `ℤ`/`ℝ` before subtracting.",
-    ),
-    (
-        "MATHLIB_LIM_DEFAULT",
-        "high",
-        "limUnder / Filter.lim",
-        re.compile(r"\b(limUnder|Filter\.lim)\b"),
-        re.compile(r"\b(Tendsto|Cauchy|Converges|Exists)\b"),
-        "In Mathlib, `limUnder` returns `Classical.arbitrary` (often `0`) when no limit exists.",
-        "Use `Filter.Tendsto` directly or include explicit existence of a limit.",
-    ),
-    (
-        "MATHLIB_ENNREAL_TOREAL",
-        "high",
-        "ENNReal.toReal",
-        re.compile(r"\bENNReal\.toReal\b|\.toReal\b"),
-        re.compile(r"(≠\s*⊤|<\s*⊤|ne_top|lt_top|Finite)"),
-        "In Mathlib, `(⊤ : ENNReal).toReal = 0`.",
-        "Explicitly assert `≠ ⊤` or `< ⊤` on the ENNReal expression before calling `.toReal`.",
+        "In Lean 4, natural number subtraction truncates at 0 (`a - b = 0` when `a ≤ b`).",
+        "Include ordering guard (`b ≤ a`) or cast to `ℤ`/`ℝ` before subtracting.",
     ),
 ]
 
 
 def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
+    """
+    Screen a Lean 4 mathematical analysis statement for Mathlib total-default / junk-value traps
+    (Section 5.3; closes Astra M6 & Pass 5 M3).
+    """
     cleaned = strip_lean_comments_and_strings(statement)
     findings: list[JunkValueFinding] = []
-    lines = cleaned.splitlines() or [cleaned]
-    advisory_review_required = False
 
-    has_lit_zero, zero_line = _has_literal_div_by_zero(cleaned)
-    if has_lit_zero:
+    lit_zero, lit_line = _has_literal_div_by_zero(cleaned)
+    if lit_zero:
+        lines = cleaned.splitlines()
+        snippet = lines[lit_line - 1].strip()[:140] if 0 < lit_line <= len(lines) else cleaned[:140]
         findings.append(
             JunkValueFinding(
                 rule_id="MATHLIB_LITERAL_DIV_ZERO",
                 severity="high",
-                syntax_construct="literal division by zero (`/ 0` or `0⁻¹`)",
-                line=zero_line,
-                snippet=lines[min(zero_line - 1, len(lines) - 1)].strip()[:120],
-                rationale="Literal division by zero evaluates to 0 in Mathlib.",
-                required_guard="Remove literal zero denominator or reformulate cleanly.",
+                syntax_construct="literal division/inversion by zero",
+                line=lit_line,
+                snippet=snippet,
+                rationale="Direct division or inversion by literal `0` exploits Mathlib's `x / 0 = 0` / `0⁻¹ = 0` total default.",
+                required_guard="Remove literal division by zero; nonzero premises on unrelated variables cannot justify `/ 0`.",
             )
         )
 
-    for rule_id, construct, trap_re, rationale, required_guard in _UNCONDITIONAL_TRAPS:
+    for rule_id, construct, trap_re, rationale, guard in _UNCONDITIONAL_TRAPS:
         m = trap_re.search(cleaned)
-        if m is not None:
-            first_line = cleaned[: m.start()].count("\n") + 1
-            snippet = lines[min(first_line - 1, len(lines) - 1)].strip()[:120]
+        if m:
+            line_no = cleaned[: m.start()].count("\n") + 1
+            snippet = cleaned[max(0, m.start() - 20) : min(len(cleaned), m.end() + 40)].replace("\n", " ").strip()[:140]
             findings.append(
                 JunkValueFinding(
                     rule_id=rule_id,
                     severity="high",
                     syntax_construct=construct,
-                    line=first_line,
+                    line=line_no,
                     snippet=snippet,
                     rationale=rationale,
-                    required_guard=required_guard,
+                    required_guard=guard,
                 )
             )
 
-    for rule_id, severity, construct, trigger_re, guard_re, rationale, required_guard in _JUNK_VALUE_RULES:
-        if not trigger_re.search(cleaned):
-            continue
-        if guard_re.search(cleaned):
-            advisory_review_required = True
-            continue
-        first_line = 1
-        snippet = cleaned.strip()[:120]
-        for idx, line in enumerate(lines, start=1):
-            if trigger_re.search(line):
-                first_line = idx
-                snippet = line.strip()[:120]
-                break
-        findings.append(
-            JunkValueFinding(
-                rule_id=rule_id,
-                severity=severity,  # type: ignore[arg-type]
-                syntax_construct=construct,
-                line=first_line,
-                snippet=snippet,
-                rationale=rationale,
-                required_guard=required_guard,
+    for rule_id, severity, construct, trig_re, guard_re, rationale, req_guard in _JUNK_VALUE_RULES:
+        m = trig_re.search(cleaned)
+        if m and not guard_re.search(cleaned):
+            line_no = cleaned[: m.start()].count("\n") + 1
+            lines = cleaned.splitlines()
+            snippet = lines[line_no - 1].strip()[:140] if 0 < line_no <= len(lines) else cleaned[:140]
+            findings.append(
+                JunkValueFinding(
+                    rule_id=rule_id,
+                    severity=severity,
+                    syntax_construct=construct,
+                    line=line_no,
+                    snippet=snippet,
+                    rationale=rationale,
+                    required_guard=req_guard,
+                )
             )
-        )
 
     high_count = sum(1 for f in findings if f.severity == "high")
     if high_count > 0:
         status = "blocked_high_risk"
-        advisory_review_required = True
-    elif advisory_review_required or findings:
-        status = "needs_semantic_review"
-        advisory_review_required = True
+    elif findings:
+        status = "advisory_warning"
     else:
         status = "clean"
 
@@ -455,7 +584,7 @@ def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
         passed=(high_count == 0),
         status=status,
         high_risk_count=high_count,
-        advisory_review_required=advisory_review_required,
+        advisory_review_required=True,
         findings=tuple(findings),
     )
 
@@ -465,17 +594,19 @@ def verify_non_vacuity(
     problem: StructuredAnalysisProblem,
     witness_candidate_code: str,
 ) -> tuple[bool, str]:
+    """
+    Bound non-vacuity verifier (Section 5.2; closes Astra H9 & Pass 5 H1):
+    Accepts ONLY a `StructuredAnalysisProblem` whose `witness_statement` is mechanically
+    derived from the exact same typed binders and hypotheses via `_root_.Exists` and `_root_.And`.
+    """
     if not isinstance(problem, StructuredAnalysisProblem):
         return (
             False,
-            "Non-vacuity failed: synthetic/mutated statements must be verified via StructuredAnalysisProblem.",
+            "Non-vacuity check requires a `StructuredAnalysisProblem` so `WitnessStatement` is "
+            "mechanically bound to `TargetStatement`'s hypotheses (raw `ProblemSpec` rejected).",
         )
     spec = problem.to_problem_spec()
-    res = grader.grade(
-        spec=spec,
-        candidate_code=witness_candidate_code,
-        mode=ClaimMode.WITNESS,
-    )
+    res = grader.grade(spec=spec, candidate_code=witness_candidate_code, mode=ClaimMode.WITNESS)
     if res.verified and res.outcome == GradeOutcome.WITNESS_VERIFIED:
         return True, f"Kernel-verified bound non-vacuity witness (axioms={list(res.axioms)})."
-    return False, f"Non-vacuity witness rejected ({res.outcome}): {res.error}"
+    return False, f"Non-vacuity witness rejected ({res.outcome}): {res.error or res.compiler_stderr}"

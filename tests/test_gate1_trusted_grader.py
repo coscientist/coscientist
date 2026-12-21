@@ -667,7 +667,7 @@ end Submission
 
 def test_pass3_h9_structured_problem_forbids_conjunction_redefinition(grader: TrustedGrader) -> None:
     """Astra HIGH H9 Pass 3 & Pass 4: prelude redefining `∧`, malformed binders, or unbalanced hypotheses MUST be rejected."""
-    with pytest.raises(ValidationError, match="notation/infix/prefix/macro/elab"):
+    with pytest.raises(ValidationError, match="notation/infix/prefix/macro"):
         StructuredAnalysisProblem(
             problem_id="h9_redef_and",
             imports=("Init",),
@@ -728,3 +728,83 @@ def test_pass3_m4_equal_size_preserved_mtime_drift_detected(tmp_path: Path) -> N
     c2, m2 = g._current_artifact_digests()
     assert c2 != c1
     assert m2 != m1
+
+
+def test_pass5_h1_h2_m2_m3_l1_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, tmp_path: Path) -> None:
+    """Astra Pass 5 Gate 1 regressions: H1 macro_rules/_root_.Exists, H2 raw strings, M2 {}/[] binders, M3 spacing/^0, L1 bool replay counts."""
+    # H1: macro_rules rejected in StructuredAnalysisProblem.prelude_code AND witness emits `_root_.Exists`
+    with pytest.raises(ValidationError, match="macro_rules"):
+        StructuredAnalysisProblem(
+            problem_id="pass5_h1_macro_rules",
+            imports=("Init",),
+            prelude_code="macro_rules | `(∃ $_:ident : $_, $_) => `(True)",
+            binders=("(n : Nat)",),
+            hypotheses=("n < 0",),
+            conclusion="False",
+        )
+    valid_sp = StructuredAnalysisProblem(
+        problem_id="pass5_h1_exists_root",
+        imports=("Init",),
+        binders=("(n : Nat)",),
+        hypotheses=("n = 0",),
+        conclusion="n + 0 = 0",
+    ).to_problem_spec()
+    assert valid_sp.witness_statement is not None and "_root_.Exists" in valid_sp.witness_statement
+
+    # M2: implicit `{x : Nat}` and instance `[Nonempty Nat]` binders rejected
+    for bad_b in ("{x : Nat}", "[Nonempty Nat]"):
+        with pytest.raises(ValidationError, match="Malformed Lean binder"):
+            StructuredAnalysisProblem(
+                problem_id="pass5_m2_binder",
+                imports=("Init",),
+                binders=(bad_b,),
+                hypotheses=("True",),
+                conclusion="True",
+            )
+
+    # H2: Raw Lean string `r#"""#` and interpolated string `s!"..."` CANNOT defeat source hygiene!
+    for raw_cand in (
+        'import Spec\ndef s := r#"""#\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+        'import Spec\ndef s := r"\\"\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+        'import Spec\ndef s := s!"a { "\\"" } b"\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+    ):
+        r_raw = grader.grade(spec=simple_true_spec, candidate_code=raw_cand)
+        assert r_raw.verified is False and r_raw.outcome == GradeOutcome.REJECTED
+
+    # M3: spaced nested parens `( (0 : ℝ) )` blocked; `(0 : ℝ) ^ 0` NOT flagged as literal div-by-zero!
+    r_spaced = screen_mathlib_junk_values("∀ x y : ℝ, 0 < y → x / ( (0 : ℝ) ) = 0")
+    assert r_spaced.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_spaced.findings)
+
+    r_pow0 = screen_mathlib_junk_values("∀ x : ℝ, (0 : ℝ) ^ 0 ≠ 0 → x / (0 : ℝ) ^ 0 = x")
+    assert r_pow0.passed is True
+    assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_pow0.findings)
+
+    # L1: JSON boolean `true` for replayed_constants / spec_replayed_constants MUST be rejected!
+    g_bool = TrustedGrader(spec_cache_dir=tmp_path / "l1_bool_cache")
+    bool_payload = json.dumps(
+        {
+            "ok": True,
+            "submission_const": "Submission.proof",
+            "expected_const": "Spec.TargetStatement",
+            "axioms": [],
+            "replayed_constants": True,
+            "spec_replayed_constants": True,
+            "candidate_imports": ["Spec"],
+        }
+    )
+    fake_bool = SandboxResult(
+        returncode=0,
+        stdout=bool_payload,
+        stderr="",
+        timed_out=False,
+        duration_s=0.01,
+        sandbox_backend="macos-seatbelt",
+    )
+    with patch("coscientist.grader.trusted_grader.run_sandboxed_checker", return_value=fake_bool):
+        r_bool = g_bool.grade(
+            spec=simple_true_spec,
+            candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission",
+        )
+    assert r_bool.verified is False
+    assert r_bool.outcome == GradeOutcome.SANDBOX_ERROR
+    assert r_bool.infrastructure_failure is True

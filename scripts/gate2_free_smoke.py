@@ -780,7 +780,7 @@ def execute_smoke(
         _check_deadline_after("render_datums")
 
         # 3. Durably persist an idempotent session ID + ownership marker BEFORE reserving remote session (Astra H2).
-        session_id = f"ts-cosci-{uuid.uuid4().hex[:12]}"
+        session_id = f"ts-{uuid.uuid4().hex}"
         ownership_marker = f"cosci-smoke-{run_tag}"
         reserved_session_name = f"accounts/{cfg.account_id}/trainingSessions/{session_id}"
         summary["reserved_session_id"] = session_id
@@ -950,7 +950,7 @@ def execute_smoke(
             )
             _check_deadline_after("get_stop_sequences_b0")
             b0_params = _run_with_deadline(
-                lambda: tinker.SamplingParams(max_tokens=512, temperature=0.0, stop=b0_stop),
+                lambda: tinker.SamplingParams(max_tokens=4096, temperature=0.0, stop=b0_stop),
                 _remaining(),
                 "build_sampling_params_b0",
             )
@@ -1138,7 +1138,7 @@ def execute_smoke(
             )
             _check_deadline_after("get_stop_sequences_s1")
             s1_params = _run_with_deadline(
-                lambda: tinker.SamplingParams(max_tokens=512, temperature=0.0, stop=s1_stop),
+                lambda: tinker.SamplingParams(max_tokens=4096, temperature=0.0, stop=s1_stop),
                 _remaining(),
                 "build_sampling_params_s1",
             )

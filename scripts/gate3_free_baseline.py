@@ -381,7 +381,7 @@ def execute_gate3_baseline(
                         f"{case.spec.problem_id!r} requires {p_len} tokens >= max_tokens ({budget.max_tokens})."
                     )
 
-        session_id = f"ts-cosci-g3-{uuid.uuid4().hex[:10]}"
+        session_id = f"ts-{uuid.uuid4().hex}"
         marker = f"cosci-g3-{run_tag}"
         session_name = f"accounts/{cfg.account_id}/trainingSessions/{session_id}"
         summary["training_session_name"] = session_name

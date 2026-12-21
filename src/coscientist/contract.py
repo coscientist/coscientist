@@ -3,18 +3,32 @@ from __future__ import annotations
 import re
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from coscientist.grader.models import GradeOutcome, GradeResult
+from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult
 
 
 class EpistemicStatus(StrEnum):
     PROVED = "PROVED"
     DISPROVED = "DISPROVED"
     UNRESOLVED_WITH_EVIDENCE = "UNRESOLVED_WITH_EVIDENCE"
+    # Permitted ONLY for experimental ORDINARY-harness baselines that allow voluntary surrender;
+    # strictly forbidden under the persistent epistemic contract.
+    PREMATURE_STOP = "PREMATURE_STOP"
+
+
+class TerminationReason(StrEnum):
+    PROVED = "PROVED"
+    DISPROVED = "DISPROVED"
+    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    VOLUNTARY_STOP = "VOLUNTARY_STOP"
+    PREMATURE_SURRENDER = "PREMATURE_SURRENDER"
+    MALFORMED_OUTPUT = "MALFORMED_OUTPUT"
 
 
 class ComputeBudget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     max_tokens: int = Field(..., gt=0)
     max_verifications: int = Field(..., gt=0)
     max_turns: int = Field(..., gt=0)
@@ -23,9 +37,12 @@ class ComputeBudget(BaseModel):
 
 class BudgetUsage(BaseModel):
     tokens_used: int = 0
+    prompt_tokens_used: int = 0
+    completion_tokens_used: int = 0
     verifications_used: int = 0
     turns_used: int = 0
     wall_clock_s: float = 0.0
+    budget_overrun: bool = False
 
     def is_exhausted(self, budget: ComputeBudget) -> bool:
         return (
@@ -43,39 +60,71 @@ class RepairProposal(BaseModel):
     contaminate primary proof/disproof rewards.
     """
 
+    model_config = ConfigDict(frozen=True)
+
     repaired_statement: str
     hypothesis_edit_summary: str
     non_triviality_witness_verified: bool = False
 
 
 class EpistemicDecision(BaseModel):
-    """Enforces the strict three-way epistemic contract (Section 3)."""
+    """
+    Immutable, evidence-bound verdict enforcing the strict three-way epistemic contract (Section 3).
+    Binds GradeResult strictly to problem_id, expected_spec_sha256, claim mode, outcome, and
+    checker binary identity.
+    """
+
+    model_config = ConfigDict(frozen=True)
 
     problem_id: str
     status: EpistemicStatus
+    termination_reason: TerminationReason = TerminationReason.BUDGET_EXHAUSTED
+    allow_premature_stop: bool = False
+    expected_spec_sha256: str | None = None
     budget: ComputeBudget
     usage: BudgetUsage
     grade_result: GradeResult | None = None
-    verified_helper_lemmas: list[str] = Field(default_factory=list)
-    exact_obstructions: list[str] = Field(default_factory=list)
-    failed_approaches: list[str] = Field(default_factory=list)
+    verified_helper_lemmas: tuple[str, ...] = Field(default_factory=tuple)
+    exact_obstructions: tuple[str, ...] = Field(default_factory=tuple)
+    failed_approaches: tuple[str, ...] = Field(default_factory=tuple)
     surrender_intercepts: int = 0
     decoupled_repair: RepairProposal | None = None
 
     @model_validator(mode="after")
     def _enforce_contract(self) -> EpistemicDecision:
-        if self.status == EpistemicStatus.PROVED:
-            if self.grade_result is None or not self.grade_result.verified:
-                raise ValueError("Contract violation: PROVED requires a kernel-verified TrustedGrader GradeResult.")
-            if self.grade_result.outcome != GradeOutcome.PROVED:
-                raise ValueError(f"Contract violation: PROVED requires GradeOutcome.PROVED, got {self.grade_result.outcome}.")
-        elif self.status == EpistemicStatus.DISPROVED:
-            if self.grade_result is None or not self.grade_result.verified:
-                raise ValueError("Contract violation: DISPROVED requires a kernel-verified TrustedGrader GradeResult.")
-            if self.grade_result.outcome != GradeOutcome.DISPROVED:
+        if self.status in (EpistemicStatus.PROVED, EpistemicStatus.DISPROVED):
+            if self.grade_result is None:
+                raise ValueError(f"Contract violation: {self.status} requires a TrustedGrader GradeResult.")
+            if self.grade_result.trusted is not True or not self.grade_result.verified:
+                raise ValueError(f"Contract violation: {self.status} requires trusted=True and verified=True.")
+            if self.grade_result.problem_id != self.problem_id:
                 raise ValueError(
-                    f"Contract violation: DISPROVED requires GradeOutcome.DISPROVED (¬P), got {self.grade_result.outcome}."
+                    f"Evidence binding violation: GradeResult.problem_id ({self.grade_result.problem_id!r}) "
+                    f"!= EpistemicDecision.problem_id ({self.problem_id!r})."
                 )
+            if self.expected_spec_sha256 and self.grade_result.spec_sha256 != self.expected_spec_sha256:
+                raise ValueError(
+                    f"Evidence binding violation: GradeResult.spec_sha256 ({self.grade_result.spec_sha256!r}) "
+                    f"!= expected_spec_sha256 ({self.expected_spec_sha256!r})."
+                )
+            if not self.grade_result.spec_sha256 or not self.grade_result.candidate_sha256:
+                raise ValueError("Evidence binding violation: missing spec_sha256 or candidate_sha256.")
+            if not self.grade_result.checker_binary_sha256:
+                raise ValueError("Evidence binding violation: missing checker_binary_sha256.")
+
+            if self.status == EpistemicStatus.PROVED:
+                if self.grade_result.mode != ClaimMode.PROOF or self.grade_result.outcome != GradeOutcome.PROVED:
+                    raise ValueError(
+                        f"Contract violation: PROVED requires mode=PROOF & outcome=PROVED, "
+                        f"got mode={self.grade_result.mode}, outcome={self.grade_result.outcome}."
+                    )
+            else:
+                if self.grade_result.mode != ClaimMode.DISPROOF or self.grade_result.outcome != GradeOutcome.DISPROVED:
+                    raise ValueError(
+                        f"Contract violation: DISPROVED requires mode=DISPROOF & outcome=DISPROVED (¬P), "
+                        f"got mode={self.grade_result.mode}, outcome={self.grade_result.outcome}."
+                    )
+
         elif self.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE:
             if not self.usage.is_exhausted(self.budget):
                 raise ValueError(
@@ -85,6 +134,11 @@ class EpistemicDecision(BaseModel):
             if not self.exact_obstructions and not self.failed_approaches:
                 raise ValueError(
                     "Contract violation: UNRESOLVED_WITH_EVIDENCE must report concrete obstructions or failed approaches."
+                )
+        elif self.status == EpistemicStatus.PREMATURE_STOP:
+            if not self.allow_premature_stop:
+                raise ValueError(
+                    "Contract violation: PREMATURE_STOP is strictly forbidden under the persistent epistemic contract."
                 )
         return self
 

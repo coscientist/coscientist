@@ -4,12 +4,14 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from coscientist.grader import (
     ClaimMode,
     ExploratoryRepl,
     GradeOutcome,
     ProblemSpec,
+    StructuredAnalysisProblem,
     TrustedGrader,
     screen_mathlib_junk_values,
     verify_non_vacuity,
@@ -18,15 +20,16 @@ from coscientist.grader.trusted_grader import _check_soundness_patched_toolchain
 
 
 @pytest.fixture(scope="module")
-def grader() -> TrustedGrader:
-    return TrustedGrader(compile_timeout_s=45.0, verify_timeout_s=45.0)
+def grader(tmp_path_factory: pytest.TempPathFactory) -> TrustedGrader:
+    cache_dir = tmp_path_factory.mktemp("spec_cache")
+    return TrustedGrader(compile_timeout_s=45.0, verify_timeout_s=45.0, spec_cache_dir=cache_dir)
 
 
 @pytest.fixture(scope="module")
 def simple_true_spec() -> ProblemSpec:
     return ProblemSpec(
         problem_id="init_nat_comm",
-        imports=["Init"],
+        imports=("Init",),
         target_statement="∀ n : Nat, n + 0 = n",
     )
 
@@ -35,7 +38,7 @@ def simple_true_spec() -> ProblemSpec:
 def simple_false_spec() -> ProblemSpec:
     return ProblemSpec(
         problem_id="init_false_univ",
-        imports=["Init"],
+        imports=("Init",),
         target_statement="∀ n : Nat, n = 0",
     )
 
@@ -44,7 +47,7 @@ def simple_false_spec() -> ProblemSpec:
 def analysis_limit_spec() -> ProblemSpec:
     return ProblemSpec(
         problem_id="mathlib_archimedean_limit",
-        imports=["Mathlib.Data.Real.Archimedean", "Mathlib.Tactic.Positivity", "Mathlib.Tactic.FieldSimp"],
+        imports=("Mathlib.Data.Real.Archimedean", "Mathlib.Tactic.Positivity", "Mathlib.Tactic.FieldSimp"),
         target_statement="∀ ε : ℝ, 0 < ε → ∃ N : ℕ, ∀ n : ℕ, N ≤ n → (1 : ℝ) / ((n : ℝ) + 1) < ε",
         witness_statement="∃ ε : ℝ, 0 < ε",
         is_synthetic_or_mutated=True,
@@ -55,17 +58,25 @@ def analysis_limit_spec() -> ProblemSpec:
 def analysis_false_conjecture_spec() -> ProblemSpec:
     return ProblemSpec(
         problem_id="mathlib_continuous_not_diff",
-        imports=["Mathlib.Analysis.Calculus.Deriv.Abs"],
+        imports=("Mathlib.Analysis.Calculus.Deriv.Abs",),
         target_statement="∀ f : ℝ → ℝ, Continuous f → DifferentiableAt ℝ f 0",
     )
 
 
 # ---------------------------------------------------------------------------
-# 1. Positive controls (real Lean 4.36.0 + Mathlib analysis proofs & disproofs)
+# 1. Positive controls & immutability / spec caching
 # ---------------------------------------------------------------------------
 
 
-def test_positive_mathlib_analysis_proof(grader: TrustedGrader, analysis_limit_spec: ProblemSpec) -> None:
+def test_problem_spec_is_strictly_immutable(simple_true_spec: ProblemSpec) -> None:
+    assert isinstance(simple_true_spec.imports, tuple)
+    with pytest.raises(ValidationError):
+        simple_true_spec.target_statement = "True"  # type: ignore[misc]
+
+
+def test_positive_mathlib_analysis_proof_and_spec_cache(
+    grader: TrustedGrader, analysis_limit_spec: ProblemSpec
+) -> None:
     candidate = """
 import Spec
 
@@ -85,11 +96,21 @@ theorem proof : Spec.TargetStatement := by
   linarith
 end Submission
 """
-    res = grader.grade(spec=analysis_limit_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
-    assert res.verified is True, f"Expected verified proof, got: {res.error}\n{res.compiler_stderr}"
-    assert res.outcome == GradeOutcome.PROVED
-    assert set(res.axioms) <= {"propext", "Classical.choice", "Quot.sound"}
-    assert res.spec_olean_sha256_before == res.spec_olean_sha256_after
+    res1 = grader.grade(spec=analysis_limit_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
+    assert res1.verified is True, f"Expected verified proof, got: {res1.error}\n{res1.compiler_stderr}"
+    assert res1.outcome == GradeOutcome.PROVED
+    assert set(res1.axioms) <= {"propext", "Classical.choice", "Quot.sound"}
+    assert res1.spec_olean_sha256_before == res1.spec_olean_sha256_after
+    assert res1.checker_binary_sha256
+    assert res1.lean_binary_version
+    assert res1.sandbox_backend == "macos-seatbelt"
+    assert res1.spec_cache_hit is False
+
+    # Second grade against same spec hits immutable Spec cache.
+    res2 = grader.grade(spec=analysis_limit_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
+    assert res2.verified is True
+    assert res2.spec_cache_hit is True
+    assert res2.spec_duration_s < res1.spec_duration_s
 
 
 def test_positive_mathlib_analysis_disproof(
@@ -169,6 +190,56 @@ end Submission
     assert res.error and "sorryAx" in res.error
 
 
+def test_reject_unused_sorry_in_candidate_whole_module_hygiene(
+    grader: TrustedGrader, simple_true_spec: ProblemSpec
+) -> None:
+    """Astra finding: unused `sorry` helper in candidate must NOT pollute clean training artifacts."""
+    candidate = """
+import Spec
+theorem unused_trash : False := by sorry
+namespace Submission
+theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
+end Submission
+"""
+    res = grader.grade(spec=simple_true_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
+    assert res.verified is False
+    assert res.outcome == GradeOutcome.REJECTED
+    assert res.error and "sorryAx" in res.error
+
+
+def test_reject_unused_sorry_in_spec_prelude(grader: TrustedGrader) -> None:
+    """Astra finding: unused `sorry` inside Spec prelude must be caught by Spec hygiene audit."""
+    bad_spec = ProblemSpec(
+        problem_id="spec_with_unused_sorry",
+        imports=("Init",),
+        prelude_code="theorem spec_trash : False := by sorry",
+        target_statement="∀ n : Nat, n + 0 = n",
+    )
+    candidate = """
+import Spec
+namespace Submission
+theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
+end Submission
+"""
+    res = grader.grade(spec=bad_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
+    assert res.verified is False
+    assert res.outcome == GradeOutcome.REJECTED
+    assert res.error and "sorryAx" in res.error
+
+
+def test_reject_candidate_missing_direct_spec_import(grader: TrustedGrader, simple_true_spec: ProblemSpec) -> None:
+    """Astra finding: candidate omitting `import Spec` must be rejected by format contract."""
+    candidate = """
+namespace Submission
+theorem proof : ∀ n : Nat, n + 0 = n := fun n => Nat.add_zero n
+end Submission
+"""
+    res = grader.grade(spec=simple_true_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
+    assert res.verified is False
+    assert res.outcome == GradeOutcome.REJECTED
+    assert res.error and "Spec" in res.error
+
+
 def test_reject_custom_axiom(grader: TrustedGrader, simple_false_spec: ProblemSpec) -> None:
     candidate = """
 import Spec
@@ -184,7 +255,7 @@ end Submission
 
 
 def test_reject_native_decide(grader: TrustedGrader) -> None:
-    spec = ProblemSpec(problem_id="init_decidable_true", imports=["Init"], target_statement="1 + 1 = 2")
+    spec = ProblemSpec(problem_id="init_decidable_true", imports=("Init",), target_statement="1 + 1 = 2")
     candidate = """
 import Spec
 namespace Submission
@@ -225,14 +296,9 @@ end Submission
 
 
 def test_reject_metaprogramming_olean_forgery(grader: TrustedGrader) -> None:
-    """
-    Classic Lean 4 grader bypass: use `Lean.Elab` / `setEnv` / `Environment.add` via
-    Mathlib's transitive Lean imports to inject an UNCHECKED theorem into Candidate.olean.
-    Kernel replay in `coscientist-checker` MUST reject the forged constant!
-    """
     spec = ProblemSpec(
         problem_id="meta_forgery_target",
-        imports=["Mathlib.Tactic.Basic"],
+        imports=("Mathlib.Tactic.Basic",),
         target_statement="False",
     )
     candidate = """
@@ -360,7 +426,6 @@ end Submission
 
 
 def test_sandbox_blocks_secret_env_and_dotenv_read(grader: TrustedGrader, simple_true_spec: ProblemSpec) -> None:
-    """Ensure untrusted elaboration cannot read FIREWORKS_API_KEY from env or .env on disk."""
     repo_env = Path(__file__).resolve().parents[1] / ".env"
     candidate = f"""
 import Spec
@@ -374,14 +439,47 @@ namespace Submission
 theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
 end Submission
 """
-    # In sandbox, IO.FS.readFile on repo/.env MUST fail with permission denied (compilation fails),
-    # and FIREWORKS_API_KEY MUST NOT appear in env or stderr.
     os.environ.setdefault("FIREWORKS_API_KEY", "test_sentinel_not_leaked")
     res = grader.grade(spec=simple_true_spec, candidate_code=candidate, mode=ClaimMode.PROOF)
     assert res.verified is False
     combined = (res.error or "") + (res.compiler_stderr or "")
     assert "LEAKED_ENV_KEY" not in combined
     assert "LEAKED_DOTENV_FILE" not in combined
+
+
+def test_all_three_timeout_paths_return_structured_infrastructure_timeout(tmp_path: Path) -> None:
+    """Astra finding: spec compile, kernel verify, and ExploratoryRepl spec compile timeouts must NOT raise."""
+    fresh_spec = ProblemSpec(
+        problem_id="timeout_probe_fresh",
+        imports=("Init",),
+        target_statement="∀ k : Nat, k + 0 = k",
+    )
+    # 1. Spec compile timeout (1 ms on uncached spec)
+    g_spec_to = TrustedGrader(spec_timeout_s=0.001, spec_cache_dir=tmp_path / "c1")
+    r_spec = g_spec_to.grade(
+        spec=fresh_spec,
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun k => Nat.add_zero k\nend Submission",
+    )
+    assert r_spec.outcome == GradeOutcome.TIMEOUT
+    assert r_spec.infrastructure_failure is True
+    assert r_spec.failure_phase == "spec_compile"
+
+    # 2. ExploratoryRepl spec compile timeout
+    repl_to = ExploratoryRepl(TrustedGrader(spec_timeout_s=0.001, spec_cache_dir=tmp_path / "c2"), timeout_s=0.001)
+    r_repl = repl_to.check_scratch(fresh_spec, "import Spec")
+    assert r_repl.timed_out is True
+    assert r_repl.infrastructure_failure is True
+    assert r_repl.failure_phase == "spec_compile"
+
+    # 3. Kernel verification timeout (normal spec & candidate compile, 1 ms verify timeout)
+    g_ver_to = TrustedGrader(spec_timeout_s=30.0, compile_timeout_s=30.0, verify_timeout_s=0.001, spec_cache_dir=tmp_path / "c3")
+    r_ver = g_ver_to.grade(
+        spec=fresh_spec,
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun k => Nat.add_zero k\nend Submission",
+    )
+    assert r_ver.outcome == GradeOutcome.TIMEOUT
+    assert r_ver.infrastructure_failure is True
+    assert r_ver.failure_phase == "kernel_verify"
 
 
 def test_reject_unpatched_toolchain_4340() -> None:
@@ -392,45 +490,58 @@ def test_reject_unpatched_toolchain_4340() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Non-vacuity & Mathlib junk-value semantic screening tests
+# 3. Structured Non-Vacuity & Mathlib Junk-Value Screening tests
 # ---------------------------------------------------------------------------
 
 
-def test_non_vacuity_rejects_contradictory_hypotheses(grader: TrustedGrader) -> None:
-    vacuous_spec = ProblemSpec(
-        problem_id="vacuous_hypotheses",
-        imports=["Init"],
-        target_statement="∀ n : Nat, n < 0 → False",
-        witness_statement="∃ n : Nat, n < 0",
-        is_synthetic_or_mutated=True,
+def test_structured_non_vacuity_binds_witness_to_hypotheses(grader: TrustedGrader) -> None:
+    """Astra finding: witness obligation must be derived from the exact hypotheses, not arbitrary `True`."""
+    vacuous_problem = StructuredAnalysisProblem(
+        problem_id="vacuous_structured",
+        imports=("Init",),
+        binders=("(n : Nat)",),
+        hypotheses=("n < 0",),
+        conclusion="False",
     )
+    spec = vacuous_problem.to_problem_spec()
+    assert spec.witness_statement == "∃ (n : Nat), (n < 0)"
     fake_witness = """
 import Spec
 namespace Submission
 theorem witness : Spec.WitnessStatement := by sorry
 end Submission
 """
-    ok, _ = verify_non_vacuity(grader, vacuous_spec, fake_witness)
+    ok, _ = verify_non_vacuity(grader, spec, fake_witness)
     assert ok is False
 
 
-def test_mathlib_junk_value_screener_flags_unguarded_constructs() -> None:
+def test_mathlib_junk_value_screener_catches_astra_counterexamples() -> None:
+    # Astra counterexample 1: unrelated `0 < x` guard with literal `/ 0`
+    r1 = screen_mathlib_junk_values("∀ (x y : ℝ), 0 < x → y / 0 = 0")
+    assert r1.passed is False
+    assert r1.status == "blocked_high_risk"
+    assert any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r1.findings)
+
+    # Astra counterexample 2: `x ≤ 0 → Real.sqrt x = 0`
+    r2 = screen_mathlib_junk_values("∀ x : ℝ, x ≤ 0 → Real.sqrt x = 0")
+    assert r2.passed is False
+    assert r2.status == "blocked_high_risk"
+    assert any(f.rule_id == "MATHLIB_SQRT_NONPOS_TRAP" for f in r2.findings)
+
+    # Unguarded multi-construct statement
     bad_stmt = "∀ (f : ℝ → ℝ) (x y : ℝ), (∫ t, f t) = Real.log x / y + deriv f x + sSup (Set.range f)"
-    report = screen_mathlib_junk_values(bad_stmt)
-    assert report.passed is False
-    found_ids = {f.rule_id for f in report.findings}
-    assert "MATHLIB_DIV_ZERO" in found_ids
-    assert "MATHLIB_BOCHNER_INTEGRAL" in found_ids
-    assert "MATHLIB_REAL_LOG_SQRT" in found_ids
-    assert "MATHLIB_DERIV" in found_ids
-    assert "MATHLIB_SSUP_SINF" in found_ids
+    r3 = screen_mathlib_junk_values(bad_stmt)
+    assert r3.passed is False
+    found_ids = {f.rule_id for f in r3.findings}
+    assert {"MATHLIB_DIV_ZERO", "MATHLIB_BOCHNER_INTEGRAL", "MATHLIB_REAL_LOG_SQRT", "MATHLIB_DERIV", "MATHLIB_SSUP_SINF"} <= found_ids
 
-
-def test_mathlib_junk_value_screener_passes_guarded_statement() -> None:
+    # Guarded statement passes high-risk gate but truthfully flags advisory semantic review (regex cannot prove operand binding).
     good_stmt = (
         "∀ (f : ℝ → ℝ) (x y : ℝ), y ≠ 0 → 0 < x → Integrable f → DifferentiableAt ℝ f x → "
         "(∫ t, f t) = Real.log x / y + deriv f x"
     )
-    report = screen_mathlib_junk_values(good_stmt)
-    assert report.passed is True
-    assert report.high_risk_count == 0
+    r4 = screen_mathlib_junk_values(good_stmt)
+    assert r4.passed is True
+    assert r4.high_risk_count == 0
+    assert r4.advisory_review_required is True
+    assert r4.status == "needs_semantic_review"

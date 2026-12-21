@@ -8,10 +8,11 @@ from coscientist.grader.models import (
     ProblemSpec,
 )
 from coscientist.grader.semantic_screen import (
+    StructuredAnalysisProblem,
     screen_mathlib_junk_values,
     verify_non_vacuity,
 )
-from coscientist.grader.trusted_grader import TrustedGrader
+from coscientist.grader.trusted_grader import PreparedSpec, TrustedGrader
 
 __all__ = [
     "ClaimMode",
@@ -21,7 +22,9 @@ __all__ = [
     "GradeResult",
     "JunkValueFinding",
     "JunkValueReport",
+    "PreparedSpec",
     "ProblemSpec",
+    "StructuredAnalysisProblem",
     "TrustedGrader",
     "screen_mathlib_junk_values",
     "verify_non_vacuity",

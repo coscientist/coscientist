@@ -158,15 +158,6 @@ private partial def auditConst (env : Kernel.Environment) (name : Name) : AuditM
       for dep in rule.rhs.getUsedConstants do
         auditConst env dep
 
-/--
-Verify an untrusted `Candidate.olean` against a locked trusted `Spec` module.
-NEVER executes untrusted environment extensions, plugins, tactics, or `initialize` hooks:
-- Trusted `Spec` is loaded with `trustLevel := 0`, `plugins := #[]`, `loadExts := false`.
-- Untrusted `Candidate.olean` is read as raw inert `ModuleData` via `Lean.readModuleData`.
-- All candidate declarations are replayed from scratch through the Lean 4 kernel (`Kernel.Environment.replay`).
-- A synthetic kernel theorem proves `expectedConst` directly from `submissionConst`.
-- An exhaustive transitive walk verifies only `{propext, Classical.choice, Quot.sound}` appear.
--/
 private def mkFail (cfg : VerifyConfig) (msg : String)
     (imports : Array Name := #[]) (replayed : Nat := 0) : VerifyReport :=
   {
@@ -178,6 +169,18 @@ private def mkFail (cfg : VerifyConfig) (msg : String)
     error := some msg
   }
 
+/--
+Verify an untrusted `Candidate.olean` against a locked trusted `Spec` module.
+NEVER executes untrusted environment extensions, plugins, tactics, or `initialize` hooks:
+- Trusted `Spec` is loaded with `trustLevel := 0`, `plugins := #[]`, `loadExts := false`.
+- Untrusted `Candidate.olean` is read as raw `ModuleData` via `Lean.readModuleData`
+  (and the checker process itself runs inside an OS read-only no-network sandbox).
+- Requires direct import of `Spec` and clean whole-module zero-sorry / zero-extra-axiom hygiene
+  across EVERY constant declared in `Candidate.olean` as well as the locked `Spec` module.
+- Replays every candidate declaration through the Lean 4 kernel (`Kernel.Environment.replay`),
+  typechecks `_coscientist_kernel_verified_target : Spec.<Expected> := Submission.<Mode>`,
+  and audits transitive axioms strictly to `{propext, Classical.choice, Quot.sound}`.
+-/
 def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
   let fail (msg : String) (imports : Array Name := #[]) (replayed : Nat := 0) : IO VerifyReport :=
     pure (mkFail cfg msg imports replayed)
@@ -203,6 +206,20 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
     if expectedInfo.type != Expr.sort Level.zero then
       return ← fail s!"Locked expected statement '{cfg.expectedConst}' must have type Prop (got non-Prop type)"
 
+    -- Audit all locally-declared constants in the locked Spec module so no unused `sorry` can lurk in Spec.
+    let specModIdx? := baseEnv.getModuleIdx? cfg.specModule
+    if let some specIdx := specModIdx? then
+      let specConsts := baseEnv.header.moduleData[specIdx.toNat]!.constNames
+      let (_, specAudit) ← (do
+        for nm in specConsts do
+          auditConst baseKernelEnv nm
+      ).run {}
+      if let some err := specAudit.error then
+        return ← fail s!"Locked Spec module failed hygiene audit: {err}"
+      for ax in specAudit.axioms do
+        if !allowedAxioms.contains ax then
+          return ← fail s!"Locked Spec module contains disallowed axiom '{ax}'"
+
     -- 3. Read Candidate.olean purely as raw inert data (NEVER via importModules!).
     let (modData, _region) ← Lean.readModuleData cfg.candidateOlean
     let importedModules := modData.imports.map (·.module)
@@ -218,6 +235,7 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
     for m in baseEnv.header.moduleNames do
       allowedImports := allowedImports.insert m
 
+    let mut importsSpec := false
     for imp in modData.imports do
       if imp.importAll then
         return ← fail s!"Candidate import '{imp.module}' uses forbidden `import all`" importedModules
@@ -230,6 +248,11 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         return ← fail s!"Candidate directly imports forbidden compiler/metaprogramming module '{imp.module}'" importedModules
       if !allowedImports.contains imp.module then
         return ← fail s!"Candidate imports unauthorized module '{imp.module}' not present in trusted spec import graph" importedModules
+      if imp.module == cfg.specModule then
+        importsSpec := true
+
+    if !importsSpec then
+      return ← fail s!"Candidate must directly import locked specification module '{cfg.specModule}'" importedModules
 
     -- 5. Validate candidate constants before kernel replay (no shadowing, no axioms, no unsafe/partial).
     let mut newConstants : Std.HashMap Name ConstantInfo := {}
@@ -316,14 +339,15 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         let msg ← (ex.toMessageData {}).toString
         return ← fail s!"Kernel rejected '{cfg.submissionConst}' as a proof of '{cfg.expectedConst}': {msg}" importedModules newConstants.size
 
-    -- 8. Exhaustive transitive dependency & axiom audit over `finalEnv`.
-    let (_, auditSt) ← (auditConst finalEnv witnessName).run {}
-    if let some err := auditSt.error then
+    -- 8. Exhaustive transitive dependency & axiom audit over `witnessName` AND every candidate declaration
+    -- (whole-module zero-sorry / zero-extra-axiom hygiene so training artifacts stay completely clean).
+    let (_, targetAuditSt) ← (auditConst finalEnv witnessName).run {}
+    if let some err := targetAuditSt.error then
       return ← fail err importedModules newConstants.size
 
     let mut badAxioms : Array Name := #[]
     let mut usedAxiomsList : Array Name := #[]
-    for ax in auditSt.axioms do
+    for ax in targetAuditSt.axioms do
       usedAxiomsList := usedAxiomsList.push ax
       if !allowedAxioms.contains ax then
         badAxioms := badAxioms.push ax
@@ -340,6 +364,29 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         replayedConstants := newConstants.size
         candidateImports := importedModules
         error := some s!"Disallowed axioms detected in proof dependency graph: [{badStr}]"
+      }
+
+    -- Audit ALL other constants declared in Candidate.olean (prevents unused `sorry` / bad-axiom contamination).
+    let (_, wholeAuditSt) ← (do
+      for nm in modData.constNames do
+        auditConst finalEnv nm
+    ).run {}
+    if let some err := wholeAuditSt.error then
+      return ← fail s!"Whole-module hygiene check failed: {err}" importedModules newConstants.size
+    let mut unusedBadAxioms : Array Name := #[]
+    for ax in wholeAuditSt.axioms do
+      if !allowedAxioms.contains ax then
+        unusedBadAxioms := unusedBadAxioms.push ax
+    if !unusedBadAxioms.isEmpty then
+      let badStr := ", ".intercalate (unusedBadAxioms.toList.map Name.toString)
+      return {
+        ok := false
+        submissionConst := cfg.submissionConst
+        expectedConst := cfg.expectedConst
+        axioms := sortedAxioms
+        replayedConstants := newConstants.size
+        candidateImports := importedModules
+        error := some s!"Candidate contains unused declaration(s) depending on disallowed axioms: [{badStr}]"
       }
 
     return {

@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ClaimMode(StrEnum):
@@ -23,11 +23,13 @@ class GradeOutcome(StrEnum):
 
 
 class ProblemSpec(BaseModel):
-    """Immutable specification for a formal mathematical analysis problem."""
+    """Strictly immutable specification for a formal mathematical analysis problem."""
+
+    model_config = ConfigDict(frozen=True)
 
     problem_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]{1,128}$")
-    imports: list[str] = Field(
-        default_factory=lambda: ["Mathlib"],
+    imports: tuple[str, ...] = Field(
+        default=("Mathlib",),
         description="Pinned trusted Lean imports for the specification module.",
     )
     prelude_code: str = Field(
@@ -48,10 +50,21 @@ class ProblemSpec(BaseModel):
         default=False,
         description="If True, admission into training requires a kernel-verified witness_statement.",
     )
+    spec_provenance_reviewed: bool = Field(
+        default=False,
+        description="Whether prelude_code and target_statement passed trusted provenance/review checks.",
+    )
+
+    @field_validator("imports", mode="before")
+    @classmethod
+    def _coerce_imports(cls, imports: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+        if isinstance(imports, list):
+            return tuple(imports)
+        return imports
 
     @field_validator("imports")
     @classmethod
-    def _validate_imports(cls, imports: list[str]) -> list[str]:
+    def _validate_imports(cls, imports: tuple[str, ...]) -> tuple[str, ...]:
         if not imports:
             raise ValueError("ProblemSpec.imports must contain at least one trusted import (e.g. 'Mathlib' or 'Init').")
         for imp in imports:
@@ -64,6 +77,8 @@ class ProblemSpec(BaseModel):
 
 
 class JunkValueFinding(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     rule_id: str
     severity: Literal["high", "medium", "low"]
     syntax_construct: str
@@ -74,29 +89,46 @@ class JunkValueFinding(BaseModel):
 
 
 class JunkValueReport(BaseModel):
+    """Advisory static triage report for Mathlib total-default ('junk value') traps."""
+
+    model_config = ConfigDict(frozen=True)
+
     passed: bool
+    status: Literal["clean", "needs_semantic_review", "blocked_high_risk"]
     high_risk_count: int
-    findings: list[JunkValueFinding] = Field(default_factory=list)
+    advisory_review_required: bool
+    findings: tuple[JunkValueFinding, ...] = Field(default_factory=tuple)
 
 
 class GradeResult(BaseModel):
-    """Tamper-evident verdict from the isolated Trusted Grader."""
+    """Immutable, tamper-evident verdict from the isolated Trusted Grader."""
+
+    model_config = ConfigDict(frozen=True)
 
     trusted: Literal[True] = True
     problem_id: str
     mode: ClaimMode
     outcome: GradeOutcome
     verified: bool
+    infrastructure_failure: bool = False
+    failure_phase: Literal["spec_compile", "candidate_compile", "kernel_verify", "sandbox"] | None = None
     toolchain_version: str
+    lean_binary_version: str = ""
+    checker_binary_sha256: str = ""
+    lake_manifest_sha256: str = ""
+    sandbox_backend: str = "unknown"
+    spec_cache_hit: bool = False
     spec_sha256: str
     spec_olean_sha256_before: str | None = None
     spec_olean_sha256_after: str | None = None
     candidate_sha256: str
     candidate_olean_sha256: str | None = None
-    axioms: list[str] = Field(default_factory=list)
+    axioms: tuple[str, ...] = Field(default_factory=tuple)
     replayed_constants: int = 0
-    candidate_imports: list[str] = Field(default_factory=list)
+    candidate_imports: tuple[str, ...] = Field(default_factory=tuple)
+    spec_duration_s: float = 0.0
     compile_duration_s: float = 0.0
     verify_duration_s: float = 0.0
+    total_duration_s: float = 0.0
     error: str | None = None
     compiler_stderr: str | None = None

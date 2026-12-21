@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import math
 import threading
@@ -439,12 +440,12 @@ class GuardedFreeSessionSolver:
         for sdk_fut in sdk_futs:
             cancel_sdk_future(sdk_fut)
 
-        close_err: Exception | None = None
+        close_err: BaseException | None = None
         if sampler is not None:
             rem = max(0.05, close_deadline - time.monotonic())
             try:
                 close_sampler_synchronously(sampler, join_timeout_s=rem)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 close_err = exc
 
         # Wait for all unwrapped SDK futures to settle cleanly.

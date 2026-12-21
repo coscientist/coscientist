@@ -472,7 +472,7 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
     """
     n = len(cleaned)
 
-    # 1. Literal zero followed by `⁻¹` (unbounded balanced-paren scan backwards — no 64-char limit!)
+    # 1. Literal zero (or literal zero raised to positive power like `(0 : ℝ) ^ 2`) followed by `⁻¹`
     idx = 0
     while idx < n:
         pos = cleaned.find("⁻¹", idx)
@@ -501,16 +501,39 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
             ok, end_p = _match_parenthesized_zero_at(cleaned, cand_start)
             if ok and cleaned[end_p:pos].strip() == "":
                 return True, cleaned[:cand_start].count("\n") + 1
+            # Also catch `((0 : ℝ) ^ k)⁻¹` for positive exponent `k >= 1`!
+            if cleaned[cand_start] == "(" and cleaned[j] == ")":
+                inner_expr = cleaned[cand_start + 1 : j].strip()
+                ok_z, end_z = _match_parenthesized_zero_at(inner_expr, 0)
+                if ok_z:
+                    inner_tail = inner_expr[end_z:].lstrip()
+                    if inner_tail.startswith("^"):
+                        exp_ok_zero, exp_end_zero = _match_parenthesized_zero_at(inner_tail, 1)
+                        is_exp_zero = exp_ok_zero and inner_tail[exp_end_zero:].strip() == ""
+                        if not is_exp_zero:
+                            return True, cleaned[:cand_start].count("\n") + 1
         idx = pos + 2
 
     # 2. Division `/` followed by literal zero (bare or arbitrarily nested/typed parens),
-    #    excluding higher-precedence `^` (e.g. `x / (0 : ℝ) ^ 0 = x / 1`).
+    #    allowing ONLY literal `^ 0` (`0 ^ 0 = 1`) while catching `0 ^ k` for positive powers
+    #    like `x / (0 : ℝ) ^ 2 = 0` (closes Astra Pass 9 H9.5!).
     for m in re.finditer(r"(?<!/)/(?![/*])", cleaned):
         ok, end_p = _match_parenthesized_zero_at(cleaned, m.end())
         if not ok:
             continue
         tail = cleaned[end_p:].lstrip()
         if tail.startswith("^"):
+            # Skip ONLY if the exponent is literally zero (e.g., `x / (0 : ℝ) ^ 0 = x / 1`).
+            exp_ok_zero, exp_end_zero = _match_parenthesized_zero_at(tail, 1)
+            if exp_ok_zero:
+                after_exp = tail[exp_end_zero:].lstrip()
+                if not after_exp or after_exp[0] not in ("+", "-", "*", "/", "^"):
+                    continue
+            # Catch positive integer literal powers (`^ 1`, `^ 2`, `^ (2 : ℕ)`, ...) where `0 ^ k = 0`!
+            exp_after_caret = tail[1:].lstrip()
+            m_pos_int = re.match(r"^\(?\s*([1-9]\d*)\s*(?::[^)]*)?\)?(?![A-Za-z0-9_.])", exp_after_caret)
+            if m_pos_int:
+                return True, cleaned[: m.start()].count("\n") + 1
             continue
         return True, cleaned[: m.start()].count("\n") + 1
 
@@ -656,7 +679,7 @@ def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
     if high_count > 0:
         status = "blocked_high_risk"
     elif findings:
-        status = "advisory_warning"
+        status = "needs_semantic_review"
     else:
         status = "clean"
 

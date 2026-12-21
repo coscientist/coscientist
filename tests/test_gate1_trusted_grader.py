@@ -1068,3 +1068,60 @@ def test_pass8_h81_h82_m81_m82_l82_regressions(grader: TrustedGrader, simple_tru
     assert prep_bad.failure_phase == "spec_verify"
     assert not prep_bad.spec_olean.exists()
     monkeypatch.undo()
+
+
+def test_pass9_h95_m91_l91_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 9 Gate 1 regressions:
+      - H9.5a: Standalone advisory constructs (`Real.sqrt`, `sSup`, `Nat` sub) return `status=="needs_semantic_review"` without ValidationError!
+      - H9.5b: `x / (0 : ℝ) ^ 2 = 0` caught as `MATHLIB_LITERAL_DIV_ZERO` while `x / (0 : ℝ) ^ 0 = x` remains allowed!
+      - M9.1: Candidate checker protocol rejects unlisted axioms AND imports missing `Spec`!
+      - L9.1: `grade()` preserves `failure_phase=="spec_verify"` on spec-audit protocol/infrastructure failures!
+    """
+    from coscientist.grader import trusted_grader as tg_mod
+    from coscientist.grader.sandbox import SandboxResult
+
+    # H9.5a: Standalone advisory findings no longer crash Pydantic!
+    for stmt in (
+        "∀ x : ℝ, Real.sqrt x = Real.sqrt x",
+        "∀ s : Set ℝ, sSup s = sSup s",
+        "∀ a b : Nat, a - b = a - b",
+    ):
+        rep = screen_mathlib_junk_values(stmt)
+        assert rep.status == "needs_semantic_review" and rep.passed is True and len(rep.findings) >= 1
+
+    # H9.5b: `0 ^ 2` denominator caught; `0 ^ 0` remains allowed!
+    rep_pow2 = screen_mathlib_junk_values("∀ (x a : ℝ), 0 < a → x / (0 : ℝ) ^ 2 = 0")
+    assert rep_pow2.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_pow2.findings)
+    rep_pow0 = screen_mathlib_junk_values("∀ (x a : ℝ), 0 < a → x / (0 : ℝ) ^ 0 = x")
+    assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_pow0.findings)
+
+    # L9.1: grade() preserves failure_phase=="spec_verify" when spec audit returns bad protocol!
+    l91_spec = ProblemSpec(problem_id="pass9_l91_proto", imports=("Init",), target_statement="2 = 2")
+    bad_spec_audit = SandboxResult(
+        returncode=0,
+        stdout='{"ok": true, "submission_const": "Wrong", "expected_const": "Wrong", "spec_replayed_constants": 1, "axioms": []}',
+        stderr="",
+        timed_out=False,
+        duration_s=0.01,
+        sandbox_backend="macos-seatbelt",
+    )
+    monkeypatch.setattr(tg_mod, "run_sandboxed_spec_audit", lambda *a, **kw: bad_spec_audit)
+    g_l91 = grader.grade(spec=l91_spec, candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := rfl\nend Submission\n")
+    assert g_l91.verified is False and g_l91.failure_phase == "spec_verify"
+    monkeypatch.undo()
+
+    # M9.1: Candidate checker protocol rejects unlisted axioms AND imports omitting `Spec`!
+    cand_ok = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n"
+    for bad_json in (
+        '{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 1, "spec_replayed_constants": 2, "axioms": ["unlisted"], "candidate_imports": ["Spec"]}',
+        '{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 1, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Other"]}',
+    ):
+        monkeypatch.setattr(
+            tg_mod,
+            "run_sandboxed_checker",
+            lambda *a, _j=bad_json, **kw: SandboxResult(0, _j, "", False, 0.01, "macos-seatbelt"),
+        )
+        g_m91 = grader.grade(spec=simple_true_spec, candidate_code=cand_ok)
+        assert g_m91.verified is False and g_m91.outcome == GradeOutcome.SANDBOX_ERROR
+        monkeypatch.undo()

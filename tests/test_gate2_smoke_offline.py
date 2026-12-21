@@ -262,6 +262,7 @@ def _make_sdk_faithful_double(
         def __init__(self, *, session_name: str):
             events["service_constructed"] = True
             self.training_session_name = session_name
+            self.training_session_id = session_name.rsplit("/", 1)[-1]
             self._owned_runs: set[str] = set()
 
         @classmethod
@@ -1360,3 +1361,151 @@ def test_pass8_gate2_c81_h83_h85_h86_m83_m84_l81_regressions(tmp_path: Path) -> 
     r_l81 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "l81_null_sid", "Approved", sdk_factory=sdk_l81)
     assert r_l81["session_identity_drift"] is True
     assert r_l81["evaluation"]["gate_passed"] is False
+
+
+def test_pass9_gate2_c91_h91_h92_h93_m92_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 9 Gate 2 regressions:
+      - C9.1: Wrong resource collection (`accounts/.../models/<run_id>`), deleted `training_session_id`
+              attr, and `_service_closed=True` ALL fail closed with 0 samples!
+      - H9.1: Service holder pool still active after `service.close()` returns MUST mark
+              `service_closed=False`, `pending_work_before_delete=True`, and block deletion!
+      - H9.2: Synchronous `asyncio.CancelledError` from `deployment_sampler.close()` MUST be
+              caught, mark `sampler_has_pending_work=True`, record `sampler_close_errors`, and persist summary!
+      - H9.3: Confirmed `b0` sampler shutdown failure MUST abort immediately BEFORE training or promotion!
+      - M9.2: Settled `TimeoutError` from completed `service.close()` fails gate WITHOUT falsely blocking delete!
+    """
+    import asyncio
+    import threading
+    from coscientist.fireworks_guard import close_sampler_synchronously, sampler_has_pending_work
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) C9.1a: Wrong resource collection (`accounts/sunghyuncho/models/<run_id>`) blocked with 0 samples!
+    sdk_col, ev_col = _make_sdk_faithful_double(
+        run_id_returned_by_lookup="accounts/sunghyuncho/models/run-0123456789abcdef0123456789abcdef"
+    )
+    r_col = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c91_wrong_col", "Approved", sdk_factory=sdk_col)
+    assert "sample" not in ev_col["call_trace"]
+    assert r_col["evaluation"]["gate_passed"] is False
+
+    # (b) C9.1b: Missing `training_session_id` attribute AND `_service_closed=True` blocked with 0 samples!
+    for label, mutator in (
+        ("del_sid", lambda s: delattr(s, "training_session_id")),
+        ("svc_closed", lambda s: setattr(s, "_service_closed", True)),
+    ):
+        sdk_c, ev_c = _make_sdk_faithful_double()
+        orig_svc = sdk_c["FiretitanServiceClient"]
+
+        class _MutSvc(orig_svc):  # type: ignore[valid-type,misc]
+            def create_lora_training_client(self, **kw):
+                tc = super().create_lora_training_client(**kw)
+                mutator(self)
+                return tc
+
+        sdk_c["FiretitanServiceClient"] = _MutSvc
+        rc = gate2_free_smoke.execute_smoke(cfg, tmp_path / f"c91_{label}", "Approved", sdk_factory=sdk_c)
+        assert "sample" not in ev_c["call_trace"]
+        assert rc["evaluation"]["gate_passed"] is False
+
+    # (c) H9.1: Active SDK holder HTTP pool after `service.close()` returns MUST block deletion!
+    sdk_h91, ev_h91 = _make_sdk_faithful_double()
+    orig_svc_h91 = sdk_h91["FiretitanServiceClient"]
+    release_pool = threading.Event()
+    pool_loop = asyncio.new_event_loop()
+    pool_thread = threading.Thread(target=pool_loop.run_forever, daemon=True)
+    pool_thread.start()
+
+    class _BlockingPool:
+        async def close(self):
+            while not release_pool.is_set():
+                await asyncio.sleep(0.01)
+
+    class _SlowPoolHolder:
+        def __init__(self) -> None:
+            self._client_pools = {"train": _BlockingPool()}
+            self._auxiliary_pools: list[object] = []
+
+        def close(self) -> None:
+            fut = asyncio.run_coroutine_threadsafe(self._client_pools["train"].close(), pool_loop)
+            try:
+                fut.result(timeout=0.05)
+            except Exception:
+                # Mimics real SDK InternalClientHolder.close() logging warning and returning early!
+                pass
+
+    class _PoolSvc(orig_svc_h91):  # type: ignore[valid-type,misc]
+        def __init__(self, *, session_name: str):
+            super().__init__(session_name=session_name)
+            self.holder = _SlowPoolHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_h91["FiretitanServiceClient"] = _PoolSvc
+    try:
+        r_h91 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h91_pool", "Approved", sdk_factory=sdk_h91)
+        assert r_h91["service_closed"] is False
+        assert r_h91["pending_work_before_delete"] is True
+        assert r_h91["session_deleted"] is False
+        assert ev_h91["deleted_sessions"] == []
+        assert r_h91["evaluation"]["gate_passed"] is False
+    finally:
+        release_pool.set()
+        time.sleep(0.05)
+        pool_loop.call_soon_threadsafe(pool_loop.stop)
+        pool_thread.join(timeout=1.0)
+        pool_loop.close()
+
+    # (d) H9.2 & H9.3: Sync `CancelledError` in `b0` sampler close caught, marks pending, aborts BEFORE training/promotion!
+    sdk_h92, ev_h92 = _make_sdk_faithful_double()
+    orig_svc_h92 = sdk_h92["FiretitanServiceClient"]
+
+    class _SyncCancelSampler:
+        def __init__(self, inner, route: str):
+            self._inner = inner
+            self.deployment_sampler = SimpleNamespace(model=route, is_closed=False, close=self._boom)
+
+        def _boom(self):
+            raise asyncio.CancelledError("sync transport cancelled")
+
+        def sample(self, **kw):
+            return self._inner.sample(**kw)
+
+        def close(self, drain_timeout_s=0.0):
+            self.deployment_sampler.close()
+
+    created_sync_cancel: list[object] = []
+
+    class _SyncCancelSvc(orig_svc_h92):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            inner = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s = _SyncCancelSampler(inner, f"{self.training_session_name}/checkpoints/{model_path}")
+            created_sync_cancel.append(s)
+            return s
+
+    sdk_h92["FiretitanServiceClient"] = _SyncCancelSvc
+    r_h92 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h92_h93_cancel", "Approved", sdk_factory=sdk_h92)
+    assert len(r_h92["sampler_close_errors"]) >= 1
+    assert r_h92["pending_work_before_delete"] is True
+    assert r_h92["session_deleted"] is False
+    assert ev_h92["fb_called"] is False  # H9.3: ZERO training steps after b0 shutdown failure!
+    assert r_h92["promoted_model"] is None  # H9.3: ZERO promotion attempts after b0 shutdown failure!
+    assert created_sync_cancel and sampler_has_pending_work(created_sync_cancel[0]) is True
+
+    # (e) M9.2: Completed `service.close()` raising settled `TimeoutError` does NOT block session deletion!
+    sdk_m92, ev_m92 = _make_sdk_faithful_double()
+    orig_svc_m92 = sdk_m92["FiretitanServiceClient"]
+
+    class _SettledTimeoutCloseSvc(orig_svc_m92):  # type: ignore[valid-type,misc]
+        def close(self):
+            raise TimeoutError("settled service close timeout")
+
+    sdk_m92["FiretitanServiceClient"] = _SettledTimeoutCloseSvc
+    r_m92 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "m92_close_timeout", "Approved", sdk_factory=sdk_m92)
+    assert r_m92["service_closed"] is False
+    assert r_m92["pending_work_before_delete"] is False
+    assert r_m92["session_deleted"] is True
+    assert len(ev_m92["deleted_sessions"]) == 1
+    assert r_m92["evaluation"]["gate_passed"] is False

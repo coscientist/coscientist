@@ -621,3 +621,17 @@ def test_pass8_h87_m85_quarantine_nested_binders_and_prompt_counter_deadline(tmp
     assert gen_calls["n"] == 0
     assert dec.usage.infrastructure_failures >= 1
     assert elapsed < 0.12
+
+
+def test_pass9_h94_quarantine_implicit_multi_and_shadowed_binders() -> None:
+    """
+    Astra Pass 9 H9.4: implicit `{x : Nat}`, multi-var `∀ x y : Nat` vs `∀ (a : Nat) (b : Nat)`,
+    and shadowed inner binders `∀ x : Nat, (∃ x : Nat, x = 0) ∧ x = x` all collide!
+    """
+    assert statement_fingerprint("∀ {x : Nat}, x = x") == statement_fingerprint("∀ {y : Nat}, y = y")
+    assert statement_fingerprint("∀ x y : Nat, x + y = y + x") == statement_fingerprint(
+        "∀ (a : Nat) (b : Nat), a + b = b + a"
+    )
+    assert statement_fingerprint("∀ x : Nat, (∃ x : Nat, x = 0) ∧ x = x") == statement_fingerprint(
+        "∀ a : Nat, (∃ b : Nat, b = 0) ∧ a = a"
+    )

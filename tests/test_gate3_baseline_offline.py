@@ -145,6 +145,7 @@ def _make_gate3_sdk_double(
     class _FakeService:
         def __init__(self, name: str):
             self.training_session_name = name
+            self.training_session_id = name.rsplit("/", 1)[-1]
             self._owned: set[str] = set()
 
         @classmethod
@@ -472,7 +473,15 @@ def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
         category="unit_test",
         reference_solution="import Spec\n",
         provenance=case1.provenance,
-        quarantine_item=case1.quarantine_item,
+        quarantine_item=BenchmarkItem(
+            item_id="g3_bad_spec",
+            project="proj",
+            source_document="doc",
+            theorem_family="fam",
+            statement="UnknownSymbolNotAProp",
+            dependency_closure=frozenset({"Init"}),
+            dependency_extraction_complete=True,
+        ),
     )
     sdk_spec, ev_spec = _make_gate3_sdk_double(response_text="No lean block here.")
     with pytest.raises(ValueError, match="Preflight rejected invalid/uncompilable Spec"):
@@ -583,12 +592,20 @@ def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
 
     # (h) M5b: Mid-run transport failure after Problem 1 still reports completed_problems=1!
     case2 = AnalysisBenchmarkCase(
-        spec=ProblemSpec(problem_id="g3_unit_add_zero_2", imports=("Init",), target_statement="∀ m : Nat, m + 0 = m"),
+        spec=ProblemSpec(problem_id="g3_unit_add_zero_2", imports=("Init",), target_statement="∀ m : Nat, 0 + m = m"),
         ground_truth="PROVED",
         category="unit_test",
-        reference_solution=case1.reference_solution,
+        reference_solution="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun m => Nat.zero_add m\nend Submission\n",
         provenance=case1.provenance,
-        quarantine_item=case1.quarantine_item,
+        quarantine_item=BenchmarkItem(
+            item_id="g3_unit_add_zero_2",
+            project="proj",
+            source_document="doc_m5b",
+            theorem_family="fam_m5b",
+            statement="∀ m : Nat, 0 + m = m",
+            dependency_closure=frozenset({"Nat.zero_add"}),
+            dependency_extraction_complete=True,
+        ),
     )
     sdk_mid, _ = _make_gate3_sdk_double()
     orig_svc_mid = sdk_mid["FiretitanServiceClient"]
@@ -737,12 +754,20 @@ def test_pass6_gate3_c1_h3_m2_l1_regressions(tmp_path: Path, monkeypatch: pytest
 
     # (d) L1: fsync failure on row 2 still aligns completed_problems=2 with readable JSONL rows and fails gate!
     case2 = AnalysisBenchmarkCase(
-        spec=ProblemSpec(problem_id="g3_unit_add_zero_p6_2", imports=("Init",), target_statement="∀ m : Nat, m + 0 = m"),
+        spec=ProblemSpec(problem_id="g3_unit_add_zero_p6_2", imports=("Init",), target_statement="∀ m : Nat, 0 + m = m"),
         ground_truth="PROVED",
         category="unit_test",
-        reference_solution=case1.reference_solution,
+        reference_solution="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun m => Nat.zero_add m\nend Submission\n",
         provenance=case1.provenance,
-        quarantine_item=case1.quarantine_item,
+        quarantine_item=BenchmarkItem(
+            item_id="g3_unit_add_zero_p6_2",
+            project="proj",
+            source_document="doc2",
+            theorem_family="fam2",
+            statement="∀ m : Nat, 0 + m = m",
+            dependency_closure=frozenset({"Nat.zero_add"}),
+            dependency_extraction_complete=True,
+        ),
     )
     sdk_l1, _ = _make_gate3_sdk_double()
     orig_fsync = os.fsync
@@ -784,7 +809,15 @@ def test_pass7_gate3_h5_native_decide_preflight_and_c1_immutable_delete(tmp_path
         category="unit_test",
         reference_solution="import Spec\n",
         provenance=case1.provenance,
-        quarantine_item=case1.quarantine_item,
+        quarantine_item=BenchmarkItem(
+            item_id="g3_nd_spec",
+            project="proj",
+            source_document="doc_nd",
+            theorem_family="fam_nd",
+            statement="True",
+            dependency_closure=frozenset({"True"}),
+            dependency_extraction_complete=True,
+        ),
     )
     sdk_nd, ev_nd = _make_gate3_sdk_double(response_text="prose only")
     with pytest.raises(ValueError, match="Preflight rejected invalid/uncompilable Spec"):
@@ -935,3 +968,150 @@ def test_pass8_gate3_c81_h85_h86_h87_l81_regressions(tmp_path: Path) -> None:
     )
     assert r_l81["session_identity_drift"] is True
     assert r_l81["gate_passed"] is False
+
+
+def test_pass9_gate3_c91_h91_h92_h94_m92_m93_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 9 Gate 3 regressions:
+      - H9.4: Duplicate target statement with distinct IDs OR mismatched quarantine metadata rejected in preflight!
+      - M9.3: Slow preflight prompt counting exceeding `op_timeout_s` aborts BEFORE session reservation!
+      - H9.2: Synchronous `CancelledError` during solver close caught, blocks delete, and persists summary!
+      - M9.2: Completed `service.close()` raising settled `TimeoutError` does NOT block session deletion!
+    """
+    import asyncio
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p9")
+    case1 = _make_gate3_case()
+
+    # (a) H9.4a: Mismatched quarantine item_id rejected BEFORE reservation!
+    mismatch_q = BenchmarkItem(
+        item_id="different_item_id",
+        project="proj",
+        source_document="doc",
+        theorem_family="fam",
+        statement=case1.spec.target_statement,
+        dependency_closure=frozenset({"Nat.add_zero"}),
+        dependency_extraction_complete=True,
+    )
+    bad_q_case = AnalysisBenchmarkCase(
+        spec=case1.spec,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=mismatch_q,
+    )
+    sdk_q, ev_q = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="quarantine_item.item_id"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h94_q", "Approved", max_turns=1, grader=grader, cases=[bad_q_case], sdk_factory=sdk_q
+        )
+    assert ev_q["reserved_sessions"] == []
+
+    # (b) H9.4b: Two distinct problem IDs with equivalent target statements rejected BEFORE reservation!
+    spec2 = ProblemSpec(
+        problem_id="g3_dup_stmt_id2",
+        imports=("Init",),
+        target_statement="∀ k : Nat, k + 0 = k",
+    )
+    q2 = BenchmarkItem(
+        item_id="g3_dup_stmt_id2",
+        project="proj2",
+        source_document="doc2",
+        theorem_family="fam2",
+        statement=spec2.target_statement,
+        dependency_closure=frozenset({"Nat.add_zero"}),
+        dependency_extraction_complete=True,
+    )
+    case2 = AnalysisBenchmarkCase(
+        spec=spec2,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=q2,
+    )
+    sdk_dup, ev_dup = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="duplicate equivalent target statement"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h94_dup", "Approved", max_turns=1, grader=grader, cases=[case1, case2], sdk_factory=sdk_dup
+        )
+    assert ev_dup["reserved_sessions"] == []
+
+    # (c) M9.3: Slow preflight prompt counting exceeding `op_timeout_s` aborts BEFORE session reservation!
+    sdk_slow_pre, ev_slow_pre = _make_gate3_sdk_double()
+    orig_br = sdk_slow_pre["build_renderer"]
+
+    def _slow_build_renderer(tok, model, rname):
+        r = orig_br(tok, model, rname)
+        orig_bgp = r.build_generation_prompt
+
+        def _slow_bgp(msgs):
+            time.sleep(0.17)
+            return orig_bgp(msgs)
+
+        r.build_generation_prompt = _slow_bgp
+        return r
+
+    sdk_slow_pre["build_renderer"] = _slow_build_renderer
+    assert grader.prepare_locked_spec(case1.spec).error is None  # Warm Spec cache before timing preflight prompt count!
+    t0 = time.monotonic()
+    r_pre = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m93_pre", "Approved", max_turns=1, op_timeout_s=0.05, grader=grader, cases=[case1], sdk_factory=sdk_slow_pre
+    )
+    assert ev_slow_pre["reserved_sessions"] == []
+    assert r_pre["gate_passed"] is False
+    assert time.monotonic() - t0 < 0.20
+
+    # (d) H9.2: Synchronous `CancelledError` from solver sampler close caught cleanly & persisted!
+    sdk_h92, ev_h92 = _make_gate3_sdk_double()
+    orig_svc_h92 = sdk_h92["FiretitanServiceClient"]
+
+    class _CancelSampler:
+        def __init__(self, inner, route: str):
+            self._inner = inner
+            self.deployment_sampler = SimpleNamespace(model=route, is_closed=False, close=self._cancel)
+
+        def _cancel(self):
+            raise asyncio.CancelledError("sync cancel")
+
+        def sample(self, **kw):
+            return self._inner.sample(**kw)
+
+        def close(self, drain_timeout_s=0.0):
+            self.deployment_sampler.close()
+
+    class _CancelSvc(orig_svc_h92):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            inner = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            return _CancelSampler(inner, f"{self.training_session_name}/checkpoints/{model_path}")
+
+    sdk_h92["FiretitanServiceClient"] = _CancelSvc
+    r_h92 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h92_g3_cancel", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_h92
+    )
+    assert r_h92["solver_closed"] is False
+    assert r_h92["pending_work_before_delete"] is True
+    assert r_h92["session_deleted"] is False
+    assert ev_h92["deleted_sessions"] == []
+    assert (Path(r_h92["run_dir"]) / "summary.json").is_file()
+
+    # (e) M9.2: Completed `service.close()` raising settled `TimeoutError` does NOT block deletion!
+    sdk_m92, ev_m92 = _make_gate3_sdk_double()
+    orig_svc_m92 = sdk_m92["FiretitanServiceClient"]
+
+    class _SettledCloseTimeoutSvc(orig_svc_m92):  # type: ignore[valid-type,misc]
+        def close(self):
+            raise TimeoutError("settled close timeout")
+
+    sdk_m92["FiretitanServiceClient"] = _SettledCloseTimeoutSvc
+    r_m92 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m92_g3_close", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_m92
+    )
+    assert r_m92["service_closed"] is False
+    assert r_m92["pending_work_before_delete"] is False
+    assert r_m92["session_deleted"] is True
+    assert len(ev_m92["deleted_sessions"]) == 1
+    assert r_m92["gate_passed"] is False

@@ -391,14 +391,19 @@ class OrchestrationHarness:
                     surrender_intercepts=surrender_intercepts,
                 )
 
-            # Enforce cancellable wall-clock deadline around model.generate() (Astra H11 & H13).
+            # Enforce cancellable wall-clock deadline around model.generate() AND re-check deadline
+            # INSIDE the worker right before entering model.generate() (closes Astra H11, H13 & Pass 9 M9.3).
+            def _invoke_generate() -> ModelTurnOutput:
+                if time.monotonic() >= deadline_s:
+                    raise TimeoutError("Wall-clock deadline expired before worker entered model.generate().")
+                return model.generate(
+                    messages,
+                    remaining_tokens=remaining_for_completion,
+                    deadline_s=deadline_s,
+                )
+
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            fut = ex.submit(
-                model.generate,
-                messages,
-                remaining_tokens=remaining_for_completion,
-                deadline_s=deadline_s,
-            )
+            fut = ex.submit(_invoke_generate)
             try:
                 out = fut.result(timeout=max(0.001, rem_wall))
             except (concurrent.futures.TimeoutError, TimeoutError):

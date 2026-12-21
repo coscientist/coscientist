@@ -836,12 +836,18 @@ class TrustedGrader:
             )
         if prepared.error is not None:
             outcome = GradeOutcome.SANDBOX_ERROR if prepared.infrastructure_failure else GradeOutcome.SPEC_ERROR
+            # Preserve `spec_verify` phase even for checker-protocol infrastructure failures (closes Astra Pass 9 L9.1)!
+            eff_phase = (
+                prepared.failure_phase
+                if prepared.failure_phase == "spec_verify"
+                else ("sandbox" if prepared.infrastructure_failure else prepared.failure_phase)
+            )
             return GradeResult(
                 **base_fields,
                 outcome=outcome,
                 verified=False,
                 infrastructure_failure=prepared.infrastructure_failure,
-                failure_phase="sandbox" if prepared.infrastructure_failure else prepared.failure_phase,  # type: ignore[arg-type]
+                failure_phase=eff_phase,  # type: ignore[arg-type]
                 sandbox_backend=prepared.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_duration_s=prepared.duration_s,
@@ -1083,7 +1089,19 @@ class TrustedGrader:
                 except json.JSONDecodeError:
                     payload = None
 
-            # Strict schema check for positive checker verdicts (closes Astra H5 & Pass 5 L1: rejects bare `{"ok": true}` and boolean counts!).
+            # Strict schema check for positive checker verdicts (closes Astra H5, Pass 5 L1 & Pass 9 M9.1):
+            # validates exact constants, strict int replay counts, allowlisted axioms, and direct Spec import!
+            raw_axioms = payload.get("axioms") if payload is not None else None
+            raw_imports = payload.get("candidate_imports") if payload is not None else None
+            axioms_ok = isinstance(raw_axioms, list) and all(
+                isinstance(ax, str) and ax in _ALLOWED_SPEC_AXIOMS for ax in raw_axioms
+            )
+            imports_ok = (
+                isinstance(raw_imports, list)
+                and all(isinstance(imp, str) and bool(imp.strip()) for imp in raw_imports)
+                and spec_module in raw_imports
+                and not any(imp.split(".", 1)[0] in ("Lean", "Lake", "Elan") for imp in raw_imports)
+            )
             positive_schema_valid = (
                 payload is not None
                 and payload.get("ok") is True
@@ -1093,8 +1111,8 @@ class TrustedGrader:
                 and payload["replayed_constants"] >= 1
                 and type(payload.get("spec_replayed_constants")) is int
                 and payload["spec_replayed_constants"] >= 1
-                and isinstance(payload.get("axioms"), list)
-                and isinstance(payload.get("candidate_imports"), list)
+                and axioms_ok
+                and imports_ok
             )
 
             if (

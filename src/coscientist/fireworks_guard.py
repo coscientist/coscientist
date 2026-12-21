@@ -181,6 +181,132 @@ def wait_sdk_future_settled(fut: Any, timeout_s: float) -> bool:
     return is_sdk_future_done(fut)
 
 
+class ServiceCloseIncompleteError(RuntimeError):
+    """Raised when `service.close()` returns while underlying SDK HTTP pools remain active/unclosed (Astra Pass 9 H9.1)."""
+
+
+def close_service_synchronously(service: Any) -> None:
+    """
+    Close a `FiretitanServiceClient` (or test double) while positively verifying that every
+    underlying `InternalClientHolder` HTTP connection pool actually completed `pool.close()`
+    (closes Astra Pass 9 H9.1: detects SDK's 5-second `shutdown.result(timeout=5)` warning swallow!).
+    """
+    if service is None:
+        return
+    holder = getattr(service, "holder", None)
+    pools: list[Any] = []
+    if holder is not None:
+        cp = getattr(holder, "_client_pools", None)
+        if isinstance(cp, dict):
+            pools.extend(cp.values())
+        ap = getattr(holder, "_auxiliary_pools", None)
+        if isinstance(ap, (list, tuple, set)):
+            pools.extend(ap)
+
+    # Deduplicate pools preserving order and wrap each pool.close() to observe positive completion!
+    unique_pools: list[Any] = []
+    seen_ids: set[int] = set()
+    for p in pools:
+        if p is not None and id(p) not in seen_ids:
+            seen_ids.add(id(p))
+            unique_pools.append(p)
+
+    pool_records: list[dict[str, Any]] = []
+    for p in unique_pools:
+        orig_close = getattr(p, "close", None)
+        if not callable(orig_close):
+            continue
+        rec: dict[str, Any] = {
+            "pool": p,
+            "orig_close": orig_close,
+            "patched": False,
+            "entered": False,
+            "completed": False,
+            "error": None,
+        }
+        if inspect.iscoroutinefunction(orig_close):
+            async def _obs_async_close(*args: Any, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
+                _rec["entered"] = True
+                try:
+                    res = await _orig(*args, **kwargs)
+                    _rec["completed"] = True
+                    return res
+                except BaseException as exc:
+                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                    raise
+
+            wrapper: Any = _obs_async_close
+        else:
+            def _obs_sync_or_awaitable_close(*args: Any, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
+                _rec["entered"] = True
+                try:
+                    res = _orig(*args, **kwargs)
+                except BaseException as exc:
+                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                    raise
+                if inspect.isawaitable(res):
+                    async def _await_res() -> Any:
+                        try:
+                            val = await res
+                            _rec["completed"] = True
+                            return val
+                        except BaseException as exc:
+                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                            raise
+
+                    return _await_res()
+                _rec["completed"] = True
+                return res
+
+            wrapper = _obs_sync_or_awaitable_close
+
+        try:
+            setattr(p, "close", wrapper)
+            rec["patched"] = True
+        except Exception:
+            rec["patched"] = False
+        pool_records.append(rec)
+
+    close_exc: BaseException | None = None
+    try:
+        close_fn = getattr(service, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except BaseException as exc:
+        close_exc = exc
+    finally:
+        for rec in pool_records:
+            if rec["patched"]:
+                try:
+                    setattr(rec["pool"], "close", rec["orig_close"])
+                except Exception:
+                    pass
+
+    incomplete_reasons: list[str] = []
+    for rec in pool_records:
+        if rec["entered"] and not rec["completed"]:
+            incomplete_reasons.append(
+                f"HTTP pool close did not complete (error={rec['error'] or 'still active / timed out'})"
+            )
+        elif rec["error"] is not None:
+            incomplete_reasons.append(f"HTTP pool close failed ({rec['error']})")
+        elif getattr(rec["pool"], "is_closed", None) is False:
+            incomplete_reasons.append("HTTP pool reported is_closed=False after service.close()")
+
+    if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
+        raise close_exc
+    if incomplete_reasons:
+        raise ServiceCloseIncompleteError(
+            "Service HTTP pool shutdown incomplete: " + "; ".join(incomplete_reasons)
+        )
+    if close_exc is not None:
+        if isinstance(close_exc, Exception):
+            raise close_exc
+        raise ServiceCloseIncompleteError(
+            f"Service close aborted ({type(close_exc).__name__}): {redact_secrets(str(close_exc))}"
+        )
+
+
 _CAPTURED_SAMPLER_LOCK = threading.Lock()
 _CAPTURED_SAMPLER_THREADS: dict[int, list[threading.Thread]] = {}
 _CAPTURED_SAMPLER_LOOPS: dict[int, list[Any]] = {}
@@ -354,7 +480,31 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     if sdk_logger.level == logging.NOTSET or sdk_logger.level > logging.DEBUG:
         sdk_logger.setLevel(logging.DEBUG)
 
-    close_exc: Exception | None = None
+    # Silence benign SDK `SamplingClientClosedError` unhandled-task diagnostics on already-aborted
+    # `_run_until_closed` tasks during teardown without hiding any other exception (Astra Pass 9 L9.2).
+    pre_loop = getattr(sampler, "_loop", None)
+    prev_loop_exc_handler = None
+    installed_loop_handler = False
+    if pre_loop is not None and hasattr(pre_loop, "get_exception_handler") and hasattr(pre_loop, "set_exception_handler"):
+        try:
+            if not pre_loop.is_closed():
+                prev_loop_exc_handler = pre_loop.get_exception_handler()
+
+                def _shutdown_loop_exc_handler(loop_obj: Any, context: dict[str, Any]) -> None:
+                    exc_obj = context.get("exception")
+                    if exc_obj is not None and type(exc_obj).__name__ == "SamplingClientClosedError":
+                        return
+                    if prev_loop_exc_handler is not None:
+                        prev_loop_exc_handler(loop_obj, context)
+                    else:
+                        loop_obj.default_exception_handler(context)
+
+                pre_loop.set_exception_handler(_shutdown_loop_exc_handler)
+                installed_loop_handler = True
+        except Exception:
+            installed_loop_handler = False
+
+    close_exc: BaseException | None = None
     try:
         close_fn = getattr(sampler, "close", None)
         if callable(close_fn):
@@ -371,11 +521,20 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
                 close_fn(drain_timeout_s=0.0)
             else:
                 close_fn()
-    except Exception as exc:
+    except BaseException as exc:
+        # Catch BaseException (including synchronous asyncio.CancelledError — Astra Pass 9 H9.2!)
+        # so incomplete-shutdown accounting ALWAYS runs before raising!
         close_exc = exc
+        _record_obs(exc)
     finally:
         sdk_logger.removeHandler(capture_handler)
         sdk_logger.setLevel(prev_level)
+        if installed_loop_handler and pre_loop is not None:
+            try:
+                if not pre_loop.is_closed():
+                    pre_loop.set_exception_handler(prev_loop_exc_handler)
+            except Exception:
+                pass
         if patched_shutdown:
             try:
                 setattr(sampler, "_shutdown", orig_shutdown)
@@ -401,8 +560,8 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
             rem = max(0.01, deadline - _time.monotonic())
             th.join(timeout=rem)
 
-    # Require positive completion confirmation for every entered shutdown/close hook AND transport closedness (Astra Pass 8 H8.3)!
-    shutdown_incomplete = False
+    # Require positive completion confirmation for every entered shutdown/close hook AND transport closedness (Astra Pass 8 H8.3 & Pass 9 H9.2)!
+    shutdown_incomplete = close_exc is not None and not isinstance(close_exc, Exception)
     if shutdown_state[0] and not shutdown_state[1]:
         shutdown_incomplete = True
         _record_obs("SDK _shutdown() did not complete cleanly (timed out or cancelled before finishing).")
@@ -433,8 +592,14 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
         with _CAPTURED_SAMPLER_LOCK:
             _CAPTURED_SAMPLER_ERRORS.setdefault(sid, []).extend(suppressed_errs)
 
-    if close_exc is not None:
+    if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
         raise close_exc
+    if close_exc is not None:
+        if isinstance(close_exc, Exception):
+            raise close_exc
+        raise RuntimeError(
+            f"Sampler close aborted ({type(close_exc).__name__}): {redact_secrets(str(close_exc))}"
+        )
 
     if sampler_has_pending_work(sampler):
         raise RuntimeError(
@@ -627,17 +792,16 @@ def _collect_populated(obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
 
 def _matches_run_identity(raw: Any, expected_run_id: str, *, account_id: str) -> bool:
     """
-    Match ONLY bare `expected_run_id` OR an account-scoped resource path belonging strictly
-    to `accounts/<account_id>/.../<expected_run_id>` (rejects cross-account full run names — Astra Pass 4 C1!).
+    Match ONLY bare `expected_run_id` OR the exact canonical training-run resource path
+    `accounts/<account_id>/trainingRuns/<expected_run_id>` (rejects cross-account paths AND
+    wrong resource collections like `accounts/<acct>/models/<run_id>` — Astra Pass 4 C1 & Pass 9 C9.1!).
     """
     s = str(raw or "").strip()
     if not s:
         return False
     if "/" not in s:
         return s == expected_run_id
-    if ".." in s.split("/"):
-        return False
-    return s.startswith(f"accounts/{account_id}/") and s.endswith(f"/{expected_run_id}")
+    return s == f"accounts/{account_id}/trainingRuns/{expected_run_id}"
 
 
 def verify_sampler_session_route(sampler: Any, *, session_name: str, model_path: str) -> None:
@@ -694,7 +858,7 @@ def build_active_free_session_probe(
 
     def _check_local_invariants() -> bool:
         cfg.assert_fail_closed_billing(require_free_only=True)
-        # Reject unloading or closed training client / service / holder immediately (closes Astra Pass 8 CRITICAL C8.1)!
+        # Reject unloading or closing/closed training client / service / holder immediately (closes Astra Pass 8 C8.1 & Pass 9 C9.1)!
         if getattr(tc, "_unloading", False) is not False:
             return False
         if getattr(tc, "_unload_future", None) is not None:
@@ -703,8 +867,19 @@ def build_active_free_session_probe(
             return False
         if getattr(service, "_closed", False) is not False:
             return False
+        if getattr(service, "_service_closed", False) is not False:
+            return False
+        svc_holder = getattr(service, "holder", None)
+        if svc_holder is not None and (
+            getattr(svc_holder, "_closed", False) is not False
+            or getattr(svc_holder, "_transport_closed", False) is not False
+        ):
+            return False
         tc_holder = getattr(tc, "holder", None)
-        if tc_holder is not None and getattr(tc_holder, "_closed", False) is not False:
+        if tc_holder is not None and (
+            getattr(tc_holder, "_closed", False) is not False
+            or getattr(tc_holder, "_transport_closed", False) is not False
+        ):
             return False
         if getattr(tc, "run_id", None) != run_id:
             return False
@@ -716,7 +891,8 @@ def build_active_free_session_probe(
         if getattr(service, "training_session_name", None) != session_name:
             return False
         expected_sid = session_name.rsplit("/", 1)[-1]
-        if hasattr(service, "training_session_id") and getattr(service, "training_session_id", None) != expected_sid:
+        # Unconditionally require exact `training_session_id` match (missing attribute fails CLOSED — Astra Pass 9 C9.1)!
+        if getattr(service, "training_session_id", None) != expected_sid:
             return False
         owns_fn = getattr(service, "_owns_serverless_run", None)
         if not callable(owns_fn) or owns_fn(run_id) is not True:

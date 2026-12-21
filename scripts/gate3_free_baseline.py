@@ -34,8 +34,10 @@ from coscientist.fireworks_guard import (
     INKLING_BASE_MODEL,
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
+    ServiceCloseIncompleteError,
     build_active_free_session_probe,
     cancel_sdk_future,
+    close_service_synchronously,
     future_result_once,
     redact_secrets,
     wait_sdk_future_settled,
@@ -43,6 +45,7 @@ from coscientist.fireworks_guard import (
 from coscientist.fireworks_solver import GuardedFreeSessionSolver
 from coscientist.grader import TrustedGrader
 from coscientist.harness import HarnessMode, OrchestrationHarness
+from coscientist.quarantine import statement_fingerprint
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -179,9 +182,10 @@ def execute_gate3_baseline(
     if not active_cases:
         raise ValueError("Diagnostic suite must be non-empty.")
 
-    # Reject duplicate problem IDs AND incomplete quarantine dependency extraction fail-closed
-    # BEFORE any remote calls (closes Astra Pass 5 H7 & Pass 8 H8.7)!
+    # Reject duplicate problem IDs, duplicate target statement fingerprints, mismatched quarantine metadata,
+    # AND incomplete quarantine dependency extraction fail-closed BEFORE any remote calls (Astra Pass 5 H7, Pass 8 H8.7 & Pass 9 H9.4)!
     seen_ids: set[str] = set()
+    seen_fps: dict[str, str] = {}
     for c in active_cases:
         if c.spec.problem_id in seen_ids:
             raise ValueError(f"Duplicate problem_id {c.spec.problem_id!r} in Gate 3 diagnostic suite.")
@@ -191,6 +195,24 @@ def execute_gate3_baseline(
                 f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
                 "quarantine_item.dependency_extraction_complete must be True."
             )
+        if c.quarantine_item.item_id != c.spec.problem_id:
+            raise ValueError(
+                f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                f"quarantine_item.item_id ({c.quarantine_item.item_id!r}) does not match spec.problem_id."
+            )
+        spec_fp = statement_fingerprint(c.spec.target_statement)
+        quarantine_fp = statement_fingerprint(c.quarantine_item.statement)
+        if spec_fp != quarantine_fp:
+            raise ValueError(
+                f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                "quarantine_item.statement does not match spec.target_statement."
+            )
+        if spec_fp in seen_fps:
+            raise ValueError(
+                f"Preflight rejected duplicate equivalent target statement in Gate 3 suite: "
+                f"{c.spec.problem_id!r} collides with {seen_fps[spec_fp]!r}."
+            )
+        seen_fps[spec_fp] = c.spec.problem_id
 
     active_grader = grader if grader is not None else TrustedGrader()
 
@@ -302,9 +324,24 @@ def execute_gate3_baseline(
 
         pre_ord = OrchestrationHarness(grader=active_grader, mode=HarnessMode.ORDINARY, prompt_token_counter=_exact_prompt_len)
         pre_per = OrchestrationHarness(grader=active_grader, mode=HarnessMode.PERSISTENT, prompt_token_counter=_exact_prompt_len)
+        # Bound total preflight prompt counting with op_timeout_s BEFORE reserving any session (Astra Pass 9 M9.3)!
+        preflight_deadline = time.monotonic() + max(0.01, op_timeout_s)
         for case in active_cases:
             for mode_name, h_chk in (("ordinary", pre_ord), ("persistent", pre_per)):
-                p_len = _exact_prompt_len(h_chk._build_initial_messages(case.spec))
+                rem_pre = preflight_deadline - time.monotonic()
+                if rem_pre <= 0:
+                    raise TimeoutError(
+                        f"Preflight prompt counting exceeded op_timeout_s ({op_timeout_s:.3f}s) before session reservation."
+                    )
+                p_len = _run_with_deadline(
+                    lambda h=h_chk, s=case.spec: _exact_prompt_len(h._build_initial_messages(s)),
+                    rem_pre,
+                    f"preflight_prompt_count_{case.spec.problem_id}_{mode_name}",
+                )
+                if time.monotonic() > preflight_deadline:
+                    raise TimeoutError(
+                        f"Preflight prompt counting exceeded op_timeout_s ({op_timeout_s:.3f}s) before session reservation."
+                    )
                 if p_len >= budget.max_tokens:
                     raise ValueError(
                         f"Preflight rejected before session reservation: {mode_name} initial prompt for "
@@ -507,7 +544,9 @@ def execute_gate3_baseline(
                     future_sink=close_sink,
                 )
                 summary["solver_closed"] = True
-            except Exception as exc:
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
                 summary["solver_closed"] = False
                 cleanup_errors.append(f"solver.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
                 if (close_sink and not close_sink[0][1].done()) or solver.has_pending_work():
@@ -555,7 +594,7 @@ def execute_gate3_baseline(
                                 return
                             if svc_obj is not None:
                                 try:
-                                    svc_obj.close()
+                                    close_service_synchronously(svc_obj)
                                 except Exception:
                                     pass
 
@@ -577,14 +616,16 @@ def execute_gate3_baseline(
                 close_late_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
                 try:
                     _run_with_deadline(
-                        lambda s=inf_res: s.close(),
+                        lambda s=inf_res: close_service_synchronously(s),
                         max(0.05, teardown_deadline - time.monotonic()),
                         "close_late_service",
                         future_sink=close_late_sink,
                     )
                 except Exception as exc:
                     late_service_close_failed = True
-                    if isinstance(exc, TimeoutError) or (close_late_sink and not close_late_sink[0][1].done()):
+                    if isinstance(exc, ServiceCloseIncompleteError) or (
+                        close_late_sink and not close_late_sink[0][1].done()
+                    ):
                         unsafe_to_delete = True
                         summary["pending_work_before_delete"] = True
                     cleanup_errors.append(
@@ -598,13 +639,12 @@ def execute_gate3_baseline(
                 summary["pending_work_before_delete"] = True
                 cleanup_errors.append(f"SDK future '{lbl}' did not settle before cleanup timeout.")
 
-        # LIVE reservation identity check RIGHT BEFORE teardown (Astra CRITICAL C1 Pass 6, Pass 7 & Pass 8 L8.1)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra CRITICAL C1 Pass 6, Pass 7, Pass 8 L8.1 & Pass 9 C9.1)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        has_sid_attr = service is not None and hasattr(service, "training_session_id")
-        live_service_sid = getattr(service, "training_session_id", None) if has_sid_attr else None
+        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
         if service is not None and session_name is not None and (
             live_service_sname != session_name
-            or (has_sid_attr and session_id is not None and live_service_sid != session_id)
+            or (session_id is not None and live_service_sid != session_id)
         ):
             service_session_verified = False
             summary["session_identity_drift"] = True
@@ -619,10 +659,17 @@ def execute_gate3_baseline(
         if service is not None:
             close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
             try:
-                _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service", future_sink=close_svc_sink)
+                _run_with_deadline(
+                    lambda: close_service_synchronously(service),
+                    cleanup_timeout_s,
+                    "close_service",
+                    future_sink=close_svc_sink,
+                )
                 summary["service_closed"] = (not late_service_close_failed) and (not unsettled_service_open)
             except Exception as exc:
-                if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
+                if isinstance(exc, ServiceCloseIncompleteError) or (
+                    close_svc_sink and not close_svc_sink[0][1].done()
+                ):
                     unsafe_to_delete = True
                     summary["pending_work_before_delete"] = True
                 summary["service_closed"] = False

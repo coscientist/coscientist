@@ -33,9 +33,11 @@ from coscientist.fireworks_guard import (
     INKLING_BASE_MODEL,
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
+    ServiceCloseIncompleteError,
     build_active_free_session_probe,
     cancel_sdk_future,
     close_sampler_synchronously,
+    close_service_synchronously,
     future_result_once,
     is_clean_parse_termination,
     redact_secrets,
@@ -970,7 +972,9 @@ def execute_smoke(
                 b0_closed = True
             try:
                 close_sampler_synchronously(sampler_b0, join_timeout_s=min(cleanup_timeout_s, 10.0))
-            except Exception as exc:
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
                 sampler_close_errors.append(f"close_sampler_b0: {type(exc).__name__}: {redact_secrets(str(exc))}")
             for _lbl, sfut in b0_sample_sink:
                 if not sfut.done():
@@ -978,6 +982,13 @@ def execute_smoke(
                         sfut.result(timeout=min(cleanup_timeout_s, 10.0))
                     except Exception:
                         pass
+
+        # Abort IMMEDIATELY if b0 sampler shutdown failed before performing ANY training/promotion mutations (Astra Pass 9 H9.3)!
+        if sampler_close_errors or sampler_has_pending_work(sampler_b0):
+            raise RuntimeError(
+                "Aborting Gate 2 smoke after b0 sampler shutdown failure: "
+                + ("; ".join(sampler_close_errors) or "sampler still reports pending work")
+            )
 
         # 5. Run 2 SFT optimizer steps with grad norm telemetry.
         for step_idx in range(2):
@@ -1120,7 +1131,9 @@ def execute_smoke(
                 s1_closed = True
             try:
                 close_sampler_synchronously(sampler_s1, join_timeout_s=min(cleanup_timeout_s, 10.0))
-            except Exception as exc:
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
                 sampler_close_errors.append(f"close_sampler_s1: {type(exc).__name__}: {redact_secrets(str(exc))}")
             for _lbl, sfut in s1_sample_sink:
                 if not sfut.done():
@@ -1128,6 +1141,13 @@ def execute_smoke(
                         sfut.result(timeout=min(cleanup_timeout_s, 10.0))
                     except Exception:
                         pass
+
+        # Abort IMMEDIATELY before promotion if s1 sampler shutdown failed (Astra Pass 9 H9.3)!
+        if sampler_close_errors or sampler_has_pending_work(sampler_s1):
+            raise RuntimeError(
+                "Aborting Gate 2 smoke before promotion after s1 sampler shutdown failure: "
+                + ("; ".join(sampler_close_errors) or "sampler still reports pending work")
+            )
 
         # 7. Bounded poll for exact, non-contradictory `s1-<sid>`, promote, and probe `:getDownloadEndpoint`.
         if cfg.output_model_id:
@@ -1240,7 +1260,9 @@ def execute_smoke(
             rem_td = max(0.05, teardown_deadline - time.monotonic())
             try:
                 close_sampler_synchronously(smplr, join_timeout_s=rem_td)
-            except Exception as exc:
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
                 sampler_close_errors.append(f"teardown_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}")
 
         # 2. Wait boundedly for any in-flight reservation/remote worker future AND wrapped SDK futures!
@@ -1286,7 +1308,7 @@ def execute_smoke(
                                 return
                             if svc_obj is not None:
                                 try:
-                                    svc_obj.close()
+                                    close_service_synchronously(svc_obj)
                                 except Exception:
                                     pass
 
@@ -1331,13 +1353,16 @@ def execute_smoke(
                 close_late_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
                 try:
                     _run_with_deadline(
-                        lambda s=inf_res: s.close(),
+                        lambda s=inf_res: close_service_synchronously(s),
                         max(0.05, teardown_deadline - time.monotonic()),
                         "close_late_service",
                         future_sink=close_late_sink,
                     )
                 except Exception as exc:
-                    if isinstance(exc, TimeoutError) or (close_late_sink and not close_late_sink[0][1].done()):
+                    # Only treat as pending work when the close worker is STILL running OR an HTTP pool remained open (Astra Pass 9 H9.1 & M9.2)!
+                    if isinstance(exc, ServiceCloseIncompleteError) or (
+                        close_late_sink and not close_late_sink[0][1].done()
+                    ):
                         summary["pending_work_before_delete"] = True
                     summary["service_close_error"] = (
                         f"late service close failed: {type(exc).__name__}: {redact_secrets(str(exc))}"
@@ -1354,14 +1379,13 @@ def execute_smoke(
 
         unsafe_to_delete = (not reserve_settled) or bool(summary["pending_work_before_delete"])
 
-        # LIVE reservation identity check RIGHT BEFORE teardown (Astra C1 Pass 6, Pass 7 & Pass 8 L8.1)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra C1 Pass 6, Pass 7, Pass 8 L8.1 & Pass 9 C9.1)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        has_sid_attr = service is not None and hasattr(service, "training_session_id")
-        live_service_sid = getattr(service, "training_session_id", None) if has_sid_attr else None
+        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
         expected_sid = summary.get("reserved_session_id")
         if service is not None and used_reserved_flow and (
             live_service_sname != reserved_session_name
-            or (has_sid_attr and expected_sid is not None and live_service_sid != expected_sid)
+            or (expected_sid is not None and live_service_sid != expected_sid)
         ):
             service_session_verified = False
             summary["session_identity_drift"] = True
@@ -1391,12 +1415,19 @@ def execute_smoke(
                 close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
                 try:
                     ct = _close_timeout()
-                    _run_with_deadline(lambda: service.close(), ct, "close_service", future_sink=close_svc_sink)
+                    _run_with_deadline(
+                        lambda: close_service_synchronously(service),
+                        ct,
+                        "close_service",
+                        future_sink=close_svc_sink,
+                    )
                     if summary.get("service_close_error") is None and not unsettled_service_open:
                         summary["service_closed"] = True
                 except Exception as exc:
-                    if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
+                    still_running = bool(close_svc_sink and not close_svc_sink[0][1].done())
+                    if still_running:
                         summary["deadline_exceeded"] = True
+                    if isinstance(exc, ServiceCloseIncompleteError) or still_running:
                         summary["pending_work_before_delete"] = True
                         unsafe_to_delete = True
                     summary["service_closed"] = False

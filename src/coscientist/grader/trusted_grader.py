@@ -5,7 +5,9 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -17,9 +19,12 @@ from coscientist.grader.sandbox import SandboxUnavailableError, run_sandboxed_ch
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v2_canonical_neg_source_hygiene"
-_SOURCE_SORRY_RE = re.compile(r"(?<![A-Za-z0-9_.'])(?:sorry|admit)(?![A-Za-z0-9_'])")
-_WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+warn\.sorry\s+false\b")
+_POLICY_VERSION = "v3_replay_spec_and_candidate"
+_SOURCE_SORRY_RE = re.compile(
+    r"(?<![A-Za-z0-9_.'])(?:sorry|admit|sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler)(?![A-Za-z0-9_'])"
+)
+_WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+(?:warn\.sorry|debug\.skipKernelTC)\b")
+_SPEC_META_CMD_RE = re.compile(r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC)(?![A-Za-z0-9_'])")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -38,10 +43,6 @@ def _parse_toolchain_version(lean_dir: Path) -> str:
 
 
 def _check_soundness_patched_toolchain(version_text: str) -> None:
-    """
-    Enforce Section 5.1: refuse unpatched Lean 4.34.0 or earlier toolchains/binaries.
-    Accepts Lean v4.34.1+ (e.g. v4.36.0, v4.37.1).
-    """
     m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", version_text)
     if not m:
         raise ValueError(f"Unrecognized Lean version string: {version_text!r}")
@@ -52,17 +53,40 @@ def _check_soundness_patched_toolchain(version_text: str) -> None:
         )
 
 
-def _check_source_sorry_hygiene(source: str, *, label: str) -> str | None:
+def _has_balanced_expression_delimiters(expr: str) -> bool:
     """
-    Source-level hygiene gate complementing the kernel axiom audit (closes Astra H6:
-    `example : False := by sorry` emits no constant into `.olean`, so source + warning
-    hygiene must reject it in both Spec and Candidate!).
+    Ensure `target_statement` / `witness_statement` cannot break out of the surrounding
+    `def TargetStatement : Prop := ( ... )` expression boundary via unbalanced closing delimiters
+    (defense-in-depth for Astra C4).
+    """
+    cleaned = strip_lean_comments_and_strings(expr)
+    pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+    closing = set(pairs.values())
+    stack: list[str] = []
+    for ch in cleaned:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closing:
+            if not stack or stack[-1] != ch:
+                return False
+            stack.pop()
+    return len(stack) == 0
+
+
+def _check_source_sorry_hygiene(source: str, *, label: str, is_spec: bool = False) -> str | None:
+    """
+    Source-level hygiene gate complementing kernel replay (closes Astra H6 & C4 defense-in-depth):
+    Strips comments, strings, AND char literals (so `'"'` cannot confuse the scanner),
+    and rejects `sorry`, `admit`, `sorryAx`, `warn.sorry`, `debug.skipKernelTC`, and
+    metaprogramming commands inside Spec.
     """
     cleaned = strip_lean_comments_and_strings(source)
     if _WARN_SORRY_DISABLE_RE.search(cleaned):
-        return f"{label} source hygiene violation: `set_option warn.sorry false` is disallowed."
+        return f"{label} source hygiene violation: modifying `warn.sorry` or `debug.skipKernelTC` is disallowed."
     if _SOURCE_SORRY_RE.search(cleaned):
-        return f"{label} source hygiene violation: forbidden `sorry`/`admit` token detected in source (includes anonymous `example`)."
+        return f"{label} source hygiene violation: forbidden `sorry`/`admit`/`sorryAx`/compiler-trust token detected."
+    if is_spec and _SPEC_META_CMD_RE.search(cleaned):
+        return f"{label} integrity violation: metaprogramming/command execution (`run_cmd`/`#eval`/`elab`/`debug.skipKernelTC`) is disallowed in Spec."
     return None
 
 
@@ -71,14 +95,22 @@ def _compiler_reported_sorry(stdout: str, stderr: str) -> bool:
     return "declaration uses 'sorry'" in combined
 
 
+def _is_sandbox_startup_error(returncode: int, stderr: str, sandbox_backend: str) -> bool:
+    """Detect OS sandbox launcher startup errors (e.g. bwrap/sandbox-exec failures — Astra H5)."""
+    if returncode < 0 or returncode in (126, 127):
+        return True
+    err_l = (stderr or "").lower()
+    if sandbox_backend == "linux-bwrap" and ("bwrap:" in err_l or "setting up uid map" in err_l):
+        return True
+    if sandbox_backend == "macos-seatbelt" and "sandbox-exec:" in err_l:
+        return True
+    return False
+
+
 def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> str:
     """
-    Generate the locked `Spec.lean` source compiled in an immutable read-only directory.
-    - `Spec.TargetStatement : Prop` is the exact closed proposition P.
-    - `Spec.NegatedTargetStatement : Prop := _root_.Not TargetStatement` uses `_root_.Not`
-      directly (immune to local `¬` prefix notation hijacking!) AND `coscientist-checker`
-      independently checks DISPROOF against the kernel expression `Not Spec.TargetStatement`.
-    - `Spec.WitnessStatement : Prop` (optional) is the non-vacuity satisfiability obligation.
+    Generate the locked `Spec.lean` source with explicit parenthesized expression boundaries
+    on `TargetStatement` and `WitnessStatement`, and `_root_.Not TargetStatement` for canonical negation.
     """
     lines: list[str] = [f"import {imp}" for imp in spec.imports]
     lines.append("")
@@ -86,16 +118,18 @@ def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> 
     if spec.prelude_code.strip():
         lines.append(spec.prelude_code.rstrip())
         lines.append("")
-    lines.append("def TargetStatement : Prop :=")
+    lines.append("def TargetStatement : Prop := (")
     for stmt_line in spec.target_statement.splitlines():
         lines.append(f"  {stmt_line}")
+    lines.append(")")
     lines.append("")
     lines.append("def NegatedTargetStatement : Prop := _root_.Not TargetStatement")
     if spec.witness_statement is not None:
         lines.append("")
-        lines.append("def WitnessStatement : Prop :=")
+        lines.append("def WitnessStatement : Prop := (")
         for w_line in spec.witness_statement.splitlines():
             lines.append(f"  {w_line}")
+        lines.append(")")
     lines.append("")
     lines.append(f"end {spec_module}")
     lines.append("")
@@ -103,7 +137,6 @@ def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> 
 
 
 def _acquire_lock_with_deadline(fd: int, deadline: float) -> bool:
-    """Deadline-aware non-blocking `fcntl.flock` loop (closes Astra H4)."""
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -133,7 +166,9 @@ class PreparedSpec:
 
 class TrustedGrader:
     """
-    Isolated, kernel-replaying Lean 4 Trusted Grader (Gate 1).
+    Isolated, double-kernel-replaying Lean 4 Trusted Grader (Gate 1).
+    Replays BOTH `Spec.olean` AND `Candidate.olean` from a clean trusted Mathlib/Init base
+    environment inside an OS-sandboxed `coscientist-checker` binary (closes Astra C4 completely).
     """
 
     def __init__(
@@ -166,8 +201,7 @@ class TrustedGrader:
                 f"Trusted checker binary not built at {self.checker_bin}. Run `cd lean && lake build coscientist-checker`."
             )
         self._manifest_path = self.lean_dir / "lake-manifest.json"
-        self._checker_stat: tuple[int, int] = (0, 0)
-        self._manifest_stat: tuple[int, int] = (0, 0)
+        self._checker_stat: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.checker_binary_sha256 = ""
         self.lake_manifest_sha256 = ""
         self.checker_binary_sha256, self.lake_manifest_sha256 = self._current_artifact_digests()
@@ -176,38 +210,30 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v2"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v3"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _detect_sandbox_backend(self) -> str:
-        import platform as _plat
-        import shutil as _shutil
-
-        sys_name = _plat.system()
+        sys_name = platform.system()
         if sys_name == "Darwin":
-            return "macos-seatbelt" if _shutil.which("sandbox-exec") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
+            return "macos-seatbelt" if shutil.which("sandbox-exec") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
         if sys_name == "Linux":
-            return "linux-bwrap" if _shutil.which("bwrap") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
+            return "linux-bwrap" if shutil.which("bwrap") else ("unavailable" if self.require_os_sandbox else "rlimit-only")
         return "unavailable" if self.require_os_sandbox else "rlimit-only"
 
     def _current_artifact_digests(self) -> tuple[str, str]:
-        """Recompute checker & manifest SHA-256 digests whenever file stat (mtime_ns, size) changes (Astra M4)."""
+        """
+        Detect checker drift via `(mtime_ns, ctime_ns, ino, size)` (catches equal-size + preserved-mtime
+        replacements — Astra M4) and always hash the tiny `lake-manifest.json` directly.
+        """
         cst = self.checker_bin.stat()
-        c_key = (cst.st_mtime_ns, cst.st_size)
+        c_key = (cst.st_mtime_ns, cst.st_ctime_ns, cst.st_ino, cst.st_size)
         if c_key != self._checker_stat or not self.checker_binary_sha256:
             self.checker_binary_sha256 = _sha256_file(self.checker_bin)
             self._checker_stat = c_key
 
-        if self._manifest_path.is_file():
-            mst = self._manifest_path.stat()
-            m_key = (mst.st_mtime_ns, mst.st_size)
-            if m_key != self._manifest_stat or not self.lake_manifest_sha256:
-                self.lake_manifest_sha256 = _sha256_file(self._manifest_path)
-                self._manifest_stat = m_key
-        else:
-            self.lake_manifest_sha256 = ""
-            self._manifest_stat = (0, 0)
+        self.lake_manifest_sha256 = _sha256_file(self._manifest_path) if self._manifest_path.is_file() else ""
         return self.checker_binary_sha256, self.lake_manifest_sha256
 
     def _resolve_lake_env(self) -> tuple[str, Path, str, Path]:
@@ -232,12 +258,6 @@ class TrustedGrader:
     def _expected_submission_and_kind(
         mode: ClaimMode, spec_module: str = "Spec"
     ) -> tuple[str, str, str]:
-        """
-        Return `(expected_const, submission_const, claim_kind)`.
-        For DISPROOF, `expected_const` is `Spec.TargetStatement` and `claim_kind` is
-        `"canonical_negation"`, instructing `coscientist-checker` to construct
-        `_root_.Not Spec.TargetStatement` directly inside the kernel (closes Astra C4).
-        """
         if mode == ClaimMode.PROOF:
             return f"{spec_module}.TargetStatement", "Submission.proof", "direct"
         if mode == ClaimMode.DISPROOF:
@@ -253,10 +273,6 @@ class TrustedGrader:
         spec_module: str = "Spec",
         timeout_s: float | None = None,
     ) -> PreparedSpec:
-        """
-        Compile (or retrieve from immutable process-safe cache) the locked `Spec.olean`.
-        Enforces deadline-aware locking, source zero-sorry hygiene, and safe metadata validation.
-        """
         t0 = time.monotonic()
         effective_timeout = self.spec_timeout_s if timeout_s is None else max(0.001, timeout_s)
         lock_deadline = t0 + effective_timeout
@@ -272,10 +288,35 @@ class TrustedGrader:
                 spec_olean_sha256="",
                 cache_hit=False,
                 duration_s=time.monotonic() - t0,
+                sandbox_backend=self._default_sandbox_backend,
                 error="Unreviewed Spec.prelude_code rejected under require_reviewed_prelude=True.",
             )
 
-        hygiene_err = _check_source_sorry_hygiene(spec_src, label="Locked Spec")
+        if not _has_balanced_expression_delimiters(spec.target_statement):
+            return PreparedSpec(
+                spec_dir=self.spec_cache_dir,
+                spec_olean=self.spec_cache_dir / "missing.olean",
+                spec_sha256=spec_sha,
+                spec_olean_sha256="",
+                cache_hit=False,
+                duration_s=time.monotonic() - t0,
+                sandbox_backend=self._default_sandbox_backend,
+                error="Spec integrity violation: unbalanced delimiters in target_statement.",
+            )
+
+        if spec.witness_statement is not None and not _has_balanced_expression_delimiters(spec.witness_statement):
+            return PreparedSpec(
+                spec_dir=self.spec_cache_dir,
+                spec_olean=self.spec_cache_dir / "missing.olean",
+                spec_sha256=spec_sha,
+                spec_olean_sha256="",
+                cache_hit=False,
+                duration_s=time.monotonic() - t0,
+                sandbox_backend=self._default_sandbox_backend,
+                error="Spec integrity violation: unbalanced delimiters in witness_statement.",
+            )
+
+        hygiene_err = _check_source_sorry_hygiene(spec_src, label="Locked Spec", is_spec=True)
         if hygiene_err is not None:
             return PreparedSpec(
                 spec_dir=self.spec_cache_dir,
@@ -284,6 +325,7 @@ class TrustedGrader:
                 spec_olean_sha256="",
                 cache_hit=False,
                 duration_s=time.monotonic() - t0,
+                sandbox_backend=self._default_sandbox_backend,
                 error=hygiene_err,
             )
 
@@ -328,7 +370,7 @@ class TrustedGrader:
                         spec_olean_sha256=actual_sha,
                         cache_hit=True,
                         duration_s=time.monotonic() - t0,
-                        sandbox_backend=str(meta.get("sandbox_backend", "cached")),
+                        sandbox_backend=str(meta.get("sandbox_backend", self._default_sandbox_backend)),
                     )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 return None
@@ -418,6 +460,18 @@ class TrustedGrader:
                             sandbox_backend=sb.sandbox_backend,
                             error=f"Locked Spec.lean compilation timed out after {rem_compile_s:.3f}s.",
                             timed_out=True,
+                            infrastructure_failure=True,
+                        )
+                    if _is_sandbox_startup_error(sb.returncode, sb.stderr, sb.sandbox_backend):
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=sb.sandbox_backend,
+                            error=f"Spec compiler infrastructure/sandbox failure (rc={sb.returncode}): {(sb.stderr or sb.stdout).strip()[:1000]}",
                             infrastructure_failure=True,
                         )
                     if sb.returncode != 0 or not tmp_olean.is_file():
@@ -523,18 +577,19 @@ class TrustedGrader:
                 outcome=GradeOutcome.SPEC_ERROR,
                 verified=False,
                 failure_phase="spec_compile",
+                sandbox_backend=self._default_sandbox_backend,
                 total_duration_s=time.monotonic() - t_total,
                 error="ProblemSpec has no witness_statement defined for WITNESS mode.",
             )
 
-        # Source-level zero-sorry hygiene gate BEFORE compilation (catches `example : False := by sorry` & `set_option warn.sorry false`).
-        cand_hygiene_err = _check_source_sorry_hygiene(candidate_code, label="Candidate")
+        cand_hygiene_err = _check_source_sorry_hygiene(candidate_code, label="Candidate", is_spec=False)
         if cand_hygiene_err is not None:
             return GradeResult(
                 **base_fields,
                 outcome=GradeOutcome.REJECTED,
                 verified=False,
                 failure_phase="candidate_compile",
+                sandbox_backend=self._default_sandbox_backend,
                 total_duration_s=time.monotonic() - t_total,
                 error=cand_hygiene_err,
             )
@@ -551,6 +606,7 @@ class TrustedGrader:
                 verified=False,
                 infrastructure_failure=True,
                 failure_phase="spec_compile",
+                sandbox_backend=self._default_sandbox_backend,
                 total_duration_s=time.monotonic() - t_total,
                 error="Wall-clock deadline already expired before spec preparation.",
             )
@@ -682,13 +738,13 @@ class TrustedGrader:
                     compiler_stderr=sb.stderr[-4000:] if sb.stderr else None,
                 )
 
-            if sb.returncode < 0:
+            if _is_sandbox_startup_error(sb.returncode, sb.stderr, sb.sandbox_backend):
                 return GradeResult(
                     **base_fields,
                     outcome=GradeOutcome.SANDBOX_ERROR,
                     verified=False,
                     infrastructure_failure=True,
-                    failure_phase="candidate_compile",
+                    failure_phase="sandbox" if sb.returncode > 0 else "candidate_compile",
                     sandbox_backend=sb.sandbox_backend,
                     spec_cache_hit=prepared.cache_hit,
                     spec_olean_sha256_before=spec_olean_sha_before,
@@ -696,7 +752,7 @@ class TrustedGrader:
                     spec_duration_s=prepared.duration_s,
                     compile_duration_s=sb.duration_s,
                     total_duration_s=time.monotonic() - t_total,
-                    error=f"Candidate Lean compiler terminated by signal {-sb.returncode}.",
+                    error=f"Candidate compile infrastructure/sandbox failure (rc={sb.returncode}).",
                     compiler_stderr=(sb.stderr or sb.stdout)[-4000:],
                 )
 
@@ -754,18 +810,20 @@ class TrustedGrader:
                     error="Wall-clock deadline expired before kernel verification.",
                 )
 
-            # 3. Run `coscientist-checker` itself inside a read-only, no-network OS sandbox.
+            # 3. Run `coscientist-checker` (replays BOTH Spec.olean AND Candidate.olean!) inside read-only OS sandbox.
+            # Notice LEAN_PATH passes ONLY `_base_lean_path` (immutable Mathlib/Init), NOT spec_dir or cand_dir!
             verify_timeout = _remaining(self.verify_timeout_s)
             try:
                 ver_sb = run_sandboxed_checker(
                     checker_bin=self.checker_bin,
                     lean_bin=self._lean_bin,
                     spec_module=spec_module,
+                    spec_olean=spec_olean,
                     candidate_olean=cand_olean,
                     submission_const=submission_const,
                     expected_const=expected_const,
                     claim_kind=claim_kind,
-                    trusted_lean_path=trusted_lean_path,
+                    trusted_lean_path=self._base_lean_path,
                     spec_dir=spec_dir,
                     candidate_dir=cand_dir,
                     repo_root=self.repo_root,
@@ -821,9 +879,25 @@ class TrustedGrader:
                 except json.JSONDecodeError:
                     payload = None
 
-            # Distinguish real mathematical rejection (valid JSON with ok=False) from infra faults
-            # (killed process rc < 0, crash, missing/malformed JSON) — closes Astra H5!
-            if ver_sb.returncode < 0 or payload is None:
+            # Strict schema check for positive checker verdicts (closes Astra H5: bare `{"ok": true}` is rejected!).
+            positive_schema_valid = (
+                payload is not None
+                and payload.get("ok") is True
+                and payload.get("submission_const") == submission_const
+                and payload.get("expected_const") == expected_const
+                and isinstance(payload.get("replayed_constants"), int)
+                and payload["replayed_constants"] >= 1
+                and isinstance(payload.get("spec_replayed_constants"), int)
+                and payload["spec_replayed_constants"] >= 1
+                and isinstance(payload.get("axioms"), list)
+                and isinstance(payload.get("candidate_imports"), list)
+            )
+
+            if (
+                _is_sandbox_startup_error(ver_sb.returncode, ver_sb.stderr, ver_sb.sandbox_backend)
+                or payload is None
+                or (payload.get("ok") is True and not positive_schema_valid)
+            ):
                 return GradeResult(
                     **base_fields,
                     outcome=GradeOutcome.SANDBOX_ERROR,
@@ -840,13 +914,14 @@ class TrustedGrader:
                     verify_duration_s=ver_sb.duration_s,
                     total_duration_s=time.monotonic() - t_total,
                     error=(
-                        f"Trusted checker infrastructure failure (rc={ver_sb.returncode}, "
+                        f"Trusted checker infrastructure/protocol failure (rc={ver_sb.returncode}, "
                         f"valid_json={payload is not None}): {(ver_sb.stderr or ver_sb.stdout).strip()[:1000]}"
                     ),
                     compiler_stderr=ver_sb.stderr[-2000:] if ver_sb.stderr else None,
                 )
 
-            if ver_sb.returncode == 0 and payload.get("ok") is True:
+            if ver_sb.returncode == 0 and positive_schema_valid:
+                assert payload is not None
                 if mode == ClaimMode.PROOF:
                     ok_outcome = GradeOutcome.PROVED
                 elif mode == ClaimMode.DISPROOF:
@@ -862,15 +937,16 @@ class TrustedGrader:
                     spec_olean_sha256_before=spec_olean_sha_before,
                     spec_olean_sha256_after=spec_olean_sha_after,
                     candidate_olean_sha256=cand_olean_sha,
-                    axioms=tuple(payload.get("axioms", [])),
-                    replayed_constants=int(payload.get("replayed_constants", 0)),
-                    candidate_imports=tuple(payload.get("candidate_imports", [])),
+                    axioms=tuple(payload["axioms"]),
+                    replayed_constants=int(payload["replayed_constants"]),
+                    candidate_imports=tuple(payload["candidate_imports"]),
                     spec_duration_s=prepared.duration_s,
                     compile_duration_s=sb.duration_s,
                     verify_duration_s=ver_sb.duration_s,
                     total_duration_s=time.monotonic() - t_total,
                 )
 
+            assert payload is not None
             err_msg = payload.get("error") or f"coscientist-checker rejected candidate (rc={ver_sb.returncode})."
             return GradeResult(
                 **base_fields,

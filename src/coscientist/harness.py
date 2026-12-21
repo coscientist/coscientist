@@ -15,6 +15,7 @@ from coscientist.contract import (
     EpistemicDecision,
     EpistemicStatus,
     TerminationReason,
+    TurnTrace,
     detect_premature_surrender,
 )
 from coscientist.grader.models import ClaimMode, GradeOutcome, ProblemSpec
@@ -55,6 +56,8 @@ class ModelTurnOutput:
     completion_token_ids: list[int] | None = None
     completion_logprobs: list[float] | None = None
     routing_references: dict | None = None
+    termination_clean: bool = True
+    termination_raw: str | None = None
 
 
 class SolverModel(Protocol):
@@ -99,10 +102,11 @@ class ExternalProofMemory:
 
 
 _LEAN_BLOCK_RE = re.compile(r"```lean4?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-# Allow leading attributes (`@[simp]`, `@[aesop ...]`) and modifiers before `theorem`/`lemma` (Astra M5).
+# Allow attributes, modifiers, `_root_.Submission.`, and French-guillemet names `«proof»`/`«disproof»` (Astra M5).
 _DECL_PREFIX = r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma)\s+"
-_PROOF_DECL_RE = re.compile(_DECL_PREFIX + r"(?:Submission\.)?proof\b", re.MULTILINE)
-_DISPROOF_DECL_RE = re.compile(_DECL_PREFIX + r"(?:Submission\.)?disproof\b", re.MULTILINE)
+_NS_PREFIX = r"(?:(?:_root_\.)?(?:Submission|«Submission»)\.)?"
+_PROOF_DECL_RE = re.compile(_DECL_PREFIX + _NS_PREFIX + r"(?:proof\b|«proof»)", re.MULTILINE)
+_DISPROOF_DECL_RE = re.compile(_DECL_PREFIX + _NS_PREFIX + r"(?:disproof\b|«disproof»)", re.MULTILINE)
 
 
 def classify_lean_code(code: str) -> ExtractedSubmission:
@@ -141,14 +145,15 @@ def extract_lean_submission(text: str) -> ExtractedSubmission:
 def _conservative_prompt_token_estimator(messages: list[dict[str, str]]) -> int:
     """
     Strictly conservative fallback token estimator when no exact model tokenizer is injected.
-    Overestimates Inkling 2 / BPE token counts (~2 chars/token + 32 overhead per message)
-    so token budgets are never exceeded due to prompt underestimation (Astra H11).
+    Uses UTF-8 byte length (+ 32 framing tokens per message) because byte-level BPE tokenizers
+    (including Inkling 2) emit at most 1 token per UTF-8 byte, guaranteeing non-underestimation
+    even on dense Unicode math prompts (closes Astra H11).
     """
     total = 32
     for m in messages:
         content = m.get("content", "")
         role = m.get("role", "")
-        total += 32 + max(1, (len(role) + len(content) + 1) // 2)
+        total += 32 + max(1, len(role.encode("utf-8")) + len(content.encode("utf-8")))
     return total
 
 
@@ -173,11 +178,13 @@ SYSTEM_PROMPT_PERSISTENT = (
 class OrchestrationHarness:
     """
     2x2 Causal Separation Harness (Section 4).
-    - Preserves exact compute usage (never falsifies turns_used or tokens_used).
-    - Enforces real prompt-token admission, cancellable model deadlines, and grader deadlines (Astra H11).
+    - Preserves exact compute usage and token-native `turn_traces`.
+    - Binds pre-grade immutable `checker_sha` (never self-certifies returned checker digest — Astra H10).
+    - Enforces UTF-8-safe prompt-token admission, cancellable model deadlines, and grader deadlines (Astra H11).
+    - Classifies malformed completions (`termination_clean=False`) as `MALFORMED_OUTPUT`, never surrender (Astra Gate 3).
     - Prioritizes primary proof/disproof grading BEFORE optional helper verification (Astra H12).
-    - Re-injects verified helpers on BOTH incremental feedback turns AND branch resets.
-    - Tracks infrastructure failures separately from mathematical failures (Astra H13).
+    - Classifies model timeouts AND grader infrastructure failures as `INFRASTRUCTURE_FAILURE` so
+      2x2 paired evaluations cleanly exclude faulted pairs (Astra H13).
     """
 
     def __init__(
@@ -275,6 +282,7 @@ class OrchestrationHarness:
         infra_failures = 0
 
         memory = ExternalProofMemory()
+        turn_traces: list[TurnTrace] = []
         surrender_intercepts = 0
         t_start = time.monotonic()
         deadline_s = t_start + budget.max_wall_clock_s
@@ -289,6 +297,34 @@ class OrchestrationHarness:
                 wall_clock_s=max(0.0, time.monotonic() - t_start),
                 budget_overrun=budget_overrun,
                 infrastructure_failures=infra_failures,
+            )
+
+        def _record_trace(
+            out: ModelTurnOutput,
+            *,
+            extraction_status: str,
+            claim_mode: str | None = None,
+            grade_outcome: str | None = None,
+            grade_error: str | None = None,
+            infrastructure_failure: bool = False,
+        ) -> None:
+            turn_traces.append(
+                TurnTrace(
+                    turn_index=turns_used,
+                    prompt_tokens=max(0, out.prompt_tokens),
+                    completion_tokens=max(0, out.completion_tokens),
+                    prompt_token_ids=tuple(out.prompt_token_ids) if out.prompt_token_ids is not None else None,
+                    completion_token_ids=tuple(out.completion_token_ids) if out.completion_token_ids is not None else None,
+                    completion_logprobs=tuple(out.completion_logprobs) if out.completion_logprobs is not None else None,
+                    text=out.text,
+                    termination_clean=bool(out.termination_clean),
+                    termination_raw=out.termination_raw,
+                    extraction_status=extraction_status,
+                    claim_mode=claim_mode,
+                    grade_outcome=grade_outcome,
+                    grade_error=grade_error,
+                    infrastructure_failure=infrastructure_failure,
+                )
             )
 
         messages = self._build_initial_messages(spec)
@@ -314,13 +350,14 @@ class OrchestrationHarness:
                     expected_checker_binary_sha256=checker_sha,
                     budget=budget,
                     usage=_make_usage(),
+                    turn_traces=tuple(turn_traces),
                     verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
                     exact_obstructions=tuple(memory.exact_obstructions),
                     failed_approaches=tuple(memory.failed_approaches),
                     surrender_intercepts=surrender_intercepts,
                 )
 
-            # Enforce cancellable wall-clock deadline around model.generate() (Astra H11).
+            # Enforce cancellable wall-clock deadline around model.generate() (Astra H11 & H13).
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             fut = ex.submit(
                 model.generate,
@@ -331,11 +368,26 @@ class OrchestrationHarness:
             try:
                 out = fut.result(timeout=max(0.001, rem_wall))
             except (concurrent.futures.TimeoutError, TimeoutError):
-                budget_overrun = True
+                infra_failures += 1
+                if time.monotonic() >= deadline_s:
+                    budget_overrun = True
                 memory.exact_obstructions.append(
-                    f"Turn {turns_used + 1}: model generation timed out at wall-clock ceiling ({budget.max_wall_clock_s:.3f}s)."
+                    f"Turn {turns_used + 1}: model generation timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
                 )
-                break
+                return EpistemicDecision(
+                    problem_id=spec.problem_id,
+                    status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+                    termination_reason=TerminationReason.INFRASTRUCTURE_FAILURE,
+                    expected_spec_sha256=expected_spec_sha,
+                    expected_checker_binary_sha256=checker_sha,
+                    budget=budget,
+                    usage=_make_usage(),
+                    turn_traces=tuple(turn_traces),
+                    verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
+                    exact_obstructions=tuple(memory.exact_obstructions),
+                    failed_approaches=tuple(memory.failed_approaches),
+                    surrender_intercepts=surrender_intercepts,
+                )
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
 
@@ -346,6 +398,7 @@ class OrchestrationHarness:
 
             if tokens_used > budget.max_tokens or (time.monotonic() - t_start) > budget.max_wall_clock_s:
                 budget_overrun = True
+                _record_trace(out, extraction_status="budget_overrun")
                 memory.exact_obstructions.append(
                     f"Turn {turns_used}: compute ceiling exceeded "
                     f"(tokens={tokens_used}/{budget.max_tokens}, "
@@ -353,8 +406,14 @@ class OrchestrationHarness:
                 )
                 break
 
-            # Enforce the SAME single-claim ambiguity check on BOTH fenced text AND explicit lean_code (Astra M5).
-            if out.lean_code is not None:
+            # Unclean/malformed renderer termination is ALWAYS MALFORMED_OUTPUT (never PREMATURE_SURRENDER — Astra Gate 3).
+            if not out.termination_clean:
+                extraction = ExtractedSubmission(
+                    status=ExtractionStatus.MALFORMED,
+                    reason=f"Malformed/unclean model termination ({out.termination_raw or 'unclean'}).",
+                )
+            elif out.lean_code is not None:
+                # Enforce the SAME single-claim ambiguity check on BOTH fenced text AND explicit lean_code (Astra M5).
                 extraction = classify_lean_code(out.lean_code)
                 if (
                     extraction.status == ExtractionStatus.OK
@@ -376,8 +435,9 @@ class OrchestrationHarness:
             )
 
             if not has_valid_submission:
-                is_surrender = out.stopped_voluntarily or detect_premature_surrender(
-                    out.text, has_lean_attempt=False
+                _record_trace(out, extraction_status=str(extraction.status))
+                is_surrender = bool(out.termination_clean) and (
+                    out.stopped_voluntarily or detect_premature_surrender(out.text, has_lean_attempt=False)
                 )
                 reason_detail = extraction.reason or "No valid Lean submission."
 
@@ -406,6 +466,7 @@ class OrchestrationHarness:
                         expected_checker_binary_sha256=checker_sha,
                         budget=budget,
                         usage=usage_now,
+                        turn_traces=tuple(turn_traces),
                         verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
                         exact_obstructions=tuple(memory.exact_obstructions),
                         failed_approaches=tuple(memory.failed_approaches),
@@ -439,6 +500,7 @@ class OrchestrationHarness:
 
             # Grade PRIMARY submission FIRST before optional helpers (closes Astra H12)!
             if verifications_used >= budget.max_verifications or time.monotonic() >= deadline_s:
+                _record_trace(out, extraction_status=str(extraction.status), claim_mode=str(extraction.claim_mode))
                 memory.exact_obstructions.append("Verification or wall-clock budget exhausted before grading.")
                 break
 
@@ -450,14 +512,48 @@ class OrchestrationHarness:
                 deadline_s=deadline_s,
             )
             verifications_used += 1
-            if grade.infrastructure_failure:
+
+            # Independently verify checker identity did not drift between pre-grade and result (closes Astra H10)!
+            checker_drift = bool(grade.checker_binary_sha256 != checker_sha)
+            turn_infra = bool(grade.infrastructure_failure or checker_drift)
+            if turn_infra:
                 infra_failures += 1
 
-            if (time.monotonic() - t_start) > budget.max_wall_clock_s:
+            _record_trace(
+                out,
+                extraction_status=str(extraction.status),
+                claim_mode=str(extraction.claim_mode),
+                grade_outcome=str(grade.outcome),
+                grade_error=("Checker binary digest drifted during grading." if checker_drift else grade.error),
+                infrastructure_failure=turn_infra,
+            )
+
+            if checker_drift:
+                memory.exact_obstructions.append(
+                    f"Turn {turns_used}: trusted checker binary digest drifted "
+                    f"(expected={checker_sha}, returned={grade.checker_binary_sha256})."
+                )
+                return EpistemicDecision(
+                    problem_id=spec.problem_id,
+                    status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+                    termination_reason=TerminationReason.INFRASTRUCTURE_FAILURE,
+                    expected_spec_sha256=expected_spec_sha,
+                    expected_checker_binary_sha256=checker_sha,
+                    budget=budget,
+                    usage=_make_usage(),
+                    turn_traces=tuple(turn_traces),
+                    verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
+                    exact_obstructions=tuple(memory.exact_obstructions),
+                    failed_approaches=tuple(memory.failed_approaches),
+                    surrender_intercepts=surrender_intercepts,
+                )
+
+            usage_after_grade = _make_usage()
+            if usage_after_grade.wall_clock_s > budget.max_wall_clock_s or usage_after_grade.tokens_used > budget.max_tokens:
                 budget_overrun = True
                 memory.exact_obstructions.append(
-                    f"Turn {turns_used}: wall-clock ceiling exceeded during grading "
-                    f"({time.monotonic() - t_start:.3f}s > {budget.max_wall_clock_s:.3f}s)."
+                    f"Turn {turns_used}: wall-clock or token ceiling exceeded during grading "
+                    f"(wall={usage_after_grade.wall_clock_s:.3f}s/{budget.max_wall_clock_s:.3f}s)."
                 )
                 break
 
@@ -467,10 +563,11 @@ class OrchestrationHarness:
                     status=EpistemicStatus.PROVED,
                     termination_reason=TerminationReason.PROVED,
                     expected_spec_sha256=expected_spec_sha,
-                    expected_checker_binary_sha256=grade.checker_binary_sha256,
+                    expected_checker_binary_sha256=checker_sha,
                     budget=budget,
-                    usage=_make_usage(),
+                    usage=usage_after_grade,
                     grade_result=grade,
+                    turn_traces=tuple(turn_traces),
                     verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
                     exact_obstructions=tuple(memory.exact_obstructions),
                     failed_approaches=tuple(memory.failed_approaches),
@@ -483,10 +580,11 @@ class OrchestrationHarness:
                     status=EpistemicStatus.DISPROVED,
                     termination_reason=TerminationReason.DISPROVED,
                     expected_spec_sha256=expected_spec_sha,
-                    expected_checker_binary_sha256=grade.checker_binary_sha256,
+                    expected_checker_binary_sha256=checker_sha,
                     budget=budget,
-                    usage=_make_usage(),
+                    usage=usage_after_grade,
                     grade_result=grade,
+                    turn_traces=tuple(turn_traces),
                     verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
                     exact_obstructions=tuple(memory.exact_obstructions),
                     failed_approaches=tuple(memory.failed_approaches),
@@ -540,6 +638,7 @@ class OrchestrationHarness:
                     expected_checker_binary_sha256=checker_sha,
                     budget=budget,
                     usage=usage_now,
+                    turn_traces=tuple(turn_traces),
                     verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
                     exact_obstructions=tuple(memory.exact_obstructions),
                     failed_approaches=tuple(memory.failed_approaches),
@@ -570,7 +669,7 @@ class OrchestrationHarness:
         final_usage = _make_usage()
         final_reason = (
             TerminationReason.INFRASTRUCTURE_FAILURE
-            if (infra_failures > 0 and not final_usage.is_exhausted(budget))
+            if infra_failures > 0
             else TerminationReason.BUDGET_EXHAUSTED
         )
         return EpistemicDecision(
@@ -581,6 +680,7 @@ class OrchestrationHarness:
             expected_checker_binary_sha256=checker_sha,
             budget=budget,
             usage=final_usage,
+            turn_traces=tuple(turn_traces),
             verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
             exact_obstructions=tuple(memory.exact_obstructions),
             failed_approaches=tuple(memory.failed_approaches),
@@ -690,7 +790,11 @@ def run_2x2_factorial(
                 infra_counts[key] += dec.usage.infrastructure_failures
 
         # Exclude any pair where an infrastructure fault invalidated a cell (Astra H13).
-        if any(dec.usage.infrastructure_failures > 0 for dec in (da, db, dc, dd)):
+        if any(
+            dec.usage.infrastructure_failures > 0
+            or dec.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
+            for dec in (da, db, dc, dd)
+        ):
             invalid_pairs += 1
             continue
 

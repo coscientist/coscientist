@@ -9,6 +9,11 @@ from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ZERO_SHA256 = "0" * 64
+
+
+def _is_valid_nonzero_sha256(val: str | None) -> bool:
+    return bool(val and _SHA256_RE.fullmatch(val) and val != _ZERO_SHA256)
 
 
 class EpistemicStatus(StrEnum):
@@ -63,6 +68,30 @@ class BudgetUsage(BaseModel):
         )
 
 
+class TurnTrace(BaseModel):
+    """
+    Immutable per-turn trajectory record preserving token-native IDs, logprobs,
+    clean/malformed termination status, and grading outcome for Gate 4/5 curation (closes Astra Gate 3).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    turn_index: int = Field(..., ge=1)
+    prompt_tokens: int = Field(..., ge=0)
+    completion_tokens: int = Field(..., ge=0)
+    prompt_token_ids: tuple[int, ...] | None = None
+    completion_token_ids: tuple[int, ...] | None = None
+    completion_logprobs: tuple[float, ...] | None = None
+    text: str = ""
+    termination_clean: bool = True
+    termination_raw: str | None = None
+    extraction_status: str = ""
+    claim_mode: str | None = None
+    grade_outcome: str | None = None
+    grade_error: str | None = None
+    infrastructure_failure: bool = False
+
+
 class RepairProposal(BaseModel):
     """
     Decoupled Conjecture Repair (Section 3):
@@ -80,9 +109,9 @@ class RepairProposal(BaseModel):
 class EpistemicDecision(BaseModel):
     """
     Immutable, strictly evidence-bound verdict enforcing the three-way epistemic contract (Section 3).
-    Closes Astra H10: requires valid 64-hex digests, independently supplied expected_spec_sha256
+    Closes Astra H10: requires non-zero 64-hex digests, independently supplied expected_spec_sha256
     and expected_checker_binary_sha256, consistent termination_reason, zero infrastructure_failure,
-    and positive usage on PROVED/DISPROVED.
+    zero budget overrun / within-budget usage, and positive usage on PROVED/DISPROVED.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -96,6 +125,7 @@ class EpistemicDecision(BaseModel):
     budget: ComputeBudget
     usage: BudgetUsage
     grade_result: GradeResult | None = None
+    turn_traces: tuple[TurnTrace, ...] = Field(default_factory=tuple)
     verified_helper_lemmas: tuple[str, ...] = Field(default_factory=tuple)
     exact_obstructions: tuple[str, ...] = Field(default_factory=tuple)
     failed_approaches: tuple[str, ...] = Field(default_factory=tuple)
@@ -116,11 +146,11 @@ class EpistemicDecision(BaseModel):
                     f"Evidence binding violation: GradeResult.problem_id ({self.grade_result.problem_id!r}) "
                     f"!= EpistemicDecision.problem_id ({self.problem_id!r})."
                 )
-            if not self.expected_spec_sha256 or not _SHA256_RE.fullmatch(self.expected_spec_sha256):
-                raise ValueError("Evidence binding violation: PROVED/DISPROVED requires valid 64-hex expected_spec_sha256.")
-            if not self.expected_checker_binary_sha256 or not _SHA256_RE.fullmatch(self.expected_checker_binary_sha256):
+            if not _is_valid_nonzero_sha256(self.expected_spec_sha256):
+                raise ValueError("Evidence binding violation: PROVED/DISPROVED requires non-zero 64-hex expected_spec_sha256.")
+            if not _is_valid_nonzero_sha256(self.expected_checker_binary_sha256):
                 raise ValueError(
-                    "Evidence binding violation: PROVED/DISPROVED requires valid 64-hex expected_checker_binary_sha256."
+                    "Evidence binding violation: PROVED/DISPROVED requires non-zero 64-hex expected_checker_binary_sha256."
                 )
             if self.grade_result.spec_sha256 != self.expected_spec_sha256:
                 raise ValueError(
@@ -132,10 +162,24 @@ class EpistemicDecision(BaseModel):
                     f"Evidence binding violation: GradeResult.checker_binary_sha256 "
                     f"({self.grade_result.checker_binary_sha256!r}) != expected_checker_binary_sha256."
                 )
-            if not _SHA256_RE.fullmatch(self.grade_result.candidate_sha256):
-                raise ValueError("Evidence binding violation: candidate_sha256 must be a valid 64-hex digest.")
+            if not _is_valid_nonzero_sha256(self.grade_result.candidate_sha256):
+                raise ValueError("Evidence binding violation: candidate_sha256 must be a valid non-zero 64-hex digest.")
             if self.usage.turns_used < 1 or self.usage.verifications_used < 1:
                 raise ValueError("Evidence binding violation: PROVED/DISPROVED requires turns_used >= 1 and verifications_used >= 1.")
+            if (
+                self.usage.budget_overrun
+                or self.usage.tokens_used > self.budget.max_tokens
+                or self.usage.verifications_used > self.budget.max_verifications
+                or self.usage.turns_used > self.budget.max_turns
+                or self.usage.wall_clock_s > self.budget.max_wall_clock_s
+            ):
+                raise ValueError(
+                    "Evidence binding violation: PROVED/DISPROVED cannot certify over-budget usage "
+                    f"(overrun={self.usage.budget_overrun}, tokens={self.usage.tokens_used}/{self.budget.max_tokens}, "
+                    f"verifications={self.usage.verifications_used}/{self.budget.max_verifications}, "
+                    f"turns={self.usage.turns_used}/{self.budget.max_turns}, "
+                    f"wall={self.usage.wall_clock_s:.3f}/{self.budget.max_wall_clock_s:.3f})."
+                )
 
             if self.status == EpistemicStatus.PROVED:
                 if self.termination_reason != TerminationReason.PROVED:

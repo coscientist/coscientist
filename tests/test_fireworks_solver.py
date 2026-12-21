@@ -84,3 +84,107 @@ def test_guarded_free_session_solver_enforces_liveness_and_preserves_tokens() ->
 
     solver.close()
     assert calls[-1] == "close"
+
+
+def test_pass3_solver_deadline_before_sampler_single_result_malformed_and_bearer_redaction() -> None:
+    """Astra Pass 3 H1, H11, M2, and Gate 3 malformed-termination regressions on solver & guard."""
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    calls: list[str] = []
+
+    # (a) Guard redacts synthetic Bearer credential on probe exception (Astra M2)
+    def _secret_probe() -> bool:
+        raise RuntimeError("HTTP 401 Authorization: Bearer SUPER_SECRET_TOKEN_XYZ")
+
+    g_sec = FreeSessionGuard(
+        config=cfg,
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-sec",
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=_secret_probe,
+    )
+    b0_sec = g_sec.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+    with pytest.raises(BillingGuardError) as exc_info:
+        g_sec.assert_free_sampling_allowed(b0_sec)
+    assert "SUPER_SECRET_TOKEN_XYZ" not in str(exc_info.value)
+
+    # (b) Expired deadline_s MUST fail BEFORE create_sampling_client() (Astra H11)
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-dl",
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    result_calls = {"n": 0}
+    mode = {"raise_te": False, "malformed": False}
+
+    class _FakeFut:
+        def result(self, timeout=None):
+            result_calls["n"] += 1
+            if mode["raise_te"]:
+                mode["raise_te"] = False
+                raise TypeError("internal future type error")
+            seq = SimpleNamespace(tokens=[101, 102], logprobs=[-0.1, -0.2])
+            return SimpleNamespace(sequences=[seq])
+
+    class _FakeSampler:
+        def sample(self, **kwargs):
+            calls.append("sample")
+            return _FakeFut()
+
+        def close(self):
+            calls.append("close")
+
+    class _FakeService:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            calls.append("create_sampler")
+            return _FakeSampler()
+
+    class _FakeRenderer:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            term = SimpleNamespace(is_clean=not mode["malformed"])
+            return ({"content": "I give up"}, term)
+
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_FakeService(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_FakeRenderer(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+
+    with pytest.raises(TimeoutError):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=32, deadline_s=time.monotonic() - 1.0)
+    assert "create_sampler" not in calls
+
+    # (c) Internal TypeError in fut.result(timeout=...) is NEVER called twice (Astra H1)
+    mode["raise_te"] = True
+    with pytest.raises(TypeError, match="internal future type error"):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=32)
+    assert result_calls["n"] == 1
+
+    # (d) Malformed termination propagates `termination_clean=False` (Astra Gate 3)
+    mode["malformed"] = True
+    out = solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=32)
+    assert out.termination_clean is False
+
+    # (e) Closed solver refuses subsequent generate() BEFORE calling sample()
+    solver.close()
+    prev_samples = calls.count("sample")
+    with pytest.raises(BillingGuardError, match="closed"):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=32)
+    assert calls.count("sample") == prev_samples

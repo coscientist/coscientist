@@ -304,3 +304,163 @@ def test_m3_guard_rejects_bare_session_prefix_and_disallows_prepopulated_sets() 
     with pytest.raises(BillingGuardError, match="mismatch"):
         guard.register_sampler_checkpoint("s1", "sunghyuncho/run-0123456789abcdef0123456789abcdef/s1")
     assert validate_checkpoint_name("d1") == "d1"
+
+    # Astra Pass 3 M3: reject uppercase, underscores, trailing hyphens, and >63-char session IDs!
+    for bad_sname in (
+        "accounts/sunghyuncho/trainingSessions/ts-A_B",
+        "accounts/sunghyuncho/trainingSessions/ts-x-",
+        f"accounts/sunghyuncho/trainingSessions/ts-{'a' * 61}",
+    ):
+        with pytest.raises(BillingGuardError, match="Invalid training_session_name"):
+            FreeSessionGuard(
+                config=cfg,
+                training_session_name=bad_sname,
+                run_id="run-0123456789abcdef0123456789abcdef",
+                client_session_id="1234abcd",
+                session_active_probe=lambda: True,
+            )
+
+
+def test_pass3_h8_h10_h11_h13_m5_and_turn_traces_malformed_handling(tmp_path: Path) -> None:
+    """Astra Pass 3 regressions across quarantine, contract, harness, and factorial evaluation."""
+    from unittest.mock import patch
+    from coscientist.harness import _conservative_prompt_token_estimator, classify_lean_code
+
+    # H8: `∀ g : ℝ → ℝ`, `∀ (g : ℝ → ℝ)`, and `∀g : ℝ → ℝ` produce identical fingerprints!
+    fp1 = statement_fingerprint("∀ g : ℝ → ℝ, Continuous g → DifferentiableAt ℝ g 0")
+    fp2 = statement_fingerprint("∀ (g : ℝ → ℝ), Continuous g → DifferentiableAt ℝ g 0")
+    fp3 = statement_fingerprint("∀g : ℝ → ℝ, Continuous g → DifferentiableAt ℝ g 0")
+    assert fp1 == fp2 == fp3
+
+    # M5: `_root_.Submission.disproof` and `Submission.«disproof»` beside proof detected as AMBIGUOUS!
+    for dual in (
+        "import Spec\ntheorem Submission.proof : True := trivial\ntheorem _root_.Submission.disproof : False := by sorry",
+        "import Spec\ntheorem Submission.proof : True := trivial\ntheorem Submission.«disproof» : False := by sorry",
+    ):
+        ex = classify_lean_code(dual)
+        assert ex.status == ExtractionStatus.AMBIGUOUS
+
+    # H11: UTF-8 byte-based fallback token estimator never underestimates dense Unicode prompts!
+    unicode_text = "∀ ε δ : ℝ, 0 < ε → ∃ N : ℕ, ∑ k ∈ Finset.range N, (1 : ℝ) / (k + 1) ≤ ε " * 40
+    est = _conservative_prompt_token_estimator([{"role": "user", "content": unicode_text}])
+    assert est >= len(unicode_text.encode("utf-8"))
+
+    # H10: Contract rejects all-zero candidate digest AND over-budget PROVED!
+    budget = ComputeBudget(max_tokens=500, max_verifications=2, max_turns=2, max_wall_clock_s=30.0)
+    good_hex = "a" * 64
+    zero_cand_grade = GradeResult(
+        problem_id="p_zero",
+        mode=ClaimMode.PROOF,
+        outcome=GradeOutcome.PROVED,
+        verified=True,
+        toolchain_version="leanprover/lean4:v4.36.0",
+        checker_binary_sha256=good_hex,
+        spec_sha256=good_hex,
+        candidate_sha256="0" * 64,
+    )
+    with pytest.raises(ValueError, match="non-zero 64-hex"):
+        EpistemicDecision(
+            problem_id="p_zero",
+            status=EpistemicStatus.PROVED,
+            termination_reason=TerminationReason.PROVED,
+            expected_spec_sha256=good_hex,
+            expected_checker_binary_sha256=good_hex,
+            budget=budget,
+            usage=BudgetUsage(tokens_used=100, verifications_used=1, turns_used=1, wall_clock_s=1.0),
+            grade_result=zero_cand_grade,
+        )
+
+    overrun_grade = zero_cand_grade.model_copy(update={"candidate_sha256": "b" * 64})
+    with pytest.raises(ValueError, match="over-budget"):
+        EpistemicDecision(
+            problem_id="p_zero",
+            status=EpistemicStatus.PROVED,
+            termination_reason=TerminationReason.PROVED,
+            expected_spec_sha256=good_hex,
+            expected_checker_binary_sha256=good_hex,
+            budget=budget,
+            usage=BudgetUsage(tokens_used=600, verifications_used=1, turns_used=1, wall_clock_s=1.0, budget_overrun=True),
+            grade_result=overrun_grade,
+        )
+
+    # H10: Harness MUST NOT self-certify checker digest drift!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "pass3_h10_cache")
+    spec = ProblemSpec(problem_id="pass3_drift", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+    good_proof = "```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n```"
+
+    class _TokenModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            return ModelTurnOutput(
+                text=good_proof,
+                prompt_tokens=10,
+                completion_tokens=10,
+                prompt_token_ids=[1, 2, 3],
+                completion_token_ids=[4, 5, 6],
+                completion_logprobs=[-0.1, -0.2, -0.3],
+            )
+
+    drifted_grade = GradeResult(
+        problem_id=spec.problem_id,
+        mode=ClaimMode.PROOF,
+        outcome=GradeOutcome.PROVED,
+        verified=True,
+        toolchain_version="leanprover/lean4:v4.36.0",
+        checker_binary_sha256="c" * 64,
+        spec_sha256="a" * 64,
+        candidate_sha256="b" * 64,
+    )
+    with patch.object(grader, "grade", return_value=drifted_grade):
+        r_drift = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY).solve(
+            spec=spec,
+            model=_TokenModel(),
+            budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+        )
+    assert r_drift.status == EpistemicStatus.UNRESOLVED_WITH_EVIDENCE
+    assert r_drift.termination_reason == TerminationReason.INFRASTRUCTURE_FAILURE
+    assert r_drift.usage.infrastructure_failures == 1
+
+    # Gate 3: Token-native turn_traces persisted AND malformed "I give up" -> MALFORMED_OUTPUT (not PREMATURE_SURRENDER)!
+    r_ok = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY).solve(
+        spec=spec,
+        model=_TokenModel(),
+        budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+    )
+    assert r_ok.status == EpistemicStatus.PROVED
+    assert len(r_ok.turn_traces) == 1
+    assert r_ok.turn_traces[0].prompt_token_ids == (1, 2, 3)
+    assert r_ok.turn_traces[0].completion_token_ids == (4, 5, 6)
+    assert r_ok.turn_traces[0].completion_logprobs == (-0.1, -0.2, -0.3)
+
+    class _MalformedSurrenderModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            return ModelTurnOutput(
+                text="I give up, this is impossible.",
+                prompt_tokens=10,
+                completion_tokens=5,
+                termination_clean=False,
+                termination_raw="MALFORMED",
+            )
+
+    r_mal = OrchestrationHarness(grader=grader, mode=HarnessMode.ORDINARY).solve(
+        spec=spec,
+        model=_MalformedSurrenderModel(),
+        budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+    )
+    assert r_mal.termination_reason == TerminationReason.MALFORMED_OUTPUT
+
+    # H13: Early provider TimeoutError AND wall-clock model timeouts cleanly exclude pairs in 2x2 factorial!
+    class _EarlyTimeoutModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            raise TimeoutError("upstream provider read timeout")
+
+    rep_to = run_2x2_factorial(
+        grader=grader,
+        specs=[spec],
+        base_model_factory=_EarlyTimeoutModel,
+        adapted_model_factory=_EarlyTimeoutModel,
+        budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+    )
+    assert rep_to.valid_pairs == 0
+    assert rep_to.invalid_pairs == 1
+    assert rep_to.mcnemar_p_d_vs_b is None
+    assert sum(rep_to.infra_failures_by_cell.values()) == 4

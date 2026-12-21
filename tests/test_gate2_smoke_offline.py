@@ -35,41 +35,65 @@ def _make_sdk_faithful_double(
     session_state: str | None = "READY",
     session_lookup_returns_none: bool = False,
     omit_session_lookup: bool = False,
+    omit_owns_method: bool = False,
+    omit_queue_logger: bool = False,
+    omit_run_lookup: bool = False,
+    session_training_tier: str | None = None,
+    session_base_model: str | None = None,
+    run_id_returned_by_lookup: str | None = None,
+    mutate_client_sid_after_b0: bool = False,
     run_tier: str = "FREE",
     fail_on_fb: bool = False,
     fail_on_create_lora: bool = False,
+    fail_from_reserved: bool = False,
+    foreign_display_name: str | None = None,
     malformed_termination: bool = False,
     empty_sample_text: bool = False,
     empty_metrics: bool = False,
     delete_fails: bool = False,
+    service_delete_fails_only: bool = False,
     close_fails: bool = False,
+    close_delay_s: float = 0.0,
     promote_returns: object = "DEFAULT",
+    contradictory_promotion_row: str | None = None,
     list_delay_s: float = 0.0,
     tokenizer_delay_s: float = 0.0,
+    reserve_delay_s: float = 0.0,
+    parse_delay_s: float = 0.0,
+    sample_submit_delay_s: float = 0.0,
+    future_raises_typeerror_once: bool = False,
     download_status: int = 403,
     download_body: dict | None = None,
     include_others1_row: bool = False,
     raise_secret_url_error: bool = False,
+    raise_amz_secret_error: bool = False,
 ):
     from fireworks.training.sdk.client import qualify_snapshot_name
 
     events: dict[str, object] = {
         "service_constructed": False,
         "lora_created": False,
+        "fb_called": False,
         "reserved_sessions": [],
         "deleted_sessions": [],
         "service_closed": False,
         "fw_closed": False,
         "call_trace": [],
+        "future_result_calls": 0,
     }
     run_id = "run-0123456789abcdef0123456789abcdef"
     client_sid = "1234abcd"
 
     class _Fut:
-        def __init__(self, val):
+        def __init__(self, val, *, raise_te: bool = False):
             self._val = val
+            self._raise_te = raise_te
 
         def result(self, timeout=None):
+            events["future_result_calls"] = int(events["future_result_calls"]) + 1
+            if self._raise_te:
+                self._raise_te = False
+                raise TypeError("internal future TypeError")
             return self._val
 
     class _FakeDatum:
@@ -89,29 +113,63 @@ def _make_sdk_faithful_double(
             self._reserved: dict[str, dict] = {}
 
         def reserve_training_session(self, session_id: str, *, display_name: str):
+            if reserve_delay_s > 0:
+                time.sleep(reserve_delay_s)
             sname = f"accounts/{account_id}/trainingSessions/{session_id}"
-            self._reserved[sname] = {"name": sname, "displayName": display_name, "state": session_state}
+            disp = foreign_display_name if foreign_display_name is not None else display_name
+            self._reserved[sname] = {"name": sname, "displayName": disp, "state": session_state}
             events["reserved_sessions"].append(sname)  # type: ignore[union-attr]
+            events["call_trace"].append("reserved")  # type: ignore[union-attr]
             return self._reserved[sname]
 
         def delete_training_session(self, name: str):
             if delete_fails:
                 raise RuntimeError("delete failed")
             events["deleted_sessions"].append(name)  # type: ignore[union-attr]
+            events["call_trace"].append("deleted")  # type: ignore[union-attr]
 
         def get_training_session(self, name: str):
             events["call_trace"].append("probe")  # type: ignore[union-attr]
             if session_lookup_returns_none:
                 return None
-            return {"name": name, "state": session_state}
+            base = dict(self._reserved.get(name) or {"name": name, "state": session_state})
+            base["name"] = name
+            base["state"] = session_state
+            if session_training_tier is not None:
+                base["trainingTier"] = session_training_tier
+            if session_base_model is not None:
+                base["baseModel"] = session_base_model
+            return base
 
         def get_training_run(self, rid: str):
-            return {"name": rid, "state": "ACTIVE", "trainingTier": run_tier}
+            ret_id = run_id_returned_by_lookup if run_id_returned_by_lookup is not None else rid
+            return {"name": ret_id, "state": "ACTIVE", "trainingTier": run_tier}
 
         def list_training_session_checkpoints(self, sname: str):
             if list_delay_s > 0:
                 time.sleep(list_delay_s)
             rows = []
+            s1_qual = qualify_snapshot_name(client_sid, "s1")
+            if contradictory_promotion_row == "wrong_name_right_cname":
+                rows.append(
+                    {
+                        "name": f"{sname}/checkpoints/{run_id}-others1",
+                        "checkpointName": f"{run_id}-{s1_qual}",
+                        "promotable": True,
+                        "createTime": "2026-12-22T00:00:01Z",
+                    }
+                )
+                return rows
+            if contradictory_promotion_row == "right_name_wrong_cname":
+                rows.append(
+                    {
+                        "name": f"{sname}/checkpoints/{run_id}-{s1_qual}",
+                        "checkpointName": f"{run_id}-others1",
+                        "promotable": True,
+                        "createTime": "2026-12-22T00:00:01Z",
+                    }
+                )
+                return rows
             if include_others1_row:
                 rows.append(
                     {
@@ -121,7 +179,6 @@ def _make_sdk_faithful_double(
                         "createTime": "2026-12-22T00:00:01Z",
                     }
                 )
-            s1_qual = qualify_snapshot_name(client_sid, "s1")
             rows.append(
                 {
                     # Real control-plane schema: NO `path` field! (Astra C3)
@@ -140,17 +197,26 @@ def _make_sdk_faithful_double(
             return {"name": f"accounts/{account_id}/models/{output_model_id}"}
 
         def close(self):
+            if close_delay_s > 0:
+                time.sleep(close_delay_s)
             if close_fails:
                 raise RuntimeError("fw close failed")
             events["fw_closed"] = True
 
     if omit_session_lookup:
         delattr(_FakeFW, "get_training_session")
+    if omit_run_lookup:
+        delattr(_FakeFW, "get_training_run")
 
     class _FakeSampler:
         def sample(self, **kwargs):
+            if sample_submit_delay_s > 0:
+                time.sleep(sample_submit_delay_s)
             events["call_trace"].append("sample")  # type: ignore[union-attr]
-            return _Fut(SimpleNamespace(sequences=[SimpleNamespace(tokens=[1, 2, 200006])]))
+            return _Fut(
+                SimpleNamespace(sequences=[SimpleNamespace(tokens=[1, 2, 200006])]),
+                raise_te=future_raises_typeerror_once,
+            )
 
         def close(self):
             pass
@@ -159,20 +225,27 @@ def _make_sdk_faithful_double(
         def __init__(self):
             self.run_id = run_id
             self.session_id = client_sid
-            self._queue_state_logger = SimpleNamespace(free_tier=(run_tier == "FREE"))
+            if not omit_queue_logger:
+                self._queue_state_logger = SimpleNamespace(free_tier=(run_tier == "FREE"))
 
         def save_weights_for_sampler(self, name: str):
-            # Real SDK behavior: appends `-<tc.session_id>` (Astra C3)!
             qualified = qualify_snapshot_name(self.session_id, name)
-            return _Fut(SimpleNamespace(path=f"{account_id}/{run_id}/{qualified}", snapshot_name=qualified))
+            res = _Fut(SimpleNamespace(path=f"{account_id}/{run_id}/{qualified}", snapshot_name=qualified))
+            if mutate_client_sid_after_b0 and name == "b0":
+                self.session_id = "deadbeef"
+            return res
 
         def save_state(self, name: str):
             return _Fut(SimpleNamespace(path=f"{account_id}/{run_id}/{name}"))
 
         def forward_backward(self, batch, loss_name):
-            # Real SDK check: every element MUST have `.model_input` (Astra C2)!
+            events["fb_called"] = True
             for d in batch:
                 _ = d.model_input
+            if raise_amz_secret_error:
+                raise RuntimeError(
+                    "S3 upload failed: https://bucket.s3.amazonaws.com/x?X-Amz-Signature=SECRET_AMZ_TOKEN_999&X-Amz-Credential=abc"
+                )
             if raise_secret_url_error:
                 raise RuntimeError("transport failed on https://storage.googleapis.com/obj?Signature=SECRET_DO_NOT_LEAK")
             if fail_on_fb:
@@ -193,6 +266,8 @@ def _make_sdk_faithful_double(
 
         @classmethod
         def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            if fail_from_reserved:
+                raise RuntimeError("ownership marker mismatch on reserved session")
             return cls(session_name=name)
 
         def _owns_serverless_run(self, rid: str) -> bool:
@@ -214,14 +289,20 @@ def _make_sdk_faithful_double(
             return _FakeSampler()
 
         def delete_training_session(self):
-            if delete_fails:
-                raise RuntimeError("delete failed")
+            if delete_fails or service_delete_fails_only:
+                raise RuntimeError("service delete failed")
             events["deleted_sessions"].append(self.training_session_name)  # type: ignore[union-attr]
+            events["call_trace"].append("deleted")  # type: ignore[union-attr]
 
         def close(self):
+            if close_delay_s > 0:
+                time.sleep(close_delay_s)
             if close_fails:
                 raise RuntimeError("service close failed")
             events["service_closed"] = True
+
+    if omit_owns_method:
+        delattr(_FakeService, "_owns_serverless_run")
 
     class _FakeRenderer:
         def build_generation_prompt(self, msgs):
@@ -231,6 +312,8 @@ def _make_sdk_faithful_double(
             return [200006]
 
         def parse_response(self, tokens):
+            if parse_delay_s > 0:
+                time.sleep(parse_delay_s)
             term = SimpleNamespace(is_clean=not malformed_termination)
             content = "" if empty_sample_text else "theorem proof : Spec.TargetStatement := rfl"
             return ({"content": content}, term)
@@ -274,8 +357,8 @@ def test_c1_c2_c3_clean_sdk_faithful_smoke_passes_with_double_probes(tmp_path: P
     assert res["evaluation"]["download_confirmed"] is True
     assert res["b0_path"].endswith("/b0-1234abcd")
     assert res["s1_path"].endswith("/s1-1234abcd")
-    # Verify exact sequence: probe -> create_sampler -> probe -> sample (BOTH b0 and s1!)
-    trace = events["call_trace"]
+    # Verify exact sequence: reserved -> probe -> create_sampler -> probe -> sample (BOTH b0 and s1!)
+    trace = [t for t in events["call_trace"] if t != "reserved" and t != "deleted"]
     assert trace[:8] == ["probe", "create_sampler", "probe", "sample", "probe", "create_sampler", "probe", "sample"]
     assert any("s1-1234abcd" in str(t) and "others1" not in str(t) for t in trace)
     run_dir = Path(res["run_dir"])
@@ -292,16 +375,143 @@ def test_c1_c2_c3_clean_sdk_faithful_smoke_passes_with_double_probes(tmp_path: P
         {"session_state": "TRAINING_SESSION_STATE_UNSPECIFIED"},
         {"session_state": "EXPIRED"},
         {"omit_session_lookup": True},
+        {"omit_owns_method": True},
+        {"omit_queue_logger": True},
         {"run_tier": "PAID"},
+        {"omit_run_lookup": True, "session_training_tier": "PAID"},
+        {"omit_run_lookup": True, "session_base_model": "accounts/fireworks/models/unrelated"},
+        {"run_id_returned_by_lookup": "run-ffffffffffffffffffffffffffffffff"},
+        {"mutate_client_sid_after_b0": True},
     ],
 )
 def test_c1_fail_closed_when_session_missing_unspecified_or_paid(tmp_path: Path, kwargs: dict) -> None:
-    """Astra CRITICAL C1: missing (None), empty, unspecified, expired, or non-FREE run MUST block sampling!"""
+    """Astra CRITICAL C1 (Pass 2 & Pass 3): missing evidence, wrong run ID, paid tier, or sid drift MUST block sampling!"""
     cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
     sdk, events = _make_sdk_faithful_double(**kwargs)
     res = gate2_free_smoke.execute_smoke(cfg, tmp_path, "Approved", sdk_factory=sdk)
     assert res["evaluation"]["gate_passed"] is False
     assert "sample" not in events["call_trace"]
+
+
+@pytest.mark.parametrize("mode", ["wrong_name_right_cname", "right_name_wrong_cname"])
+def test_pass3_c3_contradictory_promotion_row_rejected(tmp_path: Path, mode: str) -> None:
+    """Astra CRITICAL C3 Pass 3: contradictory `name` vs `checkpointName` MUST NOT promote wrong checkpoint!"""
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+    sdk, events = _make_sdk_faithful_double(contradictory_promotion_row=mode)
+    res = gate2_free_smoke.execute_smoke(cfg, tmp_path, "Approved", sdk_factory=sdk)
+    assert res["evaluation"]["gate_passed"] is False
+    assert not any(str(t).startswith("promote:") for t in events["call_trace"])
+
+
+def test_pass3_h1_no_double_result_and_parser_sampler_close_deadlines(tmp_path: Path) -> None:
+    """Astra HIGH H1 Pass 3: internal TypeError called ONCE; delayed parser/sampler/close bounded by deadline."""
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) Internal TypeError in future.result() must NOT invoke `.result()` twice!
+    sdk_te, ev_te = _make_sdk_faithful_double(future_raises_typeerror_once=True)
+    r_te = gate2_free_smoke.execute_smoke(cfg, tmp_path / "te", "Approved", sdk_factory=sdk_te)
+    assert r_te["evaluation"]["gate_passed"] is False
+    assert "TypeError" in (r_te["error"] or "")
+    # Exactly 2 future calls total: save_b0 (1) + sample_b0 (1, failed once, NEVER retried!)
+    assert ev_te["future_result_calls"] == 2
+
+    # (b) Delayed parse_response prevents forward_backward from starting after expiry!
+    sdk_parse, ev_parse = _make_sdk_faithful_double(parse_delay_s=0.08)
+    r_parse = gate2_free_smoke.execute_smoke(cfg, tmp_path / "parse", "Approved", run_timeout_s=0.04, sdk_factory=sdk_parse)
+    assert ev_parse["fb_called"] is False
+    assert r_parse["deadline_exceeded"] is True
+    assert r_parse["evaluation"]["gate_passed"] is False
+
+    # (c) Blocking sampler.sample() submission bounded by deadline!
+    sdk_sub, _ = _make_sdk_faithful_double(sample_submit_delay_s=0.25)
+    t0 = time.monotonic()
+    r_sub = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "sub", "Approved", run_timeout_s=0.06, cleanup_timeout_s=0.1, sdk_factory=sdk_sub
+    )
+    assert r_sub["deadline_exceeded"] is True
+    assert r_sub["evaluation"]["gate_passed"] is False
+    assert time.monotonic() - t0 < 0.45
+
+    # (d) Delayed close exceeding run_timeout_s must fail gate!
+    sdk_close, _ = _make_sdk_faithful_double(close_delay_s=0.08)
+    r_close = gate2_free_smoke.execute_smoke(cfg, tmp_path / "close", "Approved", run_timeout_s=0.04, sdk_factory=sdk_close)
+    assert r_close["evaluation"]["gate_passed"] is False
+    assert r_close["deadline_exceeded"] is True
+
+
+def test_pass3_h2_reservation_race_ownership_fallback_and_mandatory_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra HIGH H2 Pass 3: no deleted->reserved race, ownership-checked delete, REST fallback, mandatory journal/summary."""
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) Delayed reservation MUST settle `reserved` BEFORE `deleted` (never `deleted -> reserved`)!
+    sdk_race, ev_race = _make_sdk_faithful_double(reserve_delay_s=0.08)
+    r_race = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "race", "Approved", run_timeout_s=0.03, cleanup_timeout_s=2.0, sdk_factory=sdk_race
+    )
+    assert r_race["evaluation"]["gate_passed"] is False
+    trace = [t for t in ev_race["call_trace"] if t in ("reserved", "deleted")]
+    assert trace == ["reserved", "deleted"], f"Unexpected reservation cleanup order: {trace}"
+
+    # (b) Failed from_reserved with mismatched foreign displayName MUST NOT delete foreign session!
+    sdk_foreign, ev_foreign = _make_sdk_faithful_double(
+        fail_from_reserved=True, foreign_display_name="somebody-elses-session"
+    )
+    r_foreign = gate2_free_smoke.execute_smoke(cfg, tmp_path / "foreign", "Approved", sdk_factory=sdk_foreign)
+    assert ev_foreign["deleted_sessions"] == []
+    assert r_foreign["session_deleted"] is False
+    assert r_foreign["evaluation"]["gate_passed"] is False
+
+    # (c) service.delete_training_session() failure triggers REST fallback!
+    sdk_fb, ev_fb = _make_sdk_faithful_double(service_delete_fails_only=True)
+    r_fb = gate2_free_smoke.execute_smoke(cfg, tmp_path / "fallback", "Approved", sdk_factory=sdk_fb)
+    assert r_fb["session_deleted"] is True
+    assert r_fb["session_delete_fallback_used"] is True
+    assert len(ev_fb["deleted_sessions"]) == 1
+
+    # (d) Pre-reservation journal failure aborts BEFORE reserving remote session!
+    sdk_jfail, ev_jfail = _make_sdk_faithful_double()
+    def _boom_journal(*a, **kw):
+        raise OSError("disk full")
+    monkeypatch.setattr(gate2_free_smoke, "_write_journal_record", _boom_journal)
+    r_jfail = gate2_free_smoke.execute_smoke(cfg, tmp_path / "jfail", "Approved", sdk_factory=sdk_jfail)
+    assert ev_jfail["reserved_sessions"] == []
+    assert r_jfail["evaluation"]["gate_passed"] is False
+    assert "persistence" in r_jfail["evaluation"]["hard_failures"]
+    monkeypatch.undo()
+
+    # (e) Final summary.json write failure flips gate_passed to False!
+    sdk_sfail, _ = _make_sdk_faithful_double()
+    orig_write = gate2_free_smoke._atomic_write_json
+    def _fail_summary(path: Path, payload: dict):
+        if path.name == "summary.json":
+            raise OSError("readonly summary")
+        return orig_write(path, payload)
+    monkeypatch.setattr(gate2_free_smoke, "_atomic_write_json", _fail_summary)
+    r_sfail = gate2_free_smoke.execute_smoke(cfg, tmp_path / "sfail", "Approved", sdk_factory=sdk_sfail)
+    assert r_sfail["summary_write_error"] is not None
+    assert r_sfail["evaluation"]["gate_passed"] is False
+    assert "persistence" in r_sfail["evaluation"]["hard_failures"]
+
+
+def test_pass3_m1_m2_whitespace_url_and_amz_signature_redaction(tmp_path: Path) -> None:
+    """Astra M1 & M2 Pass 3: 'https://     ' rejected; X-Amz-Signature redacted in summary & journal."""
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+    sdk_ws, _ = _make_sdk_faithful_double(
+        download_status=200,
+        download_body={"filenameToSignedUrls": {"adapter.safetensors": "https://     "}},
+    )
+    r_ws = gate2_free_smoke.execute_smoke(cfg, tmp_path / "ws_url", "Approved", sdk_factory=sdk_ws)
+    assert r_ws["download_probe"]["self_serve_download_enabled"] is False
+    assert r_ws["evaluation"]["download_confirmed"] is False
+    assert r_ws["evaluation"]["gate_passed"] is False
+
+    sdk_amz, _ = _make_sdk_faithful_double(raise_amz_secret_error=True)
+    r_amz = gate2_free_smoke.execute_smoke(cfg, tmp_path / "amz_err", "Approved", sdk_factory=sdk_amz)
+    run_dir = Path(r_amz["run_dir"])
+    assert "SECRET_AMZ_TOKEN_999" not in (run_dir / "summary.json").read_text(encoding="utf-8")
+    assert "SECRET_AMZ_TOKEN_999" not in (run_dir / "events.jsonl").read_text(encoding="utf-8")
 
 
 def test_h1_deadline_blocks_lora_creation_and_promotion(tmp_path: Path) -> None:

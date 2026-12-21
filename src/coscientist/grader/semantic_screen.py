@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from coscientist.grader.models import ClaimMode, GradeOutcome, JunkValueFinding, JunkValueReport, ProblemSpec
 
@@ -11,12 +11,17 @@ if TYPE_CHECKING:
     from coscientist.grader.trusted_grader import TrustedGrader
 
 
+_FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
+    r"\b(?:notation|infix|infixl|infixr|prefix|postfix|macro|syntax|elab|run_cmd)\b"
+)
+
+
 class StructuredAnalysisProblem(BaseModel):
     """
     Structured representation for synthetic or mutated statements so that the non-vacuity
-    `witness_statement` (`∃ binders, hyps`) is mechanically derived from the EXACT SAME
-    hypotheses used to generate `target_statement` (`∀ binders, hyps → conclusion`).
-    Eliminates disconnected `WitnessStatement := True` bypasses (Astra H9).
+    `witness_statement` is mechanically derived from the EXACT SAME hypotheses as
+    `target_statement`, using `_root_.And` (immune to infix `∧` hijacking — Astra H9)
+    and forbidding notation/macro overrides in synthetic preludes.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -29,12 +34,24 @@ class StructuredAnalysisProblem(BaseModel):
     conclusion: str = Field(..., min_length=1, description="Conclusion Prop expression.")
     source: str = "synthetic"
 
+    @field_validator("prelude_code")
+    @classmethod
+    def _reject_notation_override_in_synthetic_prelude(cls, v: str) -> str:
+        if v.strip() and _FORBIDDEN_SYNTH_PRELUDE_RE.search(strip_lean_comments_and_strings(v)):
+            raise ValueError(
+                "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/elab."
+            )
+        return v
+
     def to_problem_spec(self) -> ProblemSpec:
         binder_str = " ".join(self.binders)
         hyp_implication = " → ".join(f"({h})" for h in self.hypotheses)
-        hyp_conjunction = " ∧ ".join(f"({h})" for h in self.hypotheses)
+        # Right-nested `_root_.And` is structurally immune to `local infixr " ∧ "` overrides (Astra H9)!
+        conj = f"({self.hypotheses[-1]})"
+        for h in reversed(self.hypotheses[:-1]):
+            conj = f"(_root_.And ({h}) {conj})"
         target_statement = f"∀ {binder_str}, {hyp_implication} → ({self.conclusion})"
-        witness_statement = f"∃ {binder_str}, {hyp_conjunction}"
+        witness_statement = f"∃ {binder_str}, {conj}"
         return ProblemSpec(
             problem_id=self.problem_id,
             imports=self.imports,
@@ -48,8 +65,10 @@ class StructuredAnalysisProblem(BaseModel):
 
 def strip_lean_comments_and_strings(src: str) -> str:
     """
-    Strip `--` line comments, nested `/- ... -/` block comments, and double-quoted string
-    literals, replacing comments with single spaces so adjacent tokens never merge (Astra M5/M6).
+    Strip `--` line comments, nested `/- ... -/` block comments, double-quoted string
+    literals, AND Lean single-quoted character literals (`'"'`, `'\''`, `'a'`) —
+    replacing stripped spans with spaces so adjacent tokens never merge and `'"'` never
+    breaks string tracking (closes Astra H6, M5, M6).
     """
     out: list[str] = []
     i = 0
@@ -58,6 +77,16 @@ def strip_lean_comments_and_strings(src: str) -> str:
     in_string = False
     while i < n:
         if depth == 0 and not in_string:
+            # Lean char literal: `'\\.'` or `'[^'\\]'` when NOT preceded by identifier char (e.g. `x'` prime!)
+            if src[i] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'")):
+                if i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
+                    out.append(" ")
+                    i += 4
+                    continue
+                if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
+                    out.append(" ")
+                    i += 3
+                    continue
             if src[i] == '"':
                 in_string = True
                 out.append(" ")
@@ -104,19 +133,38 @@ def _strip_lean_comments(src: str) -> str:
     return strip_lean_comments_and_strings(src)
 
 
-# Hard unconditional trap patterns (using DOTALL and matching arbitrary nested parens around 0
-# while NOT falsely triggering on `(0 + 1)` — closes Astra M6!).
+def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
+    """
+    Precise literal-zero division/inverse detector (closes Astra M6):
+    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `y / ((0 : ℝ)) = 0`, `0⁻¹`, `(0 : ℝ)⁻¹`.
+    - Does NOT falsely flag `x / (0 + 1)` or `10⁻¹` or `x / 0.5`.
+    """
+    # 1. Literal 0⁻¹ (must not be preceded by digit/dot like `10⁻¹` or `0.0⁻¹`? Wait 0.0 is zero, 10 is not!)
+    inv_re = re.compile(r"(?<![0-9A-Za-z_.])(\(*)\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*(\)*)\s*⁻¹")
+    for m in inv_re.finditer(cleaned):
+        if len(m.group(1)) == len(m.group(2)):
+            return True, cleaned[: m.start()].count("\n") + 1
+
+    # 2. Division `/` followed by literal zero (bare or evenly parenthesized), not decimal `0.5` or `(0 + 1)`.
+    div_re = re.compile(r"(?<!/)/(?![/*])\s*(\(*)\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*(\)*)")
+    for m in div_re.finditer(cleaned):
+        open_p, close_p = m.group(1), m.group(2)
+        after = cleaned[m.end() :]
+        # Reject decimal like `0.5`
+        if after.startswith(".") and len(after) > 1 and after[1].isdigit():
+            continue
+        # If there are unclosed parens (e.g. `/ (0 + 1)`), open_p > close_p -> NOT a literal zero denominator!
+        if len(open_p) > len(close_p):
+            continue
+        # Extra closing parens (e.g. `(x / 0) = 0` where open_p="" and close_p=")") ARE literal zero!
+        # Bare `/ 0 + 1` (open_p="" and close_p="") IS `(x / 0) + 1` in Lean operator precedence!
+        if after and re.match(r"^[0-9A-Za-z_]", after):
+            continue
+        return True, cleaned[: m.start()].count("\n") + 1
+    return False, 0
+
+
 _UNCONDITIONAL_TRAPS: list[tuple[str, str, re.Pattern[str], str, str]] = [
-    (
-        "MATHLIB_LITERAL_DIV_ZERO",
-        "literal division by zero (`/ 0`, `/ ((0 : ℝ))`, or `0⁻¹`)",
-        re.compile(
-            r"/\s*\(*\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*\)*(?=(?:\s|[),;=<>+\-*/]|$))(?!\s*(?:\.\d|\+|\*|/|\^))"
-            r"|\(*\s*0(?:\s*:\s*[A-Za-z0-9_.ℝℚℤℕℂ]+)?\s*\)*\s*⁻¹"
-        ),
-        "Literal division by zero evaluates to 0 in Mathlib.",
-        "Remove literal zero denominator or reformulate cleanly.",
-    ),
     (
         "MATHLIB_SQRT_NONPOS_TRAP",
         "Real.sqrt on nonpositive premise",
@@ -220,24 +268,28 @@ _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], s
 
 
 def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
-    """
-    Advisory triage screener for Mathlib total-default ('junk value') traps.
-    Strips comments AND string literals before applying unconditional trap rules and
-    advisory construct triage.
-    """
     cleaned = strip_lean_comments_and_strings(statement)
     findings: list[JunkValueFinding] = []
     lines = cleaned.splitlines() or [cleaned]
     advisory_review_required = False
 
+    has_lit_zero, zero_line = _has_literal_div_by_zero(cleaned)
+    if has_lit_zero:
+        findings.append(
+            JunkValueFinding(
+                rule_id="MATHLIB_LITERAL_DIV_ZERO",
+                severity="high",
+                syntax_construct="literal division by zero (`/ 0` or `0⁻¹`)",
+                line=zero_line,
+                snippet=lines[min(zero_line - 1, len(lines) - 1)].strip()[:120],
+                rationale="Literal division by zero evaluates to 0 in Mathlib.",
+                required_guard="Remove literal zero denominator or reformulate cleanly.",
+            )
+        )
+
     for rule_id, construct, trap_re, rationale, required_guard in _UNCONDITIONAL_TRAPS:
         m = trap_re.search(cleaned)
         if m is not None:
-            # Verify literal-zero match isn't part of a compound parenthesized expression like `(0 + 1)`
-            if rule_id == "MATHLIB_LITERAL_DIV_ZERO":
-                matched_text = m.group(0)
-                if matched_text.count("(") != matched_text.count(")"):
-                    continue
             first_line = cleaned[: m.start()].count("\n") + 1
             snippet = lines[min(first_line - 1, len(lines) - 1)].strip()[:120]
             findings.append(
@@ -301,17 +353,10 @@ def verify_non_vacuity(
     problem: StructuredAnalysisProblem,
     witness_candidate_code: str,
 ) -> tuple[bool, str]:
-    """
-    Enforce bound non-vacuity for synthetic/mutated statements (closes Astra H9):
-    requires a `StructuredAnalysisProblem` so `WitnessStatement` (`∃ binders, hyps`)
-    is mechanically derived from the exact hypotheses of `TargetStatement`, preventing
-    disconnected `WitnessStatement := True` bypasses.
-    """
     if not isinstance(problem, StructuredAnalysisProblem):
         return (
             False,
-            "Non-vacuity failed: synthetic/mutated statements must be verified via StructuredAnalysisProblem "
-            "so the witness obligation is mechanically bound to the theorem's hypotheses.",
+            "Non-vacuity failed: synthetic/mutated statements must be verified via StructuredAnalysisProblem.",
         )
     spec = problem.to_problem_spec()
     res = grader.grade(

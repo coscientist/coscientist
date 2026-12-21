@@ -17,9 +17,9 @@ import importlib.metadata
 import json
 import math
 import os
-import re
 import sys
 import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +32,10 @@ from coscientist.fireworks_guard import (
     INKLING_BASE_MODEL,
     INKLING_RENDERER,
     INKLING_TOKENIZER_MODEL,
+    build_active_free_session_probe,
+    future_result_once,
+    is_clean_parse_termination,
+    redact_secrets,
     validate_checkpoint_name,
 )
 
@@ -163,30 +167,32 @@ SMOKE_EXAMPLES: list[dict[str, Any]] = [
     },
 ]
 
-_SECRET_URL_RE = re.compile(
-    r"(?:https?://[^\s'\"<>]*[?&](?:Signature|X-Goog-Signature|token|key)=[^\s'\"<>]+|"
-    r"[^\s'\"<>]*\?(?:Signature|X-Goog-Signature|token|key)=[^\s'\"<>]+|"
-    r"Bearer\s+[A-Za-z0-9._-]+|fw_[A-Za-z0-9_-]{8,})",
-    re.IGNORECASE,
-)
 
-
-def _redact_secrets(text: str) -> str:
-    """Strip any signed URL query tokens or bearer/API credentials before logging or persisting (Astra M2)."""
-    return _SECRET_URL_RE.sub("[REDACTED]", text)
+def _write_journal_record(journal_path: Path, event: str, data: dict[str, Any]) -> None:
+    sanitized = json.loads(redact_secrets(json.dumps(data, sort_keys=True, default=str)))
+    record = {"t_utc": datetime.now(UTC).isoformat(), "event": event, **sanitized}
+    with journal_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _safe_append_journal(journal_path: Path, event: str, data: dict[str, Any], errors_out: list[str]) -> None:
-    """Durably append an event without letting journal IO errors skip cleanup (Astra H2)."""
+    """Append an event without letting teardown journal IO errors skip cleanup; errors still fail gate (Astra H2)."""
     try:
-        sanitized = json.loads(_redact_secrets(json.dumps(data, sort_keys=True, default=str)))
-        record = {"t_utc": datetime.now(UTC).isoformat(), "event": event, **sanitized}
-        with journal_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        _write_journal_record(journal_path, event, data)
     except Exception as exc:
-        errors_out.append(f"journal({event}): {type(exc).__name__}: {_redact_secrets(str(exc))}")
+        errors_out.append(f"journal({event}): {type(exc).__name__}: {redact_secrets(str(exc))}")
+
+
+def _require_append_journal(journal_path: Path, event: str, data: dict[str, Any], errors_out: list[str]) -> None:
+    """Strict pre-reservation journal write: aborts BEFORE remote mutation if durable persistence fails (Astra H2)."""
+    try:
+        _write_journal_record(journal_path, event, data)
+    except Exception as exc:
+        msg = f"journal({event}): {type(exc).__name__}: {redact_secrets(str(exc))}"
+        errors_out.append(msg)
+        raise RuntimeError(f"Mandatory durable journal write failed before remote mutation: {msg}") from None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -209,12 +215,14 @@ def _extract_grad_norm(opt_metrics: dict[str, Any]) -> float | None:
     return None
 
 
-def _is_clean_termination(term: Any) -> bool:
-    """Strict clean-termination check (rejects 'unclean', 'stop_failed', 'malformed' — Astra M1)."""
-    if hasattr(term, "is_clean"):
-        return bool(term.is_clean)
-    normalized = str(term).strip().lower()
-    return normalized in {"clean", "stop", "parsetermination.clean", "parsetermination.stop"}
+def _is_valid_signed_https_url(uval: Any) -> bool:
+    """Strict URL validation rejecting blank/whitespace-padded strings like 'https://     ' (Astra M1)."""
+    if not isinstance(uval, str) or not uval or uval != uval.strip():
+        return False
+    if any(ch.isspace() for ch in uval):
+        return False
+    parsed = urllib.parse.urlparse(uval)
+    return parsed.scheme == "https" and bool(parsed.hostname) and bool(parsed.netloc)
 
 
 def _pkg_version(name: str) -> str:
@@ -224,12 +232,20 @@ def _pkg_version(name: str) -> str:
         return "not-installed"
 
 
-def _run_with_deadline(fn: Callable[[], Any], timeout_s: float, label: str) -> Any:
-    """Bound blocking SDK calls (e.g. create_lora, save_weights_for_sampler, list) with a real wall deadline (Astra H1)."""
+def _run_with_deadline(
+    fn: Callable[[], Any],
+    timeout_s: float,
+    label: str,
+    *,
+    future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+) -> Any:
+    """Bound blocking SDK calls with a real wall deadline (Astra H1)."""
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     fut = ex.submit(fn)
+    if future_sink is not None:
+        future_sink.append((label, fut))
     try:
         return fut.result(timeout=timeout_s)
     except concurrent.futures.TimeoutError as exc:
@@ -238,18 +254,30 @@ def _run_with_deadline(fn: Callable[[], Any], timeout_s: float, label: str) -> A
         ex.shutdown(wait=False, cancel_futures=True)
 
 
-def _future_result_bounded(fut: Any, timeout_s: float, label: str) -> Any:
-    """Wait on an SDK future with exact timeout (never calls `.result()` twice — Astra H1)."""
+def _submit_and_wait_bounded(
+    submit_fn: Callable[[], Any],
+    timeout_s: float,
+    label: str,
+    *,
+    future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+) -> Any:
+    """
+    Execute BOTH future submission (`submit_fn()`) AND `future_result_once(...)` inside a
+    deadline-bounded worker so blocking submission calls cannot overrun deadlines and
+    `.result()` is never called twice on internal `TypeError` (closes Astra H1).
+    """
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
+    op_deadline = time.monotonic() + timeout_s
 
-    def _wait() -> Any:
-        try:
-            return fut.result(timeout=timeout_s)
-        except TypeError:
-            return fut.result()
+    def _run() -> Any:
+        sdk_fut = submit_fn()
+        rem = op_deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
+        return future_result_once(sdk_fut, rem)
 
-    return _run_with_deadline(_wait, timeout_s, label)
+    return _run_with_deadline(_run, timeout_s, label, future_sink=future_sink)
 
 
 def _unwrap_rendered_datum(item: Any) -> Any:
@@ -288,9 +316,9 @@ def _select_exact_promotion_row(
     qualified_name: str,
 ) -> dict[str, Any] | None:
     """
-    Exact control-plane row matcher (closes Astra C3):
-    Matches ONLY rows belonging to `session_name` with `promotable=True` and exact
-    composed checkpoint ID `<run_id>-<qualified_name>`. Rejects ambiguous conflicts!
+    Exact, contradiction-rejecting control-plane row matcher (closes Astra CRITICAL C3):
+    - Requires `promotable is True` and `name == f"{session_name}/checkpoints/{run_id}-{qualified_name}"`.
+    - Rejects ANY row where `name` and populated `checkpointName` disagree (in either direction!).
     """
     composed_id = f"{run_id}-{qualified_name}"
     expected_full_name = f"{session_name}/checkpoints/{composed_id}"
@@ -300,11 +328,24 @@ def _select_exact_promotion_row(
     for row in rows:
         if not isinstance(row, dict) or row.get("promotable") is not True:
             continue
-        rname = str(row.get("name", ""))
-        cname = str(row.get("checkpointName", ""))
+        rname = str(row.get("name") or "").strip()
+        cname = str(row.get("checkpointName") or "").strip()
         if not rname.startswith(prefix):
             continue
-        if rname == expected_full_name or cname == composed_id:
+        name_matches = rname == expected_full_name
+        cname_matches = bool(cname) and cname == composed_id
+
+        if name_matches and cname and not cname_matches:
+            raise RuntimeError(
+                f"Contradictory promotion checkpoint row: name={rname!r} matched {expected_full_name!r} "
+                f"but checkpointName={cname!r} != {composed_id!r}."
+            )
+        if cname_matches and not name_matches:
+            raise RuntimeError(
+                f"Contradictory promotion checkpoint row: checkpointName={cname!r} matched {composed_id!r} "
+                f"but resource name={rname!r} != {expected_full_name!r}."
+            )
+        if name_matches:
             matches.append(row)
 
     if not matches:
@@ -345,15 +386,15 @@ def build_plan(cfg: FireworksRunConfig) -> dict[str, Any]:
         "estimated_cost_usd": "$0 (Free Serverless Training tier for trainer tokens + active-session checkpoint sampling)",
         "checks": [
             "Verify FireworksClient account_id matches approved account BEFORE reserving any training session",
-            "Reserve idempotent ts- session with persisted ownership marker before binding FiretitanServiceClient",
+            "Durably persist idempotent ts- session intent + ownership marker BEFORE reserving remote session",
             "Verify Inkling2Renderer + thinkingmachines/Inkling-2-Small tokenizer with reduction='mean' and unwrapped .datum objects",
             "Verify training_tier='free', alpha=cfg.lora_alpha, train_unembed=False, and server-assigned run_id + tc.session_id",
-            "Verify active session + run reconciliation immediately before EVERY create_sampling_client and sample call",
+            "Verify shared fail-closed active free session/run reconciliation immediately before EVERY create_sampling_client and sample call",
             "Verify step-0 zero-adapter sampler snapshot (`b0-<sid>`) produces clean, non-empty $0 output",
             "Verify 2 SFT steps emit finite loss:sum and grad_norm / grad_norm:last telemetry",
             "Verify distinct DCP (`d1`) + promotable sampler (`s1-<sid>`) saves and clean, non-empty post-train output",
-            "Poll with bounded deadline for exact run-qualified promotable `s1-<sid>`, promote to output_model_id, and probe `:getDownloadEndpoint`",
-            "Delete training session and close all clients in isolated cleanup blocks, atomically persisting summary.json",
+            "Poll with bounded deadline for exact, non-contradictory `s1-<sid>`, promote to output_model_id, and probe `:getDownloadEndpoint`",
+            "Delete training session (with ownership-verified REST fallback) and close all clients cleanly, atomically persisting summary.json",
         ],
     }
 
@@ -423,6 +464,14 @@ def evaluate_smoke_assertions(summary: dict[str, Any]) -> dict[str, Any]:
         else f"FAIL (deleted={summary.get('session_deleted')}, service_closed={summary.get('service_closed')}, fw_closed={summary.get('fw_closed')})"
     )
 
+    journal_errs = summary.get("journal_errors") or []
+    summary_err = summary.get("summary_write_error")
+    checks["persistence"] = (
+        "PASS"
+        if (len(journal_errs) == 0 and summary_err is None)
+        else f"FAIL (journal_errors={len(journal_errs)}, summary_write_error={summary_err})"
+    )
+
     hard_failures = [k for k, v in checks.items() if v.startswith("FAIL")]
     return {
         "gate_passed": len(hard_failures) == 0,
@@ -440,6 +489,7 @@ def execute_smoke(
     run_timeout_s: float = 900.0,
     op_timeout_s: float = 180.0,
     promote_poll_s: float = 90.0,
+    cleanup_timeout_s: float = 30.0,
     sdk_factory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -482,6 +532,7 @@ def execute_smoke(
     t_start = time.monotonic()
     deadline = t_start + run_timeout_s
     journal_errors: list[str] = []
+    in_flight_remote: list[tuple[str, concurrent.futures.Future[Any]]] = []
 
     def _remaining(cap: float = op_timeout_s) -> float:
         rem = deadline - time.monotonic()
@@ -516,23 +567,34 @@ def execute_smoke(
         "promoted_model": None,
         "download_probe": None,
         "session_deleted": False,
+        "session_delete_fallback_used": False,
         "session_delete_error": None,
         "service_closed": False,
         "service_close_error": None,
         "fw_closed": False,
         "fw_close_error": None,
         "journal_errors": journal_errors,
+        "summary_write_error": None,
         "deadline_exceeded": False,
         "error": None,
     }
-    _safe_append_journal(journal_path, "smoke_started", {"run_dir": str(run_dir), "account_id": cfg.account_id}, journal_errors)
 
     fw: Any = None
     service: Any = None
     guard: FreeSessionGuard | None = None
     reserved_session_name: str | None = None
+    ownership_marker: str | None = None
+    reservation_attempted = False
+    reserve_fut: concurrent.futures.Future[Any] | None = None
 
     try:
+        _require_append_journal(
+            journal_path,
+            "smoke_started",
+            {"run_dir": str(run_dir), "account_id": cfg.account_id},
+            journal_errors,
+        )
+
         # 1. Instantiate REST client FIRST (no `account_id` kwarg!) and verify account identity.
         fw = _run_with_deadline(lambda: FireworksClient(api_key=api_key), _remaining(), "init_fireworks_client")
         _check_deadline_after("init_fireworks_client")
@@ -543,7 +605,7 @@ def execute_smoke(
                 f"Account mismatch: API key resolved to {resolved_acct!r}, approved plan requires {cfg.account_id!r}."
             )
         summary["account_verified"] = True
-        _safe_append_journal(journal_path, "account_verified", {"account_id": resolved_acct}, journal_errors)
+        _require_append_journal(journal_path, "account_verified", {"account_id": resolved_acct}, journal_errors)
 
         # 2. Load Inkling 2 tokenizer + renderer locally and unwrap RenderedSupervisedDatum.datum (Astra C2).
         tok = _run_with_deadline(lambda: load_tokenizer(cfg.tokenizer_model), _remaining(), "load_tokenizer")
@@ -555,42 +617,55 @@ def execute_smoke(
 
         datums = []
         for idx, row in enumerate(SMOKE_EXAMPLES):
-            rendered = render_messages_to_datums(
-                row["messages"],
-                renderer=renderer,
-                max_seq_len=cfg.max_seq_len,
-                reduction="mean",
+            rendered = _run_with_deadline(
+                lambda r=row: render_messages_to_datums(
+                    r["messages"],
+                    renderer=renderer,
+                    max_seq_len=cfg.max_seq_len,
+                    reduction="mean",
+                ),
+                _remaining(),
+                f"render_datum_{idx}",
             )
+            _check_deadline_after(f"render_datum_{idx}")
             if not rendered:
                 raise ValueError(f"Smoke example {idx} rendered zero datums.")
             for item in rendered:
                 datums.append(_unwrap_rendered_datum(item))
         if len(datums) < 4:
             raise ValueError(f"Expected >= 4 unwrapped datums for 2 smoke steps, got {len(datums)}.")
-        _safe_append_journal(journal_path, "datums_rendered", {"count": len(datums)}, journal_errors)
+        _require_append_journal(journal_path, "datums_rendered", {"count": len(datums)}, journal_errors)
         _check_deadline_after("render_datums")
 
-        # 3. Durably persist an idempotent session ID + ownership marker BEFORE creating remote session (Astra H2).
+        # 3. Durably persist an idempotent session ID + ownership marker BEFORE reserving remote session (Astra H2).
         session_id = f"ts-cosci-{uuid.uuid4().hex[:12]}"
         ownership_marker = f"cosci-smoke-{run_tag}"
         reserved_session_name = f"accounts/{cfg.account_id}/trainingSessions/{session_id}"
         summary["reserved_session_id"] = session_id
         summary["training_session_name"] = reserved_session_name
-        _safe_append_journal(
+        _require_append_journal(
             journal_path,
             "session_reserved_intent",
             {"session_id": session_id, "training_session_name": reserved_session_name, "display_name": ownership_marker},
             journal_errors,
         )
+        _check_deadline_after("session_reserved_intent")
 
         reserve_fn = getattr(fw, "reserve_training_session", None)
         from_reserved = getattr(FiretitanServiceClient, "from_reserved_training_session", None)
         if callable(reserve_fn) and callable(from_reserved):
-            _run_with_deadline(
-                lambda: reserve_fn(session_id, display_name=ownership_marker),
-                _remaining(),
-                "reserve_training_session",
-            )
+            reservation_attempted = True
+            reserve_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+            try:
+                _run_with_deadline(
+                    lambda: reserve_fn(session_id, display_name=ownership_marker),
+                    _remaining(),
+                    "reserve_training_session",
+                    future_sink=reserve_sink,
+                )
+            finally:
+                if reserve_sink:
+                    reserve_fut = reserve_sink[0][1]
             _check_deadline_after("reserve_training_session")
             service = _run_with_deadline(
                 lambda: from_reserved(
@@ -600,8 +675,10 @@ def execute_smoke(
                 ),
                 _remaining(),
                 "open_reserved_training_session",
+                future_sink=in_flight_remote,
             )
         else:
+            reservation_attempted = True
             service = _run_with_deadline(
                 lambda: FiretitanServiceClient(
                     api_key=api_key,
@@ -609,10 +686,10 @@ def execute_smoke(
                 ),
                 _remaining(),
                 "init_training_service",
+                future_sink=in_flight_remote,
             )
         _check_deadline_after("init_training_service")
 
-        # Immediately persist service.training_session_name BEFORE creating LoRA model (Astra H2).
         actual_session_name = getattr(service, "training_session_name", None) or reserved_session_name
         summary["training_session_name"] = actual_session_name
         _safe_append_journal(
@@ -632,6 +709,7 @@ def execute_smoke(
             ),
             _remaining(),
             "create_lora_training_client",
+            future_sink=in_flight_remote,
         )
         _check_deadline_after("create_lora_training_client")
 
@@ -657,56 +735,32 @@ def execute_smoke(
                 f"Incomplete server identity: session_name={session_name!r}, run_id={run_id!r}, client_session_id={client_session_id!r}."
             )
 
-        # Fail-closed session + active free-run reconciliation probe (closes Astra C1).
-        def _probe_active() -> bool:
-            if getattr(tc, "run_id", None) != run_id:
-                return False
-            if getattr(service, "training_session_name", None) != session_name:
-                return False
-            owns_fn = getattr(service, "_owns_serverless_run", None)
-            if callable(owns_fn) and not owns_fn(run_id):
-                return False
-            q_logger = getattr(tc, "_queue_state_logger", None)
-            if q_logger is not None and getattr(q_logger, "free_tier", None) is False:
-                return False
-            get_sess = getattr(fw, "get_training_session", None)
-            if not callable(get_sess):
-                return False
-            sess_obj = _run_with_deadline(lambda: get_sess(session_name), _remaining(30.0), "get_training_session")
-            if sess_obj is None or not isinstance(sess_obj, dict):
-                return False
-            if sess_obj.get("name") != session_name:
-                return False
-            state = str(sess_obj.get("state") or "").upper()
-            if state not in ("READY", "ACTIVE", "RUNNING"):
-                return False
-            # If the client exposes run-level status, require active FREE tier affirmatively.
-            get_run = getattr(fw, "get_training_run", None)
-            if callable(get_run):
-                run_obj = _run_with_deadline(lambda: get_run(run_id), _remaining(30.0), "get_training_run")
-                if not isinstance(run_obj, dict):
-                    return False
-                r_state = str(run_obj.get("state") or "").upper()
-                r_tier = str(run_obj.get("trainingTier") or run_obj.get("training_tier") or "").upper()
-                if r_state not in ("ACTIVE", "RUNNING", "READY"):
-                    return False
-                if r_tier not in ("FREE", "TRAINING_TIER_FREE"):
-                    return False
-            return True
+        # Shared fail-closed active-free-session admission probe (closes Astra CRITICAL C1).
+        probe_active = build_active_free_session_probe(
+            cfg=cfg,
+            fw=fw,
+            service=service,
+            tc=tc,
+            session_name=session_name,
+            run_id=run_id,
+            client_session_id=client_session_id,
+            run_bounded=lambda fn, lbl: _run_with_deadline(fn, _remaining(30.0), lbl),
+        )
 
         guard = FreeSessionGuard(
             config=cfg,
             training_session_name=session_name,
             run_id=run_id,
             client_session_id=client_session_id,
-            session_active_probe=_probe_active,
+            session_active_probe=probe_active,
         )
 
         # 4. Snapshot step-0 base-equivalent adapter `b0` inside active free run.
-        b0_res = _run_with_deadline(
-            lambda: _future_result_bounded(tc.save_weights_for_sampler("b0"), _remaining(), "save_b0"),
+        b0_res = _submit_and_wait_bounded(
+            lambda: tc.save_weights_for_sampler("b0"),
             _remaining(),
-            "save_b0_outer",
+            "save_b0",
+            future_sink=in_flight_remote,
         )
         _check_deadline_after("save_b0")
         b0_path = b0_res.path
@@ -720,12 +774,19 @@ def execute_smoke(
             lambda: service.create_sampling_client(model_path=b0_path, tokenizer=tok),
             _remaining(),
             "create_sampler_b0",
+            future_sink=in_flight_remote,
         )
+        _check_deadline_after("create_sampler_b0")
         try:
-            probe_prompt = renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1])
+            probe_prompt = _run_with_deadline(
+                lambda: renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1]),
+                _remaining(),
+                "build_prompt_b0",
+            )
+            _check_deadline_after("build_prompt_b0")
             guard.assert_free_sampling_allowed(b0_path)
-            b0_out = _future_result_bounded(
-                sampler_b0.sample(
+            b0_out = _submit_and_wait_bounded(
+                lambda: sampler_b0.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -736,12 +797,18 @@ def execute_smoke(
                 ),
                 _remaining(),
                 "sample_b0",
+                future_sink=in_flight_remote,
             )
             _check_deadline_after("sample_b0")
-            msg_b0, term_b0 = renderer.parse_response(b0_out.sequences[0].tokens)
+            msg_b0, term_b0 = _run_with_deadline(
+                lambda: renderer.parse_response(b0_out.sequences[0].tokens),
+                _remaining(),
+                "parse_b0",
+            )
+            _check_deadline_after("parse_b0")
             summary["b0_sample_preview"] = get_text_content(msg_b0)[:300]
             summary["b0_termination"] = str(term_b0)
-            summary["b0_termination_clean"] = _is_clean_termination(term_b0)
+            summary["b0_termination_clean"] = is_clean_parse_termination(term_b0)
             _safe_append_journal(
                 journal_path,
                 "sampled_b0",
@@ -754,26 +821,29 @@ def execute_smoke(
             )
         finally:
             try:
-                sampler_b0.close()
+                _run_with_deadline(lambda: sampler_b0.close(), min(cleanup_timeout_s, 10.0), "close_sampler_b0")
             except Exception:
                 pass
 
         # 5. Run 2 SFT optimizer steps with grad norm telemetry.
         for step_idx in range(2):
+            _check_deadline_after(f"before_step_{step_idx + 1}")
             batch = datums[step_idx * 2 : (step_idx + 1) * 2]
-            fb = _future_result_bounded(
-                tc.forward_backward(batch, "cross_entropy"),
+            fb = _submit_and_wait_bounded(
+                lambda b=batch: tc.forward_backward(b, "cross_entropy"),
                 _remaining(),
                 f"forward_backward_step_{step_idx + 1}",
+                future_sink=in_flight_remote,
             )
             _check_deadline_after(f"forward_backward_step_{step_idx + 1}")
-            opt = _future_result_bounded(
-                tc.optim_step(
+            opt = _submit_and_wait_bounded(
+                lambda: tc.optim_step(
                     tinker.AdamParams(learning_rate=1e-4),
                     emit_grad_norm_metrics=True,
                 ),
                 _remaining(),
                 f"optim_step_{step_idx + 1}",
+                future_sink=in_flight_remote,
             )
             _check_deadline_after(f"optim_step_{step_idx + 1}")
             step_rec = {
@@ -785,36 +855,55 @@ def execute_smoke(
             _safe_append_journal(journal_path, "step_finished", step_rec, journal_errors)
 
         # 6. Save DCP `d1` (unsuffixed) + promotable sampler `s1` (suffixed) and sample `s1` at $0.
-        d1_res = _future_result_bounded(tc.save_state("d1"), _remaining(), "save_d1")
+        _check_deadline_after("before_save_d1")
+        d1_res = _submit_and_wait_bounded(
+            lambda: tc.save_state("d1"),
+            _remaining(),
+            "save_d1",
+            future_sink=in_flight_remote,
+        )
         _check_deadline_after("save_d1")
         d1_path = d1_res.path
         guard.register_dcp_checkpoint("d1", d1_path)
         summary["d1_path"] = d1_path
         _safe_append_journal(journal_path, "checkpoint_saved", {"kind": "dcp", "name": "d1", "path": d1_path}, journal_errors)
 
-        s1_res = _run_with_deadline(
-            lambda: _future_result_bounded(tc.save_weights_for_sampler("s1"), _remaining(), "save_s1"),
+        s1_res = _submit_and_wait_bounded(
+            lambda: tc.save_weights_for_sampler("s1"),
             _remaining(),
-            "save_s1_outer",
+            "save_s1",
+            future_sink=in_flight_remote,
         )
         _check_deadline_after("save_s1")
         s1_path = s1_res.path
         guard.register_sampler_checkpoint("s1", s1_path)
         s1_qualified = guard.qualified_sampler_name("s1")
         summary["s1_path"] = s1_path
-        _safe_append_journal(journal_path, "checkpoint_saved", {"kind": "sampler", "name": "s1", "qualified": s1_qualified, "path": s1_path}, journal_errors)
+        _safe_append_journal(
+            journal_path,
+            "checkpoint_saved",
+            {"kind": "sampler", "name": "s1", "qualified": s1_qualified, "path": s1_path},
+            journal_errors,
+        )
 
         guard.assert_free_sampling_allowed(s1_path)
         sampler_s1 = _run_with_deadline(
             lambda: service.create_sampling_client(model_path=s1_path, tokenizer=tok),
             _remaining(),
             "create_sampler_s1",
+            future_sink=in_flight_remote,
         )
+        _check_deadline_after("create_sampler_s1")
         try:
-            probe_prompt = renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1])
+            probe_prompt = _run_with_deadline(
+                lambda: renderer.build_generation_prompt(SMOKE_EXAMPLES[2]["messages"][:-1]),
+                _remaining(),
+                "build_prompt_s1",
+            )
+            _check_deadline_after("build_prompt_s1")
             guard.assert_free_sampling_allowed(s1_path)
-            s1_out = _future_result_bounded(
-                sampler_s1.sample(
+            s1_out = _submit_and_wait_bounded(
+                lambda: sampler_s1.sample(
                     prompt=probe_prompt,
                     num_samples=1,
                     sampling_params=tinker.SamplingParams(
@@ -825,12 +914,18 @@ def execute_smoke(
                 ),
                 _remaining(),
                 "sample_s1",
+                future_sink=in_flight_remote,
             )
             _check_deadline_after("sample_s1")
-            msg_s1, term_s1 = renderer.parse_response(s1_out.sequences[0].tokens)
+            msg_s1, term_s1 = _run_with_deadline(
+                lambda: renderer.parse_response(s1_out.sequences[0].tokens),
+                _remaining(),
+                "parse_s1",
+            )
+            _check_deadline_after("parse_s1")
             summary["s1_sample_preview"] = get_text_content(msg_s1)[:300]
             summary["s1_termination"] = str(term_s1)
-            summary["s1_termination_clean"] = _is_clean_termination(term_s1)
+            summary["s1_termination_clean"] = is_clean_parse_termination(term_s1)
             _safe_append_journal(
                 journal_path,
                 "sampled_s1",
@@ -843,11 +938,11 @@ def execute_smoke(
             )
         finally:
             try:
-                sampler_s1.close()
+                _run_with_deadline(lambda: sampler_s1.close(), min(cleanup_timeout_s, 10.0), "close_sampler_s1")
             except Exception:
                 pass
 
-        # 7. Bounded poll for EXACT run-qualified promotable `s1-<sid>`, promote, and probe download endpoint.
+        # 7. Bounded poll for exact, non-contradictory `s1-<sid>`, promote, and probe `:getDownloadEndpoint`.
         if cfg.output_model_id:
             poll_deadline = min(deadline, time.monotonic() + promote_poll_s)
             chosen: dict[str, Any] | None = None
@@ -881,6 +976,7 @@ def execute_smoke(
                     ),
                     _remaining(),
                     "promote_session_checkpoint",
+                    future_sink=in_flight_remote,
                 )
                 _check_deadline_after("promote_session_checkpoint")
                 verified_model_name = _extract_promoted_model_name(promoted, cfg.account_id, cfg.output_model_id)
@@ -899,7 +995,7 @@ def execute_smoke(
                     lambda: httpx.get(
                         url,
                         headers={"Authorization": f"Bearer {api_key}"},
-                        timeout=min(30.0, max(1.0, _remaining(30.0))),
+                        timeout=min(30.0, max(0.05, _remaining(30.0))),
                     ),
                     _remaining(35.0),
                     "probe_download_endpoint",
@@ -913,13 +1009,7 @@ def execute_smoke(
                         url_map = body.get("filenameToSignedUrls")
                         if isinstance(url_map, dict):
                             for fname, uval in url_map.items():
-                                if (
-                                    isinstance(fname, str)
-                                    and fname.strip()
-                                    and isinstance(uval, str)
-                                    and uval.startswith("https://")
-                                    and len(uval) > 12
-                                ):
+                                if isinstance(fname, str) and fname.strip() and _is_valid_signed_https_url(uval):
                                     valid_url_count += 1
                                 else:
                                     invalid_url_entries += 1
@@ -941,64 +1031,191 @@ def execute_smoke(
     except Exception as exc:
         if isinstance(exc, TimeoutError) or time.monotonic() > deadline:
             summary["deadline_exceeded"] = True
-        summary["error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
+        summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         _safe_append_journal(journal_path, "error", {"error": summary["error"]}, journal_errors)
     finally:
-        # Isolated cleanup blocks: journal or close failure NEVER blocks remaining teardown or summary persistence (Astra H2).
+        # Isolated cleanup blocks with race-free settlement, ownership verification, and REST fallback (Astra H1 & H2).
         if guard is not None:
             guard.mark_session_closed()
 
-        if service is not None:
+        # Wait boundedly for any in-flight reservation/remote future BEFORE deleting so `deleted -> reserved` cannot race!
+        reserve_settled = True
+        if reserve_fut is not None and not reserve_fut.done():
             try:
-                _run_with_deadline(lambda: service.delete_training_session(), 30.0, "delete_training_session")
-                summary["session_deleted"] = True
-                _safe_append_journal(journal_path, "session_deleted", {"ok": True}, journal_errors)
-            except Exception as exc:
-                summary["session_deleted"] = False
-                summary["session_delete_error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
-                _safe_append_journal(
-                    journal_path, "session_delete_failed", {"error": summary["session_delete_error"]}, journal_errors
+                reserve_fut.result(timeout=cleanup_timeout_s)
+            except concurrent.futures.TimeoutError:
+                reserve_settled = False
+                summary["session_delete_error"] = (
+                    f"Reservation future did not settle within cleanup timeout ({cleanup_timeout_s:.1f}s); "
+                    "cannot confirm safe session deletion."
                 )
+            except Exception:
+                # Reservation itself failed; verify remote existence below before deciding deletion.
+                pass
+
+        for _lbl, inf_fut in in_flight_remote:
+            if not inf_fut.done():
+                try:
+                    inf_fut.result(timeout=min(cleanup_timeout_s, 5.0))
+                except Exception:
+                    pass
+
+        def _close_timeout() -> float:
+            if summary["error"] is None and not summary["deadline_exceeded"]:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    summary["deadline_exceeded"] = True
+                    return 0.0
+                return min(cleanup_timeout_s, rem)
+            return cleanup_timeout_s
+
+        if service is not None:
+            target_sname = getattr(service, "training_session_name", None) or summary.get("training_session_name")
             try:
-                service.close()
+                _run_with_deadline(
+                    lambda: service.delete_training_session(),
+                    cleanup_timeout_s,
+                    "delete_training_session",
+                )
+                summary["session_deleted"] = True
+                _safe_append_journal(journal_path, "session_deleted", {"ok": True, "via": "service"}, journal_errors)
+            except Exception as svc_exc:
+                svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
+                # Mandatory REST fallback when `service.delete_training_session()` fails (closes Astra H2)!
+                del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
+                if target_sname and callable(del_rest):
+                    try:
+                        _run_with_deadline(
+                            lambda: del_rest(target_sname),
+                            cleanup_timeout_s,
+                            "delete_training_session_rest_fallback",
+                        )
+                        summary["session_deleted"] = True
+                        summary["session_delete_fallback_used"] = True
+                        summary["session_delete_error"] = f"service delete failed ({svc_err}); REST fallback succeeded"
+                        _safe_append_journal(
+                            journal_path,
+                            "session_deleted",
+                            {"ok": True, "via": "rest_fallback", "service_error": svc_err},
+                            journal_errors,
+                        )
+                    except Exception as rest_exc:
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = (
+                            f"service delete failed ({svc_err}); REST fallback failed "
+                            f"({type(rest_exc).__name__}: {redact_secrets(str(rest_exc))})"
+                        )
+                        _safe_append_journal(
+                            journal_path,
+                            "session_delete_failed",
+                            {"error": summary["session_delete_error"]},
+                            journal_errors,
+                        )
+                else:
+                    summary["session_deleted"] = False
+                    summary["session_delete_error"] = svc_err
+                    _safe_append_journal(
+                        journal_path,
+                        "session_delete_failed",
+                        {"error": svc_err},
+                        journal_errors,
+                    )
+
+            try:
+                ct = _close_timeout()
+                _run_with_deadline(lambda: service.close(), ct, "close_service")
                 summary["service_closed"] = True
             except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    summary["deadline_exceeded"] = True
                 summary["service_closed"] = False
-                summary["service_close_error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
+                summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         else:
-            # If we reserved a session before service construction failed, delete it via `fw` directly!
-            if reserved_session_name and fw is not None and callable(getattr(fw, "delete_training_session", None)):
-                try:
-                    _run_with_deadline(
-                        lambda: fw.delete_training_session(reserved_session_name), 30.0, "delete_reserved_session"
-                    )
-                    summary["session_deleted"] = True
-                except Exception as exc:
-                    summary["session_delete_error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
-            elif reserved_session_name is None:
-                # Failed before any session reservation (e.g. account mismatch).
+            # Service was never bound; only delete a reserved session AFTER verifying ownership_marker (closes Astra H2)!
+            if not reservation_attempted:
                 summary["session_deleted"] = True
+            elif not reserve_settled:
+                summary["session_deleted"] = False
+            elif reserved_session_name and fw is not None:
+                get_sess = getattr(fw, "get_training_session", None)
+                del_rest = getattr(fw, "delete_training_session", None)
+                can_delete = False
+                if callable(get_sess):
+                    try:
+                        existing = _run_with_deadline(
+                            lambda: get_sess(reserved_session_name),
+                            cleanup_timeout_s,
+                            "verify_reserved_session_owner",
+                        )
+                        if existing is None:
+                            summary["session_deleted"] = True
+                        elif isinstance(existing, dict):
+                            disp = existing.get("displayName") or existing.get("display_name")
+                            if ownership_marker and disp == ownership_marker:
+                                can_delete = True
+                            else:
+                                summary["session_deleted"] = False
+                                summary["session_delete_error"] = (
+                                    f"Refusing to delete unconfirmed session {reserved_session_name!r}: "
+                                    f"displayName={disp!r} != expected {ownership_marker!r}."
+                                )
+                        else:
+                            summary["session_deleted"] = False
+                            summary["session_delete_error"] = "Unexpected session metadata during ownership check."
+                    except Exception as exc:
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = (
+                            f"Ownership check failed before delete: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                        )
+                else:
+                    summary["session_deleted"] = False
+                    summary["session_delete_error"] = "Cannot verify session ownership without get_training_session."
+
+                if can_delete and callable(del_rest):
+                    try:
+                        _run_with_deadline(
+                            lambda: del_rest(reserved_session_name),
+                            cleanup_timeout_s,
+                            "delete_reserved_session",
+                        )
+                        summary["session_deleted"] = True
+                        _safe_append_journal(
+                            journal_path,
+                            "session_deleted",
+                            {"ok": True, "via": "rest_ownership_verified"},
+                            journal_errors,
+                        )
+                    except Exception as exc:
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
             summary["service_closed"] = True
 
         if fw is not None:
             close_fw = getattr(fw, "close", None)
             if callable(close_fw):
                 try:
-                    close_fw()
+                    ct = _close_timeout()
+                    _run_with_deadline(lambda: close_fw(), ct, "close_fw")
                     summary["fw_closed"] = True
                 except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        summary["deadline_exceeded"] = True
                     summary["fw_closed"] = False
-                    summary["fw_close_error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
+                    summary["fw_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
             else:
                 summary["fw_closed"] = True
         else:
             summary["fw_closed"] = True
 
+        if summary["error"] is None and time.monotonic() > deadline:
+            summary["deadline_exceeded"] = True
+
         summary["evaluation"] = evaluate_smoke_assertions(summary)
         try:
             _atomic_write_json(summary_path, summary)
         except Exception as exc:
-            summary["summary_write_error"] = f"{type(exc).__name__}: {_redact_secrets(str(exc))}"
+            summary["summary_write_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+            summary["evaluation"] = evaluate_smoke_assertions(summary)
 
     return summary
 

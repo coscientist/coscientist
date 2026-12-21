@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Relentless, unsycophantic, cloud-based formal mathematical analysis prover on Inkling 2 Small (Lean 4)"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "fireworks-ai[training]>=1.2.47,<1.3.0",
+    "fireworks-ai[training]==1.2.47",
     "fireworks-training-cookbook==2026.12.18.1",
     "httpx>=0.29.0,<1.0.0",
     "pydantic>=2.12.0,<3.0.0",

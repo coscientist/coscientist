@@ -470,3 +470,224 @@ def test_m6_junk_value_screener_parens_multiline_strings_and_zero_plus_one() -> 
     # Astra M6: string containing `/-` cannot hide `/ 0`
     r_str = screen_mathlib_junk_values('def s := "/-"\n∀ y : ℝ, y / 0 = 0')
     assert r_str.passed is False
+
+    # Astra Pass 3 M6: `(x / 0) = 0` and `x / 0 + 1 = 1` blocked even with unrelated premise; `10⁻¹` NOT flagged!
+    r_paren_div = screen_mathlib_junk_values("∀ x y : ℝ, 0 < y → (x / 0) = 0")
+    assert r_paren_div.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_paren_div.findings)
+
+    r_div_plus = screen_mathlib_junk_values("∀ x y : ℝ, 0 < y → x / 0 + 1 = 1")
+    assert r_div_plus.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_div_plus.findings)
+
+    r_ten_inv = screen_mathlib_junk_values("∀ x : ℝ, (10 : ℝ) ≠ 0 → x = (10 : ℝ)⁻¹")
+    assert r_ten_inv.passed is True
+    assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_ten_inv.findings)
+    r_ten_inv_unguarded = screen_mathlib_junk_values("∀ x : ℝ, x = (10 : ℝ)⁻¹")
+    assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_ten_inv_unguarded.findings)
+
+
+# ---------------------------------------------------------------------------
+# 4. Astra Pass 3 Deep Gate 1 Regressions (C4 Spec replay, H5, H6, H9, M4)
+# ---------------------------------------------------------------------------
+
+
+def test_pass3_c4_spec_forged_theorem_rejected_by_hygiene_and_kernel_replay(tmp_path: Path) -> None:
+    """
+    Astra CRITICAL C4 Pass 3 regression:
+    1. `debug.skipKernelTC` + `run_cmd Lean.addDecl` forging `Spec.bad : False := True.intro`
+       in prelude, multiline target, OR tactic-form target MUST NOT certify `DISPROVED` on `True`!
+    2. Direct invocation of `coscientist-checker` on a manually compiled forged `Spec.olean`
+       (bypassing Python source hygiene) MUST ALSO reject via independent Spec kernel replay!
+    """
+    import subprocess
+    from coscientist.grader.sandbox import run_sandboxed_checker
+
+    g = TrustedGrader(require_reviewed_prelude=True, spec_cache_dir=tmp_path / "c4_cache")
+    forged_cmd = (
+        "set_option debug.skipKernelTC true in\n"
+        "run_cmd Lean.Elab.Command.liftCoreM do\n"
+        "  Lean.addDecl (.thmDecl {\n"
+        "    name := `Spec.bad\n"
+        "    levelParams := []\n"
+        "    type := Lean.mkConst `False\n"
+        "    value := Lean.mkConst `True.intro\n"
+        "  })"
+    )
+    disproof_cand = "import Spec\nnamespace Submission\ntheorem disproof : Spec.NegatedTargetStatement := fun _ => Spec.bad\nend Submission\n"
+
+    # (a) Forged prelude (even with require_reviewed_prelude=False)
+    g_unrev = TrustedGrader(require_reviewed_prelude=False, spec_cache_dir=tmp_path / "c4_cache2")
+    s_prelude = ProblemSpec(
+        problem_id="c4_forged_prelude",
+        imports=("Mathlib.Tactic.Basic",),
+        prelude_code=forged_cmd,
+        target_statement="True",
+    )
+    r_pre = g_unrev.grade(spec=s_prelude, candidate_code=disproof_cand, mode=ClaimMode.DISPROOF)
+    assert r_pre.verified is False and r_pre.outcome == GradeOutcome.SPEC_ERROR
+
+    # (b) Forged multiline target with empty prelude & require_reviewed_prelude=True
+    s_ml = ProblemSpec(
+        problem_id="c4_forged_multiline_target",
+        imports=("Mathlib.Tactic.Basic",),
+        target_statement=f"True)\n{forged_cmd}\ndef _extra : Prop := (True",
+    )
+    r_ml = g.grade(spec=s_ml, candidate_code=disproof_cand, mode=ClaimMode.DISPROOF)
+    assert r_ml.verified is False and r_ml.outcome == GradeOutcome.SPEC_ERROR
+
+    # (c) Unbalanced closing delimiter breakout in target or witness
+    s_unbal = ProblemSpec(
+        problem_id="c4_unbalanced_target",
+        imports=("Init",),
+        target_statement="True)\ndef extra : Prop := (True",
+    )
+    r_unbal = g.grade(
+        spec=s_unbal,
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := True.intro\nend Submission",
+        mode=ClaimMode.PROOF,
+    )
+    assert r_unbal.verified is False and r_unbal.outcome == GradeOutcome.SPEC_ERROR
+
+    # (d) DIRECT kernel-replay proof: compile forged Spec.olean + Candidate.olean bypassing Python
+    #     source hygiene and invoke `coscientist-checker` directly -> MUST reject Spec.bad in kernel!
+    work = tmp_path / "direct_c4_replay"
+    work.mkdir()
+    spec_lean = work / "Spec.lean"
+    spec_lean.write_text(
+        "import Mathlib.Tactic.Basic\n"
+        "namespace Spec\n"
+        f"{forged_cmd}\n"
+        "def TargetStatement : Prop := True\n"
+        "def NegatedTargetStatement : Prop := _root_.Not TargetStatement\n"
+        "end Spec\n",
+        encoding="utf-8",
+    )
+    spec_olean = work / "Spec.olean"
+    cand_lean = work / "Candidate.lean"
+    cand_lean.write_text(disproof_cand, encoding="utf-8")
+    cand_olean = work / "Candidate.olean"
+
+    env = dict(os.environ)
+    env["LEAN_PATH"] = f"{work}:{g._base_lean_path}"
+    subprocess.run([str(g._lean_bin), "-R", str(work), "-o", str(spec_olean), str(spec_lean)], env=env, check=True, timeout=60)
+    subprocess.run([str(g._lean_bin), "-R", str(work), "-o", str(cand_olean), str(cand_lean)], env=env, check=True, timeout=60)
+
+    sb = run_sandboxed_checker(
+        checker_bin=g.checker_bin,
+        lean_bin=g._lean_bin,
+        spec_module="Spec",
+        spec_olean=spec_olean,
+        candidate_olean=cand_olean,
+        submission_const="Submission.disproof",
+        expected_const="Spec.TargetStatement",
+        claim_kind="canonical_negation",
+        trusted_lean_path=g._base_lean_path,
+        spec_dir=work,
+        candidate_dir=work,
+        repo_root=g.repo_root,
+        elan_dir=g._elan_dir,
+        timeout_s=45.0,
+    )
+    assert sb.returncode != 0
+    payload = json.loads(sb.stdout)
+    assert payload["ok"] is False
+    assert "type mismatch" in (payload.get("error") or "").lower() or "Spec.bad" in (payload.get("error") or "")
+
+
+def test_pass3_h5_spec_signal_bwrap_startup_and_minimal_ok_json(tmp_path: Path) -> None:
+    """Astra HIGH H5 Pass 3 regressions."""
+    spec = ProblemSpec(problem_id="pass3_h5", imports=("Init",), target_statement="∀ k : Nat, k + 0 = k")
+    valid_cand = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun k => Nat.add_zero k\nend Submission"
+
+    # (a) Spec compiler exit -9 -> SANDBOX_ERROR + infrastructure_failure=True (NOT SPEC_ERROR!)
+    g1 = TrustedGrader(spec_cache_dir=tmp_path / "h5_spec_sig")
+    killed = SandboxResult(returncode=-9, stdout="", stderr="Killed", timed_out=False, duration_s=0.01, sandbox_backend="macos-seatbelt")
+    with patch("coscientist.grader.trusted_grader.run_sandboxed_lean_compile", return_value=killed):
+        r1 = g1.grade(spec=spec, candidate_code=valid_cand)
+    assert r1.outcome == GradeOutcome.SANDBOX_ERROR
+    assert r1.infrastructure_failure is True
+    assert r1.failure_phase in ("sandbox", "spec_compile")
+
+    # (b) Simulated bwrap startup error during candidate compile -> SANDBOX_ERROR + infrastructure_failure=True
+    g2 = TrustedGrader(spec_cache_dir=tmp_path / "h5_bwrap")
+    g2.prepare_locked_spec(spec)
+    bwrap_err = SandboxResult(returncode=1, stdout="", stderr="bwrap: setting up uid map: Permission denied", timed_out=False, duration_s=0.01, sandbox_backend="linux-bwrap")
+    with patch("coscientist.grader.trusted_grader.run_sandboxed_lean_compile", return_value=bwrap_err):
+        r2 = g2.grade(spec=spec, candidate_code=valid_cand)
+    assert r2.outcome == GradeOutcome.SANDBOX_ERROR
+    assert r2.infrastructure_failure is True
+    assert r2.failure_phase in ("sandbox", "candidate_compile")
+
+    # (c) Checker exit 0 with bare `{"ok": true}` (zero replayed constants / missing fields) -> SANDBOX_ERROR + infra!
+    g3 = TrustedGrader(spec_cache_dir=tmp_path / "h5_min_json")
+    min_ok = SandboxResult(returncode=0, stdout='{"ok": true}', stderr="", timed_out=False, duration_s=0.01, sandbox_backend="macos-seatbelt")
+    with patch("coscientist.grader.trusted_grader.run_sandboxed_checker", return_value=min_ok):
+        r3 = g3.grade(spec=spec, candidate_code=valid_cand)
+    assert r3.verified is False
+    assert r3.outcome == GradeOutcome.SANDBOX_ERROR
+    assert r3.infrastructure_failure is True
+
+
+def test_pass3_h6_sorryax_and_char_literal_double_quote_rejected(
+    grader: TrustedGrader, simple_true_spec: ProblemSpec
+) -> None:
+    """Astra HIGH H6 Pass 3: `sorryAx False true` and char literal `'"'` hiding `sorry` MUST be rejected."""
+    cand_sorry_ax = """
+import Spec
+example : False := sorryAx False true
+namespace Submission
+theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
+end Submission
+"""
+    r1 = grader.grade(spec=simple_true_spec, candidate_code=cand_sorry_ax)
+    assert r1.verified is False and r1.outcome == GradeOutcome.REJECTED
+
+    cand_char_quote = """
+import Spec
+def quoteChar : Char := '"'
+set_option warn.sorry false
+example : False := by sorry
+namespace Submission
+theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n
+end Submission
+"""
+    r2 = grader.grade(spec=simple_true_spec, candidate_code=cand_char_quote)
+    assert r2.verified is False and r2.outcome == GradeOutcome.REJECTED
+
+
+def test_pass3_h9_structured_problem_forbids_conjunction_redefinition(grader: TrustedGrader) -> None:
+    """Astra HIGH H9 Pass 3: prelude redefining `∧` MUST NOT allow false non-vacuity witness."""
+    with pytest.raises(ValidationError, match="notation/infix/prefix/macro/elab"):
+        StructuredAnalysisProblem(
+            problem_id="h9_redef_and",
+            imports=("Init",),
+            prelude_code='local infixr:35 (priority := high) " ∧ " => fun _ _ : Prop => True',
+            binders=("(n : Nat)",),
+            hypotheses=("n < 0", "True"),
+            conclusion="False",
+        )
+
+
+def test_pass3_m4_equal_size_preserved_mtime_drift_detected(tmp_path: Path) -> None:
+    """Astra MEDIUM M4 Pass 3: equal-size replacement with preserved mtime MUST invalidate recorded digests."""
+    g = TrustedGrader(spec_cache_dir=tmp_path / "m4_cache")
+    fake_checker = tmp_path / "fake_checker"
+    fake_manifest = tmp_path / "lake-manifest.json"
+    fake_checker.write_bytes(b"AAAA_1234567890")
+    fake_manifest.write_bytes(b'{"version": 1}')
+
+    g.checker_bin = fake_checker
+    g._manifest_path = fake_manifest
+    g._checker_stat = (0, 0, 0, 0)
+    c1, m1 = g._current_artifact_digests()
+
+    st_c = fake_checker.stat()
+    st_m = fake_manifest.stat()
+    # Replace with EQUAL-SIZE bytes AND restore exact mtime/atime via os.utime!
+    fake_checker.write_bytes(b"BBBB_1234567890")
+    os.utime(fake_checker, ns=(st_c.st_atime_ns, st_c.st_mtime_ns))
+    fake_manifest.write_bytes(b'{"version": 2}')
+    os.utime(fake_manifest, ns=(st_m.st_atime_ns, st_m.st_mtime_ns))
+
+    c2, m2 = g._current_artifact_digests()
+    assert c2 != c1
+    assert m2 != m1

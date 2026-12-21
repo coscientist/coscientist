@@ -11,15 +11,21 @@ from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 # Matches Unicode Lean identifiers (including Greek letters like ε, δ, α, β — closes Astra H8).
 _IDENT_RE = re.compile(r"[^\W\d_][\w']*|\b_[\w']+", re.UNICODE)
-_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s+([^,=>]+?)(,|\s=>)")
+_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s*([^,=>]+?)(,|\s=>)")
 
 
 def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter: list[int]) -> str:
     """
     Canonicalize bound variable names inside BOTH parenthesized (`(x y : ℝ) (f : ℝ → ℝ)`)
-    and unparenthesized (`x y : ℝ`, `f : ℝ → ℝ`, `ε : ℝ`) Lean binder lists.
+    and unparenthesized (`x y : ℝ`, `f : ℝ → ℝ`, `ε : ℝ`) Lean binder lists, and strip
+    redundant outer parentheses around a single typed binder group (`(g : ℝ → ℝ)` -> `g : ℝ → ℝ`)
+    so equivalent syntax variants produce identical fingerprints (closes Astra H8).
     """
-    if "(" in seg:
+    s = seg.strip()
+    if s.startswith("(") and s.endswith(")") and s.count("(") == 1 and s.count(")") == 1:
+        s = s[1:-1].strip()
+
+    if "(" in s:
         def _ren_paren(pm: re.Match[str]) -> str:
             inner = pm.group(1)
             if ":" in inner:
@@ -33,13 +39,13 @@ def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter:
                         renamed.append(var_map[tok])
                     else:
                         renamed.append(tok)
-                return f"({' '.join(renamed)} :{rhs})"
+                return f"({' '.join(renamed)} : {rhs.strip()})"
             return pm.group(0)
 
-        return re.sub(r"\(([^()]+)\)", _ren_paren, seg)
+        return re.sub(r"\(([^()]+)\)", _ren_paren, s)
 
-    if ":" in seg:
-        lhs, rhs = seg.split(":", 1)
+    if ":" in s:
+        lhs, rhs = s.split(":", 1)
         renamed = []
         for tok in lhs.split():
             if _IDENT_RE.fullmatch(tok):
@@ -49,10 +55,10 @@ def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter:
                 renamed.append(var_map[tok])
             else:
                 renamed.append(tok)
-        return f"{' '.join(renamed)} :{rhs}"
+        return f"{' '.join(renamed)} : {rhs.strip()}"
 
     renamed = []
-    for tok in seg.split():
+    for tok in s.split():
         if _IDENT_RE.fullmatch(tok):
             if tok not in var_map:
                 counter[0] += 1

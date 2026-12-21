@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -21,12 +22,65 @@ FREE_SERVERLESS_MODELS: frozenset[str] = frozenset(
     }
 )
 MAX_SERVERLESS_CKPT_NAME_LEN = 17
-# Strict lowercase DNS-label patterns matching Fireworks SDK validation (fullmatch, no trailing \n).
+# Strict lowercase DNS-label patterns matching Fireworks SDK validation (fullmatch, no trailing \n; closes Astra M3).
 CHECKPOINT_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?")
 OUTPUT_MODEL_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 SERVERLESS_RUN_ID_RE = re.compile(r"run-[0-9a-f]{32}")
 CLIENT_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}")
-TRAINING_SESSION_NAME_RE = re.compile(r"accounts/([a-z0-9-]+)/trainingSessions/(ts-[A-Za-z0-9_-]+)")
+# Account ID: 1..63 lowercase DNS label. Session ID: `ts-` + lowercase DNS label body, total length <= 63 (no uppercase, `_`, or trailing `-`).
+TRAINING_SESSION_NAME_RE = re.compile(
+    r"accounts/((?:[a-z0-9]|[a-z0-9][a-z0-9-]{0,61}[a-z0-9]))/trainingSessions/(ts-(?:[a-z0-9]|[a-z0-9][a-z0-9-]{0,58}[a-z0-9]))"
+)
+
+_SECRET_RE = re.compile(
+    r"(?:"
+    r"https?://[^\s'\"<>]*[?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|"
+    r"X-Goog-Signature|X-Goog-Credential|GoogleAccessId|Signature|token|key|api_key|access_token)=[^\s'\"<>]+|"
+    r"(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|"
+    r"X-Goog-Signature|X-Goog-Credential|GoogleAccessId|Signature|api_key|access_token)\s*=\s*[^\s&'\"<>]+|"
+    r"Bearer\s+[^\s'\"<>]+|"
+    r"fw_[A-Za-z0-9_-]{8,}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text: str) -> str:
+    """
+    Strip signed-URL tokens (`X-Amz-Signature`, `X-Goog-Signature`, `Signature`, etc.),
+    `Bearer` credentials, and Fireworks API keys before logging, raising, or persisting (closes Astra M2).
+    """
+    return _SECRET_RE.sub("[REDACTED]", text)
+
+
+def is_clean_parse_termination(term: Any) -> bool:
+    """Strict clean-termination check matching Inkling/cookbook `ParseTermination` (closes Astra M1 & Gate 3)."""
+    if hasattr(term, "is_clean"):
+        return bool(term.is_clean)
+    normalized = str(term).strip().lower()
+    return normalized in {"clean", "stop", "parsetermination.clean", "parsetermination.stop"}
+
+
+def future_result_once(fut: Any, timeout_s: float) -> Any:
+    """
+    Wait on an SDK future with exact timeout WITHOUT ever invoking `.result()` a second time
+    if the future raises an internal `TypeError` (closes Astra H1).
+    """
+    if timeout_s <= 0:
+        raise TimeoutError("Deadline already expired before waiting on SDK future.")
+    result_fn = fut.result
+    accepts_timeout = False
+    try:
+        sig = inspect.signature(result_fn)
+        params = sig.parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = True
+    if accepts_timeout:
+        return result_fn(timeout=timeout_s)
+    return result_fn()
 
 
 class BillingGuardError(RuntimeError):
@@ -41,7 +95,7 @@ class FireworksRunConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    account_id: str = Field(..., pattern=r"^[a-z0-9-]+$")
+    account_id: str = Field(..., pattern=r"^(?:[a-z0-9]|[a-z0-9][a-z0-9-]{0,61}[a-z0-9])$")
     base_model: str = Field(default=INKLING_BASE_MODEL)
     tokenizer_model: str = Field(default=INKLING_TOKENIZER_MODEL)
     renderer_name: str = Field(default=INKLING_RENDERER)
@@ -139,17 +193,128 @@ def qualify_sampler_name(logical_name: str, client_session_id: str) -> str:
     return qualified
 
 
+def _matches_free_tier_value(val: Any) -> bool:
+    return str(val or "").strip().upper() in ("FREE", "TRAINING_TIER_FREE")
+
+
+def _matches_run_identity(raw: Any, expected_run_id: str) -> bool:
+    s = str(raw or "").strip()
+    return s == expected_run_id or s.endswith(f"/{expected_run_id}")
+
+
+def build_active_free_session_probe(
+    *,
+    cfg: FireworksRunConfig,
+    fw: Any,
+    service: Any,
+    tc: Any,
+    session_name: str,
+    run_id: str,
+    client_session_id: str,
+    run_bounded: Callable[[Callable[[], Any], str], Any] | None = None,
+) -> Callable[[], bool]:
+    """
+    Shared, strictly fail-closed active-free-session admission probe used by BOTH
+    Gate 2 and Gate 3 (closes Astra CRITICAL C1 completely).
+
+    Requires AFFIRMATIVE evidence of:
+      1. Unchanged free-only config and environment (`assert_fail_closed_billing`).
+      2. Matching `tc.run_id`, `tc.session_id` (8-hex), and `service.training_session_name`.
+      3. Affirmative local SDK serverless run ownership (`service._owns_serverless_run(run_id) is True`).
+      4. Affirmative SDK free-tier flag (`tc._queue_state_logger.free_tier is True`).
+      5. Live control-plane session lookup returning READY/ACTIVE/RUNNING for exact `session_name`,
+         with zero contradictory `trainingTier`, `baseModel`, or `runId` fields.
+      6. When `fw.get_training_run` is available, matching run identity, ACTIVE/RUNNING/READY state,
+         FREE tier, and non-contradictory `baseModel`.
+    """
+
+    def _call(fn: Callable[[], Any], label: str) -> Any:
+        if run_bounded is not None:
+            return run_bounded(fn, label)
+        return fn()
+
+    def _probe() -> bool:
+        cfg.assert_fail_closed_billing(require_free_only=True)
+
+        if getattr(tc, "run_id", None) != run_id:
+            return False
+        if getattr(tc, "session_id", None) != client_session_id:
+            return False
+        if getattr(service, "training_session_name", None) != session_name:
+            return False
+
+        # Affirmative SDK ownership check (missing method fails CLOSED!).
+        owns_fn = getattr(service, "_owns_serverless_run", None)
+        if not callable(owns_fn) or owns_fn(run_id) is not True:
+            return False
+
+        # Affirmative SDK free-tier check (missing queue logger or non-True flag fails CLOSED!).
+        q_logger = getattr(tc, "_queue_state_logger", None)
+        if q_logger is None or getattr(q_logger, "free_tier", None) is not True:
+            return False
+
+        # Live control-plane session lookup (missing method or None/404 fails CLOSED!).
+        get_sess = getattr(fw, "get_training_session", None)
+        if not callable(get_sess):
+            return False
+        sess_obj = _call(lambda: get_sess(session_name), "get_training_session")
+        if not isinstance(sess_obj, dict) or sess_obj.get("name") != session_name:
+            return False
+        state = str(sess_obj.get("state") or "").strip().upper()
+        if state not in ("READY", "ACTIVE", "RUNNING"):
+            return False
+
+        # Reject any contradictory metadata present on the session object.
+        sess_tier = sess_obj.get("trainingTier") or sess_obj.get("training_tier")
+        if sess_tier is not None and str(sess_tier).strip() and not _matches_free_tier_value(sess_tier):
+            return False
+        sess_model = sess_obj.get("baseModel") or sess_obj.get("base_model")
+        if sess_model is not None and str(sess_model).strip() and str(sess_model).strip() != cfg.base_model:
+            return False
+        sess_rid = sess_obj.get("runId") or sess_obj.get("run_id")
+        if sess_rid is not None and str(sess_rid).strip() and not _matches_run_identity(sess_rid, run_id):
+            return False
+
+        # Run-level reconciliation when exposed by the client.
+        get_run = getattr(fw, "get_training_run", None)
+        if callable(get_run):
+            run_obj = _call(lambda: get_run(run_id), "get_training_run")
+            if not isinstance(run_obj, dict):
+                return False
+            id_fields = [
+                run_obj.get(k)
+                for k in ("name", "runId", "run_id", "id")
+                if run_obj.get(k) is not None and str(run_obj.get(k)).strip()
+            ]
+            if not id_fields or not all(_matches_run_identity(v, run_id) for v in id_fields):
+                return False
+            r_state = str(run_obj.get("state") or "").strip().upper()
+            r_tier = run_obj.get("trainingTier") or run_obj.get("training_tier")
+            if r_state not in ("ACTIVE", "RUNNING", "READY"):
+                return False
+            if not _matches_free_tier_value(r_tier):
+                return False
+            r_model = run_obj.get("baseModel") or run_obj.get("base_model")
+            if r_model is not None and str(r_model).strip() and str(r_model).strip() != cfg.base_model:
+                return False
+
+        return True
+
+    return _probe
+
+
 @dataclass
 class FreeSessionGuard:
     """
     Synchronized, immutable-binding guard for active Free Serverless Training sessions.
     Enforces:
-      - Complete validated `training_session_name` (`accounts/<acct>/trainingSessions/ts-...`),
+      - Complete validated `training_session_name` (`accounts/<acct>/trainingSessions/ts-<dns>`),
         canonical `run_id` (`run-<32 hex>`), and independent 8-hex `client_session_id` (`tc.session_id`).
       - Private, empty-at-construction checkpoint registries (cannot be pre-populated externally — Astra M3).
       - Exact SDK-qualified `<acct>/<run_id>/<name>-<client_session_id>` binding for sampler
         checkpoints and unsuffixed `<acct>/<run_id>/<name>` for DCP checkpoints (Astra C3).
       - Mandatory live liveness probe reconciled under lock immediately before EVERY sampling call (Astra C1).
+      - Secret redaction on all raised error messages (Astra M2).
     """
 
     config: FireworksRunConfig
@@ -171,7 +336,7 @@ class FreeSessionGuard:
         if m is None or m.group(1) != self.config.account_id:
             raise BillingGuardError(
                 f"Invalid training_session_name {self.training_session_name!r}: expected "
-                f"'accounts/{self.config.account_id}/trainingSessions/ts-<id>'."
+                f"'accounts/{self.config.account_id}/trainingSessions/ts-<lowercase-dns-label>' (<=63 chars)."
             )
         if not self.run_id or not SERVERLESS_RUN_ID_RE.fullmatch(self.run_id):
             raise BillingGuardError(
@@ -256,8 +421,9 @@ class FreeSessionGuard:
                 is_live = bool(self.session_active_probe())
             except Exception as exc:
                 raise BillingGuardError(
-                    f"BLOCKED: Unable to reconcile active free training run status ({exc}); refusing sampling fail-closed."
-                ) from exc
+                    f"BLOCKED: Unable to reconcile active free training run status "
+                    f"({type(exc).__name__}: {redact_secrets(str(exc))}); refusing sampling fail-closed."
+                ) from None
             if not is_live:
                 self._session_active = False
                 raise BillingGuardError(

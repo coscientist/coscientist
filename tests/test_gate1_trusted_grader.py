@@ -1125,3 +1125,60 @@ def test_pass9_h95_m91_l91_regressions(grader: TrustedGrader, simple_true_spec: 
         g_m91 = grader.grade(spec=simple_true_spec, candidate_code=cand_ok)
         assert g_m91.verified is False and g_m91.outcome == GradeOutcome.SANDBOX_ERROR
         monkeypatch.undo()
+
+
+def test_pass10_h104_m102_kernel_expr_fp_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 10 Gate 1 regressions:
+      - H10.4: Recursive structural zero matcher blocks `x / ((0 : ℝ) ^ 2)`, `x / (0 : ℝ) ^ ((2 : ℕ))`,
+               `(((0 : ℝ) ^ 2))⁻¹` while ALLOWING `((0 : ℝ) ^ 2 + 1)⁻¹` and `x / (0 : ℝ) ^ 0`!
+      - M10.2: Malformed whitespace-padded import `["Spec", " Lean.Meta"]` rejected; object-valued
+               `error` in negative checker JSON returns `SANDBOX_ERROR` instead of raising `AttributeError`!
+      - H10.2/H10.3: Kernel `target_expr_sha256` from `coscientist-checker --spec-only` equates
+                     `∀ x y : Nat, x + y = y + x` with `∀ a : Nat, ∀ b : Nat, a + b = b + a` and
+                     distinguishes `∀ x y : Nat, x = 0 → ∀ n < x, False` from `∀ x y : Nat, x = 0 → ∀ n < y, False`!
+    """
+    from coscientist.grader import trusted_grader as tg_mod
+    from coscientist.grader.sandbox import SandboxResult
+
+    # H10.4: Positive power nesting blocked; `+ 1` compound inverse allowed!
+    for must_block in (
+        "∀ (x : ℝ), 0 < x → x / ((0 : ℝ) ^ 2) = 0",
+        "∀ (x : ℝ), 0 < x → x / (0 : ℝ) ^ ((2 : ℕ)) = 0",
+        "∀ (x : ℝ), 0 < x → x * (((0 : ℝ) ^ 2))⁻¹ = 0",
+    ):
+        rep = screen_mathlib_junk_values(must_block)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings), must_block
+
+    for must_allow in (
+        "∀ (x : ℝ), 0 < x → x * ((0 : ℝ) ^ 2 + 1)⁻¹ = x",
+        "∀ (x : ℝ), 0 < x → x / (0 : ℝ) ^ 0 = x",
+    ):
+        rep_ok = screen_mathlib_junk_values(must_allow)
+        assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_ok.findings), must_allow
+
+    # M10.2: Padded import `" Lean.Meta"` rejected; object-valued negative `error` returns SANDBOX_ERROR cleanly!
+    cand_ok = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n"
+    for bad_json in (
+        '{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 1, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Spec", " Lean.Meta"]}',
+        '{"ok": false, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 0, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Spec"], "error": {"msg": "bad"}}',
+    ):
+        monkeypatch.setattr(
+            tg_mod,
+            "run_sandboxed_checker",
+            lambda *a, _j=bad_json, **kw: SandboxResult(0, _j, "", False, 0.01, "macos-seatbelt"),
+        )
+        g_m102 = grader.grade(spec=simple_true_spec, candidate_code=cand_ok)
+        assert g_m102.verified is False and g_m102.outcome == GradeOutcome.SANDBOX_ERROR
+        monkeypatch.undo()
+
+    # H10.2/H10.3: Kernel Expr canonical SHA-256 matches curried/alpha-equivalent propositions and separates non-equivalent ones!
+    p_eq1 = grader.prepare_locked_spec(ProblemSpec(problem_id="p10_eq1", imports=("Init",), target_statement="∀ x y : Nat, x + y = y + x"))
+    p_eq2 = grader.prepare_locked_spec(ProblemSpec(problem_id="p10_eq2", imports=("Init",), target_statement="∀ a : Nat, ∀ b : Nat, a + b = b + a"))
+    assert p_eq1.error is None and p_eq2.error is None
+    assert len(p_eq1.target_expr_sha256) == 64 and p_eq1.target_expr_sha256 == p_eq2.target_expr_sha256
+
+    p_neq1 = grader.prepare_locked_spec(ProblemSpec(problem_id="p10_neq1", imports=("Init",), target_statement="∀ x y : Nat, x = 0 → ∀ n < x, False"))
+    p_neq2 = grader.prepare_locked_spec(ProblemSpec(problem_id="p10_neq2", imports=("Init",), target_statement="∀ x y : Nat, x = 0 → ∀ n < y, False"))
+    assert p_neq1.error is None and p_neq2.error is None
+    assert p_neq1.target_expr_sha256 != p_neq2.target_expr_sha256

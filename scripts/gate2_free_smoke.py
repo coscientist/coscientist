@@ -261,7 +261,11 @@ def _run_with_deadline(
     *,
     future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
 ) -> Any:
-    """Bound blocking SDK calls with a real wall deadline (Astra H1)."""
+    """
+    Bound blocking SDK calls with a real wall deadline (Astra H1 & Pass 10 L10.4).
+    Uses `concurrent.futures.wait()` BEFORE `.result()` so settled `TimeoutError` raised by `fn()`
+    preserves its exact diagnostic message instead of being mislabeled as an elapsed deadline!
+    """
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -269,9 +273,10 @@ def _run_with_deadline(
     if future_sink is not None:
         future_sink.append((label, fut))
     try:
-        return fut.result(timeout=timeout_s)
-    except concurrent.futures.TimeoutError as exc:
-        raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).") from exc
+        done_set, _ = concurrent.futures.wait([fut], timeout=timeout_s)
+        if fut not in done_set:
+            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
+        return fut.result()
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
 
@@ -795,17 +800,11 @@ def execute_smoke(
                 )
             service_session_verified = True
         else:
-            reservation_attempted = True
-            service = _run_with_deadline(
-                lambda: FiretitanServiceClient(
-                    api_key=api_key,
-                    base_url="https://api.fireworks.ai/training/v1/serverless",
-                ),
-                _remaining(),
-                "init_training_service",
-                future_sink=in_flight_remote,
+            # Fail closed: require reserved-session flow so immutable reservation & verified close always run (Astra Pass 10 M10.1)!
+            raise BillingGuardError(
+                "Installed Fireworks SDK must support both `reserve_training_session` and "
+                "`FiretitanServiceClient.from_reserved_training_session` for fail-closed Gate 2 execution."
             )
-            service_session_verified = True
         _check_deadline_after("init_training_service")
 
         actual_session_name = getattr(service, "training_session_name", None) or reserved_session_name
@@ -1511,49 +1510,10 @@ def execute_smoke(
                             {"error": summary["session_delete_error"]},
                             journal_errors,
                         )
-        elif service is not None and service_session_verified:
-            # Unreserved fallback flow (when SDK lacks `reserve_training_session`)
-            if unsafe_to_delete:
-                summary["session_deleted"] = False
-                summary["session_delete_error"] = (
-                    summary.get("session_delete_error")
-                    or "Refusing to delete training session while SDK sampler threads or remote futures remain active."
-                )
-            else:
-                svc_del_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
-                try:
-                    _run_with_deadline(
-                        lambda: service.delete_training_session(),
-                        cleanup_timeout_s,
-                        "delete_training_session",
-                        future_sink=svc_del_sink,
-                    )
-                    summary["session_deleted"] = True
-                    _safe_append_journal(journal_path, "session_deleted", {"ok": True, "via": "service"}, journal_errors)
-                except Exception as svc_exc:
-                    svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
-                    if svc_del_sink and not svc_del_sink[0][1].done():
-                        summary["pending_work_before_delete"] = True
-                        summary["session_deleted"] = False
-                        summary["session_delete_error"] = f"service delete timed out with active worker ({svc_err})"
-                    else:
-                        summary["session_deleted"] = False
-                        summary["session_delete_error"] = svc_err
-
-            try:
-                ct = _close_timeout()
-                _run_with_deadline(lambda: service.close(), ct, "close_service")
-                if summary.get("service_close_error") is None:
-                    summary["service_closed"] = True
-            except Exception as exc:
-                if isinstance(exc, TimeoutError):
-                    summary["deadline_exceeded"] = True
-                summary["service_closed"] = False
-                summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         else:
             if not reservation_attempted:
                 summary["session_deleted"] = True
-            if summary.get("service_close_error") is None:
+            if summary.get("service_close_error") is None and not unsettled_service_open:
                 summary["service_closed"] = True
 
         if fw is not None:

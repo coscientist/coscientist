@@ -123,6 +123,9 @@ def _make_gate3_sdk_double(
             events["fw_closed"] = True
 
     class _FakeSampler:
+        def __init__(self, route: str = ""):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kwargs):
             events["sample_calls"] = int(events["sample_calls"]) + 1
             seq = SimpleNamespace(tokens=[10, 20, 200006], logprobs=[-0.1, -0.2, -0.05])
@@ -162,7 +165,7 @@ def _make_gate3_sdk_double(
             return tc
 
         def create_sampling_client(self, *, model_path, tokenizer):
-            return _FakeSampler()
+            return _FakeSampler(route=f"{self.training_session_name}/checkpoints/{model_path}")
 
         def delete_training_session(self):
             if service_delete_fails:
@@ -704,6 +707,7 @@ def test_pass6_gate3_c1_h3_m2_l1_regressions(tmp_path: Path, monkeypatch: pytest
     class _NullingSampler:
         def __init__(self, inner):
             self._inner = inner
+            self.deployment_sampler = inner.deployment_sampler
             self._loop_thread = alive_t
             self._pending_lock = threading.Lock()
             self._pending = set()
@@ -1115,3 +1119,120 @@ def test_pass9_gate3_c91_h91_h92_h94_m92_m93_regressions(tmp_path: Path) -> None
     assert r_m92["session_deleted"] is True
     assert len(ev_m92["deleted_sessions"]) == 1
     assert r_m92["gate_passed"] is False
+
+
+def test_pass10_gate3_h102_h103_l102_l104_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 10 Gate 3 regressions:
+      - H10.2: Mismatched bounded-quantifier quarantine (`∀ x y : Nat, x = 0 → ∀ n < x, False` vs `... n < y`)
+               rejected BEFORE session reservation!
+      - H10.3: Curried equivalent duplicate (`∀ x y : Nat, x + y = y + x` vs `∀ a : Nat, ∀ b : Nat, a + b = b + a`)
+               rejected BEFORE session reservation!
+      - L10.2: Sub-10ms `op_timeout_s=0.002` is NOT enlarged to 10ms!
+      - L10.4: Settled `TimeoutError` from `service.close()` preserves original message!
+    """
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p10")
+    case1 = _make_gate3_case()
+
+    # (a) H10.2: Bounded-quantifier mismatch rejected in preflight BEFORE reservation!
+    b_spec = ProblemSpec(
+        problem_id="p10_bounded_x",
+        imports=("Init",),
+        target_statement="∀ x y : Nat, x = 0 → ∀ n < x, False",
+    )
+    b_bad_q = BenchmarkItem(
+        item_id="p10_bounded_x",
+        project="proj",
+        source_document="doc",
+        theorem_family="fam",
+        statement="∀ x y : Nat, x = 0 → ∀ n < y, False",
+        dependency_closure=frozenset({"Init"}),
+        dependency_extraction_complete=True,
+    )
+    b_case = AnalysisBenchmarkCase(
+        spec=b_spec,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=b_bad_q,
+    )
+    sdk_b, ev_b = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="quarantine_item.statement does not match"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h102_bounded", "Approved", max_turns=1, grader=grader, cases=[b_case], sdk_factory=sdk_b
+        )
+    assert ev_b["reserved_sessions"] == []
+
+    # (b) H10.3: Curried duplicate statements rejected BEFORE reservation!
+    s_cur1 = ProblemSpec(problem_id="p10_cur1", imports=("Init",), target_statement="∀ x y : Nat, x + y = y + x")
+    s_cur2 = ProblemSpec(problem_id="p10_cur2", imports=("Init",), target_statement="∀ a : Nat, ∀ b : Nat, a + b = b + a")
+    c_cur1 = AnalysisBenchmarkCase(
+        spec=s_cur1,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=BenchmarkItem(
+            item_id="p10_cur1", project="p1", source_document="d1", theorem_family="f1",
+            statement=s_cur1.target_statement, dependency_closure=frozenset({"Nat.add_comm"}), dependency_extraction_complete=True,
+        ),
+    )
+    c_cur2 = AnalysisBenchmarkCase(
+        spec=s_cur2,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=BenchmarkItem(
+            item_id="p10_cur2", project="p2", source_document="d2", theorem_family="f2",
+            statement=s_cur2.target_statement, dependency_closure=frozenset({"Nat.add_comm"}), dependency_extraction_complete=True,
+        ),
+    )
+    sdk_cur, ev_cur = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="duplicate"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h103_curried", "Approved", max_turns=1, grader=grader, cases=[c_cur1, c_cur2], sdk_factory=sdk_cur
+        )
+    assert ev_cur["reserved_sessions"] == []
+
+    # (c) L10.2: 2ms `op_timeout_s` with 6ms prompt counter rejects BEFORE reservation!
+    sdk_2ms, ev_2ms = _make_gate3_sdk_double()
+    orig_br2 = sdk_2ms["build_renderer"]
+
+    def _br_6ms(tok, m, rn):
+        r = orig_br2(tok, m, rn)
+        orig_p = r.build_generation_prompt
+
+        def _p6(msgs):
+            time.sleep(0.006)
+            return orig_p(msgs)
+
+        r.build_generation_prompt = _p6
+        return r
+
+    sdk_2ms["build_renderer"] = _br_6ms
+    assert grader.prepare_locked_spec(case1.spec).error is None
+    r_2ms = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "l102_2ms", "Approved", max_turns=1, op_timeout_s=0.002, grader=grader, cases=[case1], sdk_factory=sdk_2ms
+    )
+    assert ev_2ms["reserved_sessions"] == []
+    assert r_2ms["gate_passed"] is False
+
+    # (d) L10.4: Settled TimeoutError from `service.close()` preserves original message!
+    sdk_l104, _ = _make_gate3_sdk_double()
+    orig_svc_l104 = sdk_l104["FiretitanServiceClient"]
+
+    class _SettledMsgSvc(orig_svc_l104):  # type: ignore[valid-type,misc]
+        def close(self):
+            raise TimeoutError("g3 custom settled timeout")
+
+    sdk_l104["FiretitanServiceClient"] = _SettledMsgSvc
+    r_l104 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "l104_g3_msg", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_l104
+    )
+    assert any("g3 custom settled timeout" in e for e in r_l104["cleanup_errors"])
+    assert not any("exceeded deadline" in e for e in r_l104["cleanup_errors"])

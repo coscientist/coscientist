@@ -24,7 +24,7 @@ from coscientist.grader.sandbox import (
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v5_kernel_witness_bounds"
+_POLICY_VERSION = "v6_kernel_expr_fp"
 _SOURCE_SORRY_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_.'])(?:_root_\.)?(?:sorry|admit)"
@@ -46,6 +46,7 @@ _RESERVED_SPEC_IDENT_RE = re.compile(
 )
 _COMPILER_SORRY_WARN_RE = re.compile(r"declaration uses [`']sorry[`']")
 _ALLOWED_SPEC_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_VALID_LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -197,6 +198,7 @@ class PreparedSpec:
     timed_out: bool = False
     infrastructure_failure: bool = False
     failure_phase: str = "spec_compile"
+    target_expr_sha256: str = ""
 
 
 class TrustedGrader:
@@ -245,7 +247,7 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v5"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v6"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -436,10 +438,13 @@ class TrustedGrader:
                 if not isinstance(meta, dict):
                     return None
                 actual_sha = _sha256_file(spec_olean)
+                cached_expr_sha = meta.get("target_expr_sha256")
                 if (
                     meta.get("policy_version") == _POLICY_VERSION
                     and meta.get("spec_sha256") == spec_sha
                     and meta.get("spec_olean_sha256") == actual_sha
+                    and isinstance(cached_expr_sha, str)
+                    and len(cached_expr_sha) == 64
                 ):
                     return PreparedSpec(
                         spec_dir=entry_dir,
@@ -449,6 +454,7 @@ class TrustedGrader:
                         cache_hit=True,
                         duration_s=time.monotonic() - t0,
                         sandbox_backend=str(meta.get("sandbox_backend", self._default_sandbox_backend)),
+                        target_expr_sha256=cached_expr_sha,
                     )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 return None
@@ -663,6 +669,8 @@ class TrustedGrader:
                         isinstance(raw_axioms, list)
                         and all(isinstance(ax, str) and ax in _ALLOWED_SPEC_AXIOMS for ax in raw_axioms)
                     )
+                    raw_canon_expr = audit_payload.get("target_canonical_expr")
+                    canon_expr_valid = isinstance(raw_canon_expr, str) and bool(raw_canon_expr.strip())
                     audit_ok = (
                         audit_sb.returncode == 0
                         and audit_payload.get("ok") is True
@@ -671,9 +679,14 @@ class TrustedGrader:
                         and type(audit_payload.get("spec_replayed_constants")) is int
                         and audit_payload["spec_replayed_constants"] >= 1
                         and axioms_valid
+                        and canon_expr_valid
                     )
                     if not audit_ok:
-                        if audit_sb.returncode == 0 and audit_payload.get("ok") is True:
+                        raw_audit_err = audit_payload.get("error")
+                        if (
+                            (audit_sb.returncode == 0 and audit_payload.get("ok") is True)
+                            or (raw_audit_err is not None and not isinstance(raw_audit_err, str))
+                        ):
                             return PreparedSpec(
                                 spec_dir=entry_dir,
                                 spec_olean=spec_olean,
@@ -684,7 +697,7 @@ class TrustedGrader:
                                 sandbox_backend=audit_sb.sandbox_backend,
                                 error=(
                                     "Locked Spec kernel audit protocol violation: mismatched expected_const, "
-                                    "submission_const, replay count, or disallowed/malformed axioms."
+                                    "submission_const, replay count, target_canonical_expr, error type, or disallowed/malformed axioms."
                                 ),
                                 infrastructure_failure=True,
                                 failure_phase="spec_verify",
@@ -697,10 +710,11 @@ class TrustedGrader:
                             cache_hit=False,
                             duration_s=time.monotonic() - t0,
                             sandbox_backend=audit_sb.sandbox_backend,
-                            error=audit_payload.get("error") or "Locked Spec failed kernel replay / axiom audit.",
+                            error=raw_audit_err or "Locked Spec failed kernel replay / axiom audit.",
                             failure_phase="spec_verify",
                         )
 
+                    target_expr_sha = _sha256_bytes(str(raw_canon_expr).encode("utf-8"))
                     olean_sha = _sha256_file(tmp_olean)
                     if entry_dir.exists():
                         try:
@@ -722,6 +736,7 @@ class TrustedGrader:
                                 "policy_version": _POLICY_VERSION,
                                 "spec_sha256": spec_sha,
                                 "spec_olean_sha256": olean_sha,
+                                "target_expr_sha256": target_expr_sha,
                                 "toolchain": self.toolchain,
                                 "lean_binary_version": self._lean_binary_version,
                                 "sandbox_backend": sb.sandbox_backend,
@@ -744,6 +759,7 @@ class TrustedGrader:
                         cache_hit=False,
                         duration_s=time.monotonic() - t0,
                         sandbox_backend=sb.sandbox_backend,
+                        target_expr_sha256=target_expr_sha,
                     )
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -1089,8 +1105,8 @@ class TrustedGrader:
                 except json.JSONDecodeError:
                     payload = None
 
-            # Strict schema check for positive checker verdicts (closes Astra H5, Pass 5 L1 & Pass 9 M9.1):
-            # validates exact constants, strict int replay counts, allowlisted axioms, and direct Spec import!
+            # Strict schema check for positive checker verdicts (closes Astra H5, Pass 5 L1, Pass 9 M9.1 & Pass 10 M10.2):
+            # validates exact constants, strict int replay counts, allowlisted axioms, exact unpadded valid module imports!
             raw_axioms = payload.get("axioms") if payload is not None else None
             raw_imports = payload.get("candidate_imports") if payload is not None else None
             axioms_ok = isinstance(raw_axioms, list) and all(
@@ -1098,7 +1114,12 @@ class TrustedGrader:
             )
             imports_ok = (
                 isinstance(raw_imports, list)
-                and all(isinstance(imp, str) and bool(imp.strip()) for imp in raw_imports)
+                and all(
+                    isinstance(imp, str)
+                    and imp == imp.strip()
+                    and bool(_VALID_LEAN_MODULE_RE.fullmatch(imp))
+                    for imp in raw_imports
+                )
                 and spec_module in raw_imports
                 and not any(imp.split(".", 1)[0] in ("Lean", "Lake", "Elan") for imp in raw_imports)
             )
@@ -1114,11 +1135,18 @@ class TrustedGrader:
                 and axioms_ok
                 and imports_ok
             )
+            negative_error_malformed = (
+                payload is not None
+                and payload.get("ok") is False
+                and payload.get("error") is not None
+                and not isinstance(payload.get("error"), str)
+            )
 
             if (
                 _is_sandbox_startup_error(ver_sb.returncode, ver_sb.stderr, ver_sb.sandbox_backend)
                 or payload is None
                 or (payload.get("ok") is True and not positive_schema_valid)
+                or negative_error_malformed
             ):
                 return GradeResult(
                     **base_fields,

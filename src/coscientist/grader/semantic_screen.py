@@ -397,11 +397,87 @@ class StructuredAnalysisProblem(BaseModel):
         )
 
 
+def _consume_balanced_type_ascription(text: str, colon_pos: int) -> tuple[bool, int]:
+    """Consume `: <Type>` inside a parenthesized expression up to its closing `)` (rejects top-level `,`, `;`, `:=`)."""
+    n = len(text)
+    if colon_pos >= n or text[colon_pos] != ":" or text.startswith(":=", colon_pos):
+        return False, colon_pos
+    k = colon_pos + 1
+    while k < n and text[k].isspace():
+        k += 1
+    ty_start = k
+    ty_stack: list[str] = []
+    ty_pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+    ty_closing = set(ty_pairs.values())
+    while k < n:
+        ch_t = text[k]
+        if not ty_stack:
+            if ch_t == ")":
+                break
+            if ch_t in (",", ";") or text.startswith(":=", k):
+                return False, colon_pos
+        if ch_t in ty_pairs:
+            ty_stack.append(ty_pairs[ch_t])
+            k += 1
+        elif ch_t in ty_closing:
+            if not ty_stack or ty_stack[-1] != ch_t:
+                return False, colon_pos
+            ty_stack.pop()
+            k += 1
+        else:
+            k += 1
+    if ty_stack or text[ty_start:k].strip() == "":
+        return False, colon_pos
+    return True, k
+
+
+def _match_positive_int_expr_at(text: str, pos: int) -> tuple[bool, int]:
+    """
+    Recursive matcher for positive integer literal expressions: `1`, `2`, `(2)`, `(2 : ℕ)`, `((2 : ℕ))`.
+    Rejects `0`, decimals (`2.5`), compound expressions (`(2 + 1)`), and identifiers.
+    """
+    n = len(text)
+    i = pos
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n:
+        return False, pos
+    if text[i] in "123456789":
+        j = i + 1
+        while j < n and text[j].isdigit():
+            j += 1
+        if j < n and (text[j].isalpha() or text[j] == "_"):
+            return False, pos
+        if j < n and text[j] == "." and j + 1 < n and text[j + 1].isdigit():
+            return False, pos
+        return True, j
+    if text[i] == "(":
+        ok_in, end_in = _match_positive_int_expr_at(text, i + 1)
+        if not ok_in:
+            return False, pos
+        j = end_in
+        while j < n and text[j].isspace():
+            j += 1
+        if j < n and text[j] == ":" and not text.startswith(":=", j):
+            ok_ty, end_ty = _consume_balanced_type_ascription(text, j)
+            if not ok_ty:
+                return False, pos
+            j = end_ty
+            while j < n and text[j].isspace():
+                j += 1
+        if j < n and text[j] == ")":
+            return True, j + 1
+    return False, pos
+
+
 def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
     """
-    Recursive matcher for arbitrarily nested/spaced/typed literal zero expressions:
-      `0`, `(0)`, `( (0 : ℝ) )`, `((0) : ℝ)`, `((( 0 ) : ℝ))`, etc. (closes Astra Pass 5 M3 & Pass 6 M4).
-    Rejects decimals (`0.5`), compound expressions (`(0 + 1)`), and multi-digit literals (`10`, `01`).
+    Recursive structural matcher for literal-zero expressions (closes Astra M6, Pass 5 M3, Pass 6 M4,
+    Pass 7 M4, Pass 8 M8.1, Pass 9 H9.5 & Pass 10 H10.4):
+      - Base literal: `0` (rejecting `0.5`, `01`, `10`, `(0 + 1)`)
+      - Parenthesized / typed zero: `(0)`, `(0 : ℝ)`, `(0 : (ℝ × ℝ))`, `(((0 : ℝ) ^ 2))`
+      - Positive literal integer powers of zero: `(0 : ℝ) ^ 2`, `(0 : ℝ) ^ ((2 : ℕ))`
+      - Explicitly REJECTS `0 ^ 0` (`= 1`) and compound expressions like `((0 : ℝ) ^ 2 + 1)`!
     """
     n = len(text)
     i = pos
@@ -410,69 +486,71 @@ def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
     if i >= n:
         return False, pos
 
-    # Base case: bare `0`
+    atom_ok = False
+    atom_end = pos
+
+    # 1. Base literal `0`
     if text[i] == "0":
         if i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
             return False, pos
         if i + 1 < n and text[i + 1] == "." and i + 2 < n and text[i + 2].isdigit():
             return False, pos
-        return True, i + 1
+        atom_ok, atom_end = True, i + 1
 
-    # Recursive case: `(` <zero_expr> [ `:` <Type> ] `)`
-    if text[i] == "(":
+    # 2. Parenthesized zero expression `( <zero_expr> [ : <Type> ] )`
+    elif text[i] == "(":
         ok_inner, end_inner = _match_parenthesized_zero_at(text, i + 1)
         if not ok_inner:
             return False, pos
         j = end_inner
         while j < n and text[j].isspace():
             j += 1
-        # Optional type ascription `: <Type>` inside the parens — supports ANY balanced Lean type
-        # expression including product `(ℝ × ℝ)`, function `(ℕ → ℝ)`, and applied types (closes Astra Pass 8 M8.1)!
         if j < n and text[j] == ":" and not text.startswith(":=", j):
-            k = j + 1
-            while k < n and text[k].isspace():
-                k += 1
-            ty_start = k
-            ty_stack: list[str] = []
-            ty_pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
-            ty_closing = set(ty_pairs.values())
-            while k < n:
-                ch_t = text[k]
-                if not ty_stack:
-                    if ch_t == ")":
-                        break
-                    if ch_t in (",", ";") or text.startswith(":=", k):
-                        return False, pos
-                if ch_t in ty_pairs:
-                    ty_stack.append(ty_pairs[ch_t])
-                    k += 1
-                elif ch_t in ty_closing:
-                    if not ty_stack or ty_stack[-1] != ch_t:
-                        return False, pos
-                    ty_stack.pop()
-                    k += 1
-                else:
-                    k += 1
-            if ty_stack or text[ty_start:k].strip() == "":
+            ok_ty, end_ty = _consume_balanced_type_ascription(text, j)
+            if not ok_ty:
                 return False, pos
-            j = k
+            j = end_ty
             while j < n and text[j].isspace():
                 j += 1
+        # Must close IMMEDIATELY at `)` — rejecting `((0 : ℝ) ^ 2 + 1)` cleanly!
         if j < n and text[j] == ")":
-            return True, j + 1
-    return False, pos
+            atom_ok, atom_end = True, j + 1
+
+    if not atom_ok:
+        return False, pos
+
+    # 3. Handle trailing exponentiation `^ <exp>` (higher precedence than `/` and `⁻¹`!):
+    #    - `zero ^ <positive_int>` -> still evaluates to literal zero!
+    #    - `zero ^ <anything else>` (e.g. `0 ^ 0 = 1` or `0 ^ n` with symbolic `n`) -> NOT guaranteed zero!
+    cur_end = atom_end
+    while True:
+        j = cur_end
+        while j < n and text[j].isspace():
+            j += 1
+        if j < n and text[j] == "^":
+            ok_pos_exp, end_pos_exp = _match_positive_int_expr_at(text, j + 1)
+            if ok_pos_exp:
+                # Reject compound exponent like `^ 2 + ...`? No, `+` has lower precedence than `^`,
+                # so `0 ^ 2 + 1` parses as `(0 ^ 2) + 1`, NOT `0 ^ (2 + 1)`!
+                # Only reject if immediately followed by another `^` that could make exponent 0 (e.g. `0 ^ (2 ^ 0)` handled recursively).
+                cur_end = end_pos_exp
+                continue
+            return False, pos
+        break
+
+    return True, cur_end
 
 
 def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
     """
-    Precise literal-zero division/inverse detector (closes Astra M6, Pass 5 M3 & Pass 6 M4):
-    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `x / ( (0 : ℝ) )`, `x / ((0) : ℝ)`,
-      `0⁻¹`, and arbitrarily spaced `(   0   : ℝ)⁻¹` (no fixed 64-char lookback window!).
-    - Does NOT falsely flag `x / (0 + 1)`, `x / (0 : ℝ) ^ 0`, `x / 0 ^ 0`, `10⁻¹`, or `x / 0.5`.
+    Structurally sound literal-zero division/inverse detector (closes Astra Pass 10 H10.4):
+    - Catches `/ 0`, `x / ((0 : ℝ) ^ 2)`, `x / (0 : ℝ) ^ ((2 : ℕ))`, `(((0 : ℝ) ^ 2))⁻¹`,
+      `0⁻¹`, and arbitrarily spaced/typed nested zero expressions.
+    - Allows `x / (0 : ℝ) ^ 0`, `((0 : ℝ) ^ 2 + 1)⁻¹`, `x / (0 + 1)`, `10⁻¹`, `x / 0.5`.
     """
     n = len(cleaned)
 
-    # 1. Literal zero (or literal zero raised to positive power like `(0 : ℝ) ^ 2`) followed by `⁻¹`
+    # 1. Literal zero expression followed by `⁻¹` (unbounded balanced-paren scan backwards)
     idx = 0
     while idx < n:
         pos = cleaned.find("⁻¹", idx)
@@ -501,41 +579,13 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
             ok, end_p = _match_parenthesized_zero_at(cleaned, cand_start)
             if ok and cleaned[end_p:pos].strip() == "":
                 return True, cleaned[:cand_start].count("\n") + 1
-            # Also catch `((0 : ℝ) ^ k)⁻¹` for positive exponent `k >= 1`!
-            if cleaned[cand_start] == "(" and cleaned[j] == ")":
-                inner_expr = cleaned[cand_start + 1 : j].strip()
-                ok_z, end_z = _match_parenthesized_zero_at(inner_expr, 0)
-                if ok_z:
-                    inner_tail = inner_expr[end_z:].lstrip()
-                    if inner_tail.startswith("^"):
-                        exp_ok_zero, exp_end_zero = _match_parenthesized_zero_at(inner_tail, 1)
-                        is_exp_zero = exp_ok_zero and inner_tail[exp_end_zero:].strip() == ""
-                        if not is_exp_zero:
-                            return True, cleaned[:cand_start].count("\n") + 1
         idx = pos + 2
 
-    # 2. Division `/` followed by literal zero (bare or arbitrarily nested/typed parens),
-    #    allowing ONLY literal `^ 0` (`0 ^ 0 = 1`) while catching `0 ^ k` for positive powers
-    #    like `x / (0 : ℝ) ^ 2 = 0` (closes Astra Pass 9 H9.5!).
+    # 2. Division `/` followed by literal zero expression (including `(0 : ℝ) ^ 2`, `((0 : ℝ) ^ 2)`, `(0 : ℝ) ^ ((2 : ℕ))`)
     for m in re.finditer(r"(?<!/)/(?![/*])", cleaned):
-        ok, end_p = _match_parenthesized_zero_at(cleaned, m.end())
-        if not ok:
-            continue
-        tail = cleaned[end_p:].lstrip()
-        if tail.startswith("^"):
-            # Skip ONLY if the exponent is literally zero (e.g., `x / (0 : ℝ) ^ 0 = x / 1`).
-            exp_ok_zero, exp_end_zero = _match_parenthesized_zero_at(tail, 1)
-            if exp_ok_zero:
-                after_exp = tail[exp_end_zero:].lstrip()
-                if not after_exp or after_exp[0] not in ("+", "-", "*", "/", "^"):
-                    continue
-            # Catch positive integer literal powers (`^ 1`, `^ 2`, `^ (2 : ℕ)`, ...) where `0 ^ k = 0`!
-            exp_after_caret = tail[1:].lstrip()
-            m_pos_int = re.match(r"^\(?\s*([1-9]\d*)\s*(?::[^)]*)?\)?(?![A-Za-z0-9_.])", exp_after_caret)
-            if m_pos_int:
-                return True, cleaned[: m.start()].count("\n") + 1
-            continue
-        return True, cleaned[: m.start()].count("\n") + 1
+        ok, _end_p = _match_parenthesized_zero_at(cleaned, m.end())
+        if ok:
+            return True, cleaned[: m.start()].count("\n") + 1
 
     return False, 0
 

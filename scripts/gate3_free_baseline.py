@@ -43,7 +43,7 @@ from coscientist.fireworks_guard import (
     wait_sdk_future_settled,
 )
 from coscientist.fireworks_solver import GuardedFreeSessionSolver
-from coscientist.grader import TrustedGrader
+from coscientist.grader import ProblemSpec, TrustedGrader
 from coscientist.harness import HarnessMode, OrchestrationHarness
 from coscientist.quarantine import statement_fingerprint
 
@@ -64,6 +64,7 @@ def _run_with_deadline(
     *,
     future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
 ) -> Any:
+    """Bound blocking calls and preserve settled TimeoutError messages verbatim (Astra Pass 10 L10.4)."""
     if timeout_s <= 0:
         raise TimeoutError(f"Deadline already expired before {label}.")
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -71,9 +72,10 @@ def _run_with_deadline(
     if future_sink is not None:
         future_sink.append((label, fut))
     try:
-        return fut.result(timeout=timeout_s)
-    except concurrent.futures.TimeoutError as exc:
-        raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).") from exc
+        done_set, _ = concurrent.futures.wait([fut], timeout=timeout_s)
+        if fut not in done_set:
+            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
+        return fut.result()
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
 
@@ -216,13 +218,35 @@ def execute_gate3_baseline(
 
     active_grader = grader if grader is not None else TrustedGrader()
 
-    # Preflight compile/validate EVERY locked Spec locally BEFORE creating any Fireworks client or session (Astra Pass 6 H5)!
+    # Preflight compile/validate EVERY locked Spec locally AND enforce Lean-kernel de Bruijn Expr
+    # equivalence for quarantine metadata and duplicate detection BEFORE reserving any session (Astra Pass 6 H5 & Pass 10 H10.2/H10.3)!
+    seen_kernel_fps: dict[str, str] = {}
     for c in active_cases:
         prepared = active_grader.prepare_locked_spec(c.spec)
-        if prepared.error is not None or prepared.timed_out or prepared.infrastructure_failure:
+        if prepared.error is not None or prepared.timed_out or prepared.infrastructure_failure or not prepared.target_expr_sha256:
             raise ValueError(
                 f"Preflight rejected invalid/uncompilable Spec for {c.spec.problem_id!r}: {prepared.error}"
             )
+        if c.quarantine_item.statement != c.spec.target_statement:
+            q_spec = ProblemSpec(
+                problem_id=f"qchk_{c.spec.problem_id}"[:128],
+                imports=c.spec.imports,
+                prelude_code=c.spec.prelude_code,
+                target_statement=c.quarantine_item.statement,
+                spec_provenance_reviewed=c.spec.spec_provenance_reviewed,
+            )
+            q_prep = active_grader.prepare_locked_spec(q_spec)
+            if q_prep.error is not None or not q_prep.target_expr_sha256 or q_prep.target_expr_sha256 != prepared.target_expr_sha256:
+                raise ValueError(
+                    f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                    "Lean-elaborated quarantine_item.statement does not match Spec.TargetStatement."
+                )
+        if prepared.target_expr_sha256 in seen_kernel_fps:
+            raise ValueError(
+                f"Preflight rejected duplicate Lean-equivalent target statement in Gate 3 suite: "
+                f"{c.spec.problem_id!r} collides with {seen_kernel_fps[prepared.target_expr_sha256]!r} in kernel Expr."
+            )
+        seen_kernel_fps[prepared.target_expr_sha256] = c.spec.problem_id
 
     api_key = os.environ.get("FIREWORKS_API_KEY")
     if not api_key and sdk_factory is None:
@@ -324,8 +348,10 @@ def execute_gate3_baseline(
 
         pre_ord = OrchestrationHarness(grader=active_grader, mode=HarnessMode.ORDINARY, prompt_token_counter=_exact_prompt_len)
         pre_per = OrchestrationHarness(grader=active_grader, mode=HarnessMode.PERSISTENT, prompt_token_counter=_exact_prompt_len)
-        # Bound total preflight prompt counting with op_timeout_s BEFORE reserving any session (Astra Pass 9 M9.3)!
-        preflight_deadline = time.monotonic() + max(0.01, op_timeout_s)
+        # Bound total preflight prompt counting with exact `op_timeout_s` (no 10ms floor — Astra Pass 9 M9.3 & Pass 10 L10.2)!
+        if op_timeout_s <= 0:
+            raise TimeoutError(f"Invalid non-positive op_timeout_s ({op_timeout_s}).")
+        preflight_deadline = time.monotonic() + op_timeout_s
         for case in active_cases:
             for mode_name, h_chk in (("ordinary", pre_ord), ("persistent", pre_per)):
                 rem_pre = preflight_deadline - time.monotonic()

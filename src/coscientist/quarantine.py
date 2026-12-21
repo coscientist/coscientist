@@ -11,6 +11,64 @@ from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 # Matches Unicode Lean identifiers (including Greek letters like ε, δ, α, β — closes Astra H8).
 _IDENT_RE = re.compile(r"[^\W\d_][\w']*|_[\w']+", re.UNICODE)
+_BOUNDED_QUANT_OP_RE = re.compile(r"^(?:<=|>=|!=|<|>|≤|≥|≠|∈|∉|⊆|⊂|⊇|⊃|=)")
+
+
+def _strip_comments_preserve_literals(src: str) -> str:
+    """
+    Strip ONLY Lean `--` line comments and nested `/- ... -/` block comments while PRESERVING
+    string literals (`"abc"` != `"def"`), raw strings, and character literals verbatim
+    (closes Astra Pass 10 H10.2!).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if src[i : i + 2] == "/-":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/-":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "-/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        if ch == "«":
+            j = i + 1
+            while j < n and src[j] != "»":
+                j += 1
+            if j < n:
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif src[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _split_top_level_colon(inner: str) -> tuple[str, str] | None:
@@ -33,19 +91,18 @@ def _expand_binder_segment(
     seg: str,
     env: dict[str, str],
     counter: list[int],
-) -> tuple[str, dict[str, str]]:
+) -> tuple[list[str], dict[str, str]]:
     """
-    Lexically-scoped, canonical binder-list normalizer (closes Astra H8, Pass 8 H8.7 & Pass 9 H9.4):
+    Lexically-scoped, canonical binder-list normalizer returning a LIST of individual binder atoms
+    so `∀ x y : Nat, body` and `∀ a : Nat, ∀ b : Nat, body` curry into IDENTICAL strings
+    (closes Astra H8, Pass 8 H8.7, Pass 9 H9.4 & Pass 10 H10.2/H10.3!):
+    - Handles bounded quantifiers (`∀ n < x, ...`, `∃ n ∈ s, ...`) WITHOUT binding RHS free vars (`x`/`s`)!
     - Handles explicit `(...)`, implicit `{...}`, instance `[...]`, AND unparenthesized `x y : Nat`.
-    - Expands multi-variable binder groups (`∀ x y : Nat` / `∀ (x y : Nat)`) into individual
-      canonical single-variable binders `(__v1 : Nat) (__v2 : Nat)` (or `{__v1 : Nat}` for implicit)
-      so `∀ x y : Nat` and `∀ (a : Nat) (b : Nat)` produce IDENTICAL fingerprints!
-    - ALWAYS allocates a fresh `__v{k}` in a child scope `child_env` so inner shadowed binders
-      (`∀ x : Nat, (∃ x : Nat, x = 0) ∧ x = x`) alpha-match (`∀ a : Nat, (∃ b : Nat, b = 0) ∧ a = a`)!
+    - ALWAYS allocates fresh `__v{k}` in a child lexical scope so shadowed binders never collide.
     """
     s = seg.strip()
     child_env = dict(env)
-    out_parts: list[str] = []
+    out_binders: list[str] = []
 
     def _emit_group(open_d: str, close_d: str, inner: str) -> None:
         nonlocal child_env
@@ -59,29 +116,47 @@ def _expand_binder_segment(
                     counter[0] += 1
                     fresh = f"__v{counter[0]}"
                     child_env[tok] = fresh
-                    out_parts.append(f"{open_d}{fresh} : {norm_rhs}{close_d}")
+                    out_binders.append(f"{open_d}{fresh} : {norm_rhs}{close_d}")
                 return
-            out_parts.append(f"{open_d}{_rename_expr_scoped(lhs.strip(), child_env, counter)} : {norm_rhs}{close_d}")
-        else:
-            toks = [t for t in inner.split() if t]
-            if open_d == "[" and toks:
-                # Unnamed instance binder `[AddCommMonoid α]`: rename free vars inside without binding!
-                out_parts.append(f"[{_rename_expr_scoped(inner.strip(), child_env, counter)}]")
+            out_binders.append(f"{open_d}{_rename_expr_scoped(lhs.strip(), child_env, counter)} : {norm_rhs}{close_d}")
+            return
+
+        if open_d == "[" and inner.strip():
+            # Unnamed instance binder `[AddCommMonoid α]`: rename free vars inside without binding!
+            out_binders.append(f"[{_rename_expr_scoped(inner.strip(), child_env, counter)}]")
+            return
+
+        # Bounded quantifier check (`n < x`, `n ≤ x`, `x ∈ s`): ONLY bind the LHS variable before the
+        # relation operator, and rename the RHS bound expression using the OUTER/CURRENT `child_env` (Astra Pass 10 H10.2)!
+        m_var = _IDENT_RE.match(inner)
+        if m_var is not None:
+            rest_after_var = inner[m_var.end() :].lstrip()
+            m_op = _BOUNDED_QUANT_OP_RE.match(rest_after_var)
+            if m_op is not None:
+                bound_var = m_var.group(0)
+                op_str = m_op.group(0)
+                rhs_bound = rest_after_var[m_op.end() :].strip()
+                norm_rhs_bound = _rename_expr_scoped(rhs_bound, child_env, counter)
+                counter[0] += 1
+                fresh = f"__v{counter[0]}"
+                child_env[bound_var] = fresh
+                atom = f"{fresh} {op_str} {norm_rhs_bound}"
+                out_binders.append(f"{open_d}{atom}{close_d}" if open_d != "(" else atom)
                 return
-            for tok in toks:
-                if _IDENT_RE.fullmatch(tok):
-                    counter[0] += 1
-                    fresh = f"__v{counter[0]}"
-                    child_env[tok] = fresh
-                    out_parts.append(f"{open_d}{fresh}{close_d}" if open_d != "(" else fresh)
-                else:
-                    out_parts.append(tok)
+
+        for tok in [t for t in inner.split() if t]:
+            if _IDENT_RE.fullmatch(tok):
+                counter[0] += 1
+                fresh = f"__v{counter[0]}"
+                child_env[tok] = fresh
+                out_binders.append(f"{open_d}{fresh}{close_d}" if open_d != "(" else fresh)
+            else:
+                out_binders.append(tok)
 
     i = 0
     n = len(s)
     bracket_pairs = {"(": ")", "{": "}", "[": "]"}
 
-    # Check if segment starts with a bracketed binder group (`(...)`, `{...}`, `[...]`)
     if s and s[0] in bracket_pairs:
         while i < n:
             while i < n and s[i].isspace():
@@ -103,7 +178,6 @@ def _expand_binder_segment(
                 _emit_group(ch, close_d, inner)
                 i = j
             else:
-                # Bare variable(s) between bracketed groups
                 j = i
                 while j < n and not s[j].isspace() and s[j] not in bracket_pairs:
                     j += 1
@@ -112,23 +186,23 @@ def _expand_binder_segment(
                     counter[0] += 1
                     fresh = f"__v{counter[0]}"
                     child_env[tok] = fresh
-                    out_parts.append(fresh)
+                    out_binders.append(fresh)
                 else:
-                    out_parts.append(tok)
+                    out_binders.append(tok)
                 i = j
-        return " ".join(out_parts), child_env
+        return out_binders, child_env
 
-    # Unparenthesized binder segment: e.g. `x y : Nat` -> canonical `(__v1 : Nat) (__v2 : Nat)`!
     _emit_group("(", ")", s)
-    return " ".join(out_parts), child_env
+    return out_binders, child_env
 
 
 def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> str:
     """
-    Lexically-scoped recursive alpha-renamer for Lean expressions (closes Astra Pass 9 H9.4):
-    - Tracks balanced `(...)`/`{...}`/`[...]` so inner quantifiers (`(∃ x : Nat, x = 0)`) ONLY
-      shadow inside their own balanced scope and NEVER leak across sibling conjuncts!
-    - Replaces identifier tokens using the active lexical `env` (skipping field projections `.foo`).
+    Lexically-scoped recursive alpha-renamer for Lean expressions (closes Astra Pass 9 H9.4 & Pass 10 H10.2/H10.3):
+    - Preserves string literals verbatim without renaming words inside quotes!
+    - Curries multi-binder `∀`/`∃` into nested single-binder `∀ b1, ∀ b2, body`.
+    - Alpha-renames `let <x> [: T] := <val>; <body>` in lexical scope.
+    - Tracks balanced delimiters so inner quantifiers never leak across sibling conjuncts.
     """
     out: list[str] = []
     i = 0
@@ -136,7 +210,99 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
     pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
 
     while i < n:
-        # 1. Quantifier `∀`, `∃`, or keyword `fun`
+        ch = text[i]
+
+        # 0. Preserve string literals verbatim (never rename identifiers inside `"..."`!)
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+
+        # 1. `let <x> [: T] := <val>; <body>` alpha-renaming (Astra Pass 10 H10.3)!
+        if text.startswith("let", i):
+            prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_'")
+            next_ok = i + 3 < n and text[i + 3].isspace()
+            if prev_ok and next_ok:
+                j = i + 3
+                while j < n and text[j].isspace():
+                    j += 1
+                m_nm = _IDENT_RE.match(text, j)
+                if m_nm is not None:
+                    let_var = m_nm.group(0)
+                    k = m_nm.end()
+                    depth = 0
+                    assign_pos = -1
+                    while k < n:
+                        ck = text[k]
+                        if ck == '"':
+                            k += 1
+                            while k < n:
+                                if text[k] == "\\" and k + 1 < n:
+                                    k += 2
+                                elif text[k] == '"':
+                                    k += 1
+                                    break
+                                else:
+                                    k += 1
+                            continue
+                        if ck in "([{⟨":
+                            depth += 1
+                        elif ck in ")]}⟩":
+                            depth = max(0, depth - 1)
+                        elif depth == 0 and text.startswith(":=", k):
+                            assign_pos = k
+                            break
+                        k += 1
+                    if assign_pos != -1:
+                        ann_raw = text[m_nm.end() : assign_pos].strip()
+                        val_start = assign_pos + 2
+                        k2 = val_start
+                        depth2 = 0
+                        semi_pos = -1
+                        while k2 < n:
+                            ck2 = text[k2]
+                            if ck2 == '"':
+                                k2 += 1
+                                while k2 < n:
+                                    if text[k2] == "\\" and k2 + 1 < n:
+                                        k2 += 2
+                                    elif text[k2] == '"':
+                                        k2 += 1
+                                        break
+                                    else:
+                                        k2 += 1
+                                continue
+                            if ck2 in "([{⟨":
+                                depth2 += 1
+                            elif ck2 in ")]}⟩":
+                                depth2 = max(0, depth2 - 1)
+                            elif depth2 == 0 and ck2 == ";":
+                                semi_pos = k2
+                                break
+                            k2 += 1
+                        if semi_pos != -1:
+                            val_raw = text[val_start:semi_pos].strip()
+                            body_raw = text[semi_pos + 1 :].lstrip()
+                            norm_ann = f" {_rename_expr_scoped(ann_raw, env, counter)}" if ann_raw else ""
+                            norm_val = _rename_expr_scoped(val_raw, env, counter)
+                            counter[0] += 1
+                            fresh = f"__v{counter[0]}"
+                            child_env = dict(env)
+                            child_env[let_var] = fresh
+                            norm_body = _rename_expr_scoped(body_raw, child_env, counter)
+                            out.append(f"let {fresh}{norm_ann} := {norm_val}; {norm_body}")
+                            return "".join(out)
+
+        # 2. Quantifier `∀`, `∃`, or keyword `fun`
         matched_quant: str | None = None
         for q in ("∀", "∃"):
             if text.startswith(q, i):
@@ -156,15 +322,15 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
             depth = 0
             sep: str | None = None
             while j < n:
-                ch = text[j]
-                if ch in "([{⟨":
+                cj = text[j]
+                if cj in "([{⟨":
                     depth += 1
                     j += 1
-                elif ch in ")]}⟩":
+                elif cj in ")]}⟩":
                     depth = max(0, depth - 1)
                     j += 1
                 elif depth == 0:
-                    if matched_quant in ("∀", "∃") and ch == ",":
+                    if matched_quant in ("∀", "∃") and cj == ",":
                         sep = ","
                         break
                     if matched_quant == "fun" and text.startswith("=>", j):
@@ -175,22 +341,33 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                     j += 1
             if sep is not None:
                 bseg = text[bstart:j].strip()
-                new_seg, child_env = _expand_binder_segment(bseg, env, counter)
-                # Quantifier scope extends to the end of the current balanced sub-expression!
-                body_rest = _rename_expr_scoped(text[j + len(sep) :], child_env, counter)
+                binder_atoms, child_env = _expand_binder_segment(bseg, env, counter)
+                body_rest = _rename_expr_scoped(text[j + len(sep) :], child_env, counter).lstrip()
                 if sep == "=>":
-                    out.append(f"{matched_quant} {new_seg} => {body_rest.lstrip()}")
+                    out.append(f"{matched_quant} {' '.join(binder_atoms)} => {body_rest}")
                 else:
-                    out.append(f"{matched_quant} {new_seg}, {body_rest.lstrip()}")
+                    # Curry every multi-binder `∀`/`∃` into canonical nested `∀ b1, ∀ b2, body` (Astra Pass 10 H10.3)!
+                    prefix = " ".join(f"{matched_quant} {b}," for b in binder_atoms)
+                    out.append(f"{prefix} {body_rest}")
                 return "".join(out)
 
-        # 2. Balanced delimited sub-expression: recurse in a fresh lexical scope so inner quantifiers cannot leak out!
-        ch = text[i]
+        # 3. Balanced delimited sub-expression: recurse in lexical scope so inner quantifiers cannot leak out!
         if ch in pairs:
             close_ch = pairs[ch]
             depth = 1
             j = i + 1
             while j < n and depth > 0:
+                if text[j] == '"':
+                    j += 1
+                    while j < n:
+                        if text[j] == "\\" and j + 1 < n:
+                            j += 2
+                        elif text[j] == '"':
+                            j += 1
+                            break
+                        else:
+                            j += 1
+                    continue
                 if text[j] in pairs:
                     depth += 1
                 elif text[j] in ")]}⟩":
@@ -202,7 +379,7 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                 i = j
                 continue
 
-        # 3. Identifier token (skipping dot-qualified field/method projections like `.length`)
+        # 4. Identifier token (skipping dot-qualified field/method projections like `.length`)
         m_id = _IDENT_RE.match(text, i)
         if m_id is not None:
             tok = m_id.group(0)
@@ -217,40 +394,73 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
     return "".join(out)
 
 
+def _normalize_outside_strings(text: str, transform) -> str:
+    """Apply a regex/string normalization ONLY to non-string segments so `"abc"` literals stay exact!"""
+    parts: list[str] = []
+    i = 0
+    n = len(text)
+    seg_start = 0
+    while i < n:
+        if text[i] == '"':
+            if i > seg_start:
+                parts.append(transform(text[seg_start:i]))
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            parts.append(text[i:j])
+            i = j
+            seg_start = j
+            continue
+        i += 1
+    if seg_start < n:
+        parts.append(transform(text[seg_start:n]))
+    return "".join(parts)
+
+
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, ASCII/Unicode logical arrows (`->`->`→`, `<->`->`↔`),
-    arithmetic/logical/binder punctuation spacing (including `x- -1` -> `x - -1`), and lexically-scoped
-    bound variable names (`∀`/`∃`/`fun`, explicit/implicit/instance/unparenthesized/shadowed,
-    ASCII or Greek/Unicode) for statement fingerprinting (closes Astra H8 & Pass 5–9 quarantine findings).
+    Canonicalize comments, whitespace, ASCII/Unicode quantifiers & logical operators
+    (`forall`->`∀`, `exists`->`∃`, `->`->`→`, `<->`->`↔`, `/\\`->`∧`, `\\/`->`∨`),
+    arithmetic/logical/binder spacing, and lexically-scoped curried bound variables
+    while PRESERVING string literals and bounded quantifier RHS variables verbatim
+    (closes Astra H8 & Pass 5–10 quarantine findings).
     """
-    cleaned = strip_lean_comments_and_strings(statement)
-    text = re.sub(r"\s+", " ", cleaned).strip()
-    # Normalize ASCII arrows to canonical Unicode FIRST so `(f : Nat -> Nat)` matches `(f : Nat → Nat)`
-    # and `->` cannot interfere with binary subtraction normalization (Astra Pass 8 H8.7)!
-    text = re.sub(r"\s*<->\s*", " ↔ ", text)
-    text = re.sub(r"\s*->\s*", " → ", text)
-    text = re.sub(r"\)\s*\(", ") (", text)
-    text = re.sub(r"\(\s+", "(", text)
-    text = re.sub(r"\s+\)", ")", text)
-    text = re.sub(r"\{\s+", "{", text)
-    text = re.sub(r"\s+\}", "}", text)
-    text = re.sub(r"\s*,\s*", ", ", text)
-    text = re.sub(r"\s*;\s*", "; ", text)
-    text = re.sub(
-        r"\s*(:=|!=|<=|>=|=>|→|↔|≤|≥|≠|=|<|>|\+|\*|/|\^)\s*",
-        r" \1 ",
-        text,
-    )
-    # Normalize binary subtraction including negative right operands (`x- -1` -> `x - -1`, `x-0` -> `x - 0`)
-    # without disturbing unary `-1` at expression start or after an operator!
-    text = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", text)
-    text = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    cleaned = _strip_comments_preserve_literals(statement)
 
+    def _norm_code(seg: str) -> str:
+        t = re.sub(r"\s+", " ", seg)
+        t = re.sub(r"\bforall\b", "∀", t)
+        t = re.sub(r"\bexists\b", "∃", t)
+        t = re.sub(r"\s*<->\s*", " ↔ ", t)
+        t = re.sub(r"\s*->\s*", " → ", t)
+        t = re.sub(r"\s*/\\\s*", " ∧ ", t)
+        t = re.sub(r"\s*\\/\s*", " ∨ ", t)
+        t = re.sub(r"\)\s*\(", ") (", t)
+        t = re.sub(r"\(\s+", "(", t)
+        t = re.sub(r"\s+\)", ")", t)
+        t = re.sub(r"\{\s+", "{", t)
+        t = re.sub(r"\s+\}", "}", t)
+        t = re.sub(r"\s*,\s*", ", ", t)
+        t = re.sub(r"\s*;\s*", "; ", t)
+        t = re.sub(
+            r"\s*(:=|!=|<=|>=|=>|→|↔|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|=|<|>|\+|\*|/|\^)\s*",
+            r" \1 ",
+            t,
+        )
+        t = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", t)
+        t = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", t)
+        return re.sub(r"\s+", " ", t)
+
+    text = _normalize_outside_strings(cleaned, _norm_code).strip()
     text = _rename_expr_scoped(text, {}, [0])
-    text = re.sub(r"\s*,\s*", ", ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = _normalize_outside_strings(text, lambda s: re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", s)))
+    return text.strip()
 
 
 def statement_fingerprint(statement: str) -> str:

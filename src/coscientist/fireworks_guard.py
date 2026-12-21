@@ -185,11 +185,34 @@ class ServiceCloseIncompleteError(RuntimeError):
     """Raised when `service.close()` returns while underlying SDK HTTP pools remain active/unclosed (Astra Pass 9 H9.1)."""
 
 
+def _obj_reports_open(obj: Any) -> bool:
+    """Return True if an SDK pool or HTTP client explicitly reports open (`_closed is False` or `is_closed`/`is_closed()` is False)."""
+    if obj is None:
+        return False
+    if getattr(obj, "_closed", None) is False:
+        return True
+    ic = getattr(obj, "is_closed", None)
+    if callable(ic):
+        try:
+            if ic() is False:
+                return True
+        except Exception:
+            return True
+    elif ic is False:
+        return True
+    return False
+
+
 def close_service_synchronously(service: Any) -> None:
     """
-    Close a `FiretitanServiceClient` (or test double) while positively verifying that every
-    underlying `InternalClientHolder` HTTP connection pool actually completed `pool.close()`
-    (closes Astra Pass 9 H9.1: detects SDK's 5-second `shutdown.result(timeout=5)` warning swallow!).
+    Close a `FiretitanServiceClient` (or test double) while POSITIVELY verifying that:
+      1. `holder._transport_closed` and `holder._closed` became True (catches blocked event loops
+         where `pool.close()` NEVER even entered before the SDK's 5s timeout — Astra Pass 10 H10.1!).
+      2. EVERY discovered pool in `_client_pools` and `_auxiliary_pools` entered AND completed
+         `close()` cleanly with `_closed != False` and `is_closed != False`.
+      3. EVERY active & retired HTTP client (`_clients`, `_retired_clients`, and inner `_client`)
+         completed close cleanly without raising (catches exceptions swallowed by `asyncio.gather(..., return_exceptions=True)`)
+         and no longer reports open (`is_closed()` / `is_closed` / `_closed`).
     """
     if service is None:
         return
@@ -203,16 +226,83 @@ def close_service_synchronously(service: Any) -> None:
         if isinstance(ap, (list, tuple, set)):
             pools.extend(ap)
 
-    # Deduplicate pools preserving order and wrap each pool.close() to observe positive completion!
     unique_pools: list[Any] = []
-    seen_ids: set[int] = set()
+    seen_pool_ids: set[int] = set()
     for p in pools:
-        if p is not None and id(p) not in seen_ids:
-            seen_ids.add(id(p))
+        if p is not None and id(p) not in seen_pool_ids:
+            seen_pool_ids.add(id(p))
             unique_pools.append(p)
+
+    # Capture ALL active and retired HTTP clients BEFORE `pool.close()` clears `_clients` / `_retired_clients`!
+    client_records: list[dict[str, Any]] = []
+    seen_client_ids: set[int] = set()
+
+    def _register_client(c: Any) -> None:
+        if c is None or id(c) in seen_client_ids:
+            return
+        seen_client_ids.add(id(c))
+        inner_http = getattr(c, "_client", None)
+        orig_c_close = getattr(c, "close", None)
+        crec: dict[str, Any] = {
+            "client": c,
+            "inner_http": inner_http,
+            "orig_close": orig_c_close,
+            "patched": False,
+            "entered": False,
+            "completed": False,
+            "error": None,
+        }
+        if callable(orig_c_close):
+            if inspect.iscoroutinefunction(orig_c_close):
+                async def _obs_c_async(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+                    _rec["entered"] = True
+                    try:
+                        res = await _orig(*args, **kwargs)
+                        _rec["completed"] = True
+                        return res
+                    except BaseException as exc:
+                        _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                        raise
+
+                c_wrap: Any = _obs_c_async
+            else:
+                def _obs_c_sync(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+                    _rec["entered"] = True
+                    try:
+                        res = _orig(*args, **kwargs)
+                    except BaseException as exc:
+                        _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                        raise
+                    if inspect.isawaitable(res):
+                        async def _await_c() -> Any:
+                            try:
+                                val = await res
+                                _rec["completed"] = True
+                                return val
+                            except BaseException as exc:
+                                _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                                raise
+
+                        return _await_c()
+                    _rec["completed"] = True
+                    return res
+
+                c_wrap = _obs_c_sync
+            try:
+                setattr(c, "close", c_wrap)
+                crec["patched"] = True
+            except Exception:
+                crec["patched"] = False
+        client_records.append(crec)
 
     pool_records: list[dict[str, Any]] = []
     for p in unique_pools:
+        for attr in ("_clients", "_retired_clients"):
+            clist = getattr(p, attr, None)
+            if isinstance(clist, (list, tuple, set)):
+                for c in clist:
+                    _register_client(c)
+
         orig_close = getattr(p, "close", None)
         if not callable(orig_close):
             continue
@@ -281,17 +371,46 @@ def close_service_synchronously(service: Any) -> None:
                     setattr(rec["pool"], "close", rec["orig_close"])
                 except Exception:
                     pass
+        for crec in client_records:
+            if crec["patched"]:
+                try:
+                    setattr(crec["client"], "close", crec["orig_close"])
+                except Exception:
+                    pass
 
     incomplete_reasons: list[str] = []
+    if holder is not None:
+        if hasattr(holder, "_transport_closed") and getattr(holder, "_transport_closed", None) is not True:
+            incomplete_reasons.append(
+                f"SDK holder _transport_closed={getattr(holder, '_transport_closed', None)!r} after service.close()"
+            )
+        if hasattr(holder, "_closed") and getattr(holder, "_closed", None) is not True:
+            incomplete_reasons.append(
+                f"SDK holder _closed={getattr(holder, '_closed', None)!r} after service.close()"
+            )
+
     for rec in pool_records:
-        if rec["entered"] and not rec["completed"]:
+        # Require POSITIVE entry AND completion of EVERY discovered pool (catches blocked loops before pool entry — H10.1!)
+        if not rec["entered"]:
+            incomplete_reasons.append("HTTP pool close() never executed before service.close() returned")
+        elif not rec["completed"]:
             incomplete_reasons.append(
                 f"HTTP pool close did not complete (error={rec['error'] or 'still active / timed out'})"
             )
         elif rec["error"] is not None:
             incomplete_reasons.append(f"HTTP pool close failed ({rec['error']})")
-        elif getattr(rec["pool"], "is_closed", None) is False:
-            incomplete_reasons.append("HTTP pool reported is_closed=False after service.close()")
+        if _obj_reports_open(rec["pool"]):
+            incomplete_reasons.append("HTTP pool still reports open (_closed/is_closed=False) after service.close()")
+
+    for crec in client_records:
+        if crec["error"] is not None:
+            incomplete_reasons.append(f"HTTP client close failed ({crec['error']})")
+        elif crec["entered"] and not crec["completed"]:
+            incomplete_reasons.append("HTTP client close did not complete before service.close() returned")
+        elif callable(crec["orig_close"]) and not crec["entered"]:
+            incomplete_reasons.append("HTTP client close() never executed before service.close() returned")
+        if _obj_reports_open(crec["client"]) or _obj_reports_open(crec["inner_http"]):
+            incomplete_reasons.append("Underlying HTTP client still reports open (is_closed=False) after service.close()")
 
     if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
         raise close_exc
@@ -480,19 +599,38 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     if sdk_logger.level == logging.NOTSET or sdk_logger.level > logging.DEBUG:
         sdk_logger.setLevel(logging.DEBUG)
 
-    # Silence benign SDK `SamplingClientClosedError` unhandled-task diagnostics on already-aborted
-    # `_run_until_closed` tasks during teardown without hiding any other exception (Astra Pass 9 L9.2).
+    # Silence ONLY genuine SDK `SamplingClientClosedError` raised by `FiretitanSamplingClient._run_until_closed`
+    # tasks during teardown — NEVER suppress unrelated exceptions sharing the class name (Astra Pass 10 L10.3)!
+    sdk_closed_err_cls: type[BaseException] | None = None
+    try:
+        from fireworks.training.sdk.client import SamplingClientClosedError as _SdkClosedErr
+        sdk_closed_err_cls = _SdkClosedErr
+    except Exception:
+        sdk_closed_err_cls = None
+
     pre_loop = getattr(sampler, "_loop", None)
     prev_loop_exc_handler = None
     installed_loop_handler = False
-    if pre_loop is not None and hasattr(pre_loop, "get_exception_handler") and hasattr(pre_loop, "set_exception_handler"):
+    if (
+        sdk_closed_err_cls is not None
+        and pre_loop is not None
+        and hasattr(pre_loop, "get_exception_handler")
+        and hasattr(pre_loop, "set_exception_handler")
+    ):
         try:
             if not pre_loop.is_closed():
                 prev_loop_exc_handler = pre_loop.get_exception_handler()
 
                 def _shutdown_loop_exc_handler(loop_obj: Any, context: dict[str, Any]) -> None:
                     exc_obj = context.get("exception")
-                    if exc_obj is not None and type(exc_obj).__name__ == "SamplingClientClosedError":
+                    fut_obj = context.get("future")
+                    coro_obj = fut_obj.get_coro() if hasattr(fut_obj, "get_coro") else None
+                    coro_qual = getattr(coro_obj, "__qualname__", "") if coro_obj is not None else ""
+                    if (
+                        exc_obj is not None
+                        and isinstance(exc_obj, sdk_closed_err_cls)
+                        and coro_qual == "FiretitanSamplingClient._run_until_closed"
+                    ):
                         return
                     if prev_loop_exc_handler is not None:
                         prev_loop_exc_handler(loop_obj, context)
@@ -780,57 +918,53 @@ def _matches_free_tier_value(val: Any) -> bool:
 
 
 def _collect_populated(obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
-    """Collect EVERY populated alias value without short-circuiting so contradictory camelCase/snake_case keys cannot hide."""
+    """Collect EVERY populated alias value preserving raw whitespace so padded IDs are caught downstream (Astra Pass 10 L10.1)."""
     vals: list[str] = []
     for k in keys:
         if k in obj and obj[k] is not None:
-            s = str(obj[k]).strip()
-            if s:
-                vals.append(s)
+            raw_s = str(obj[k])
+            if raw_s.strip():
+                vals.append(raw_s)
     return vals
 
 
 def _matches_run_identity(raw: Any, expected_run_id: str, *, account_id: str) -> bool:
     """
-    Match ONLY bare `expected_run_id` OR the exact canonical training-run resource path
-    `accounts/<account_id>/trainingRuns/<expected_run_id>` (rejects cross-account paths AND
-    wrong resource collections like `accounts/<acct>/models/<run_id>` — Astra Pass 4 C1 & Pass 9 C9.1!).
+    Match ONLY exact unpadded bare `expected_run_id` OR the exact unpadded canonical training-run
+    resource path `accounts/<account_id>/trainingRuns/<expected_run_id>` (rejects whitespace padding,
+    cross-account paths, and wrong resource collections — Astra Pass 4 C1, Pass 9 C9.1 & Pass 10 L10.1!).
     """
-    s = str(raw or "").strip()
-    if not s:
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
         return False
-    if "/" not in s:
-        return s == expected_run_id
-    return s == f"accounts/{account_id}/trainingRuns/{expected_run_id}"
+    if "/" not in raw:
+        return raw == expected_run_id
+    return raw == f"accounts/{account_id}/trainingRuns/{expected_run_id}"
 
 
 def verify_sampler_session_route(sampler: Any, *, session_name: str, model_path: str) -> None:
     """
-    Verify that a created sampling client actually routes through our active free training
-    session (`accounts/<acct>/trainingSessions/<ts>/checkpoints/<model_path>`) and NEVER
-    through the paid standalone `trainingSamplers` route (closes Astra Pass 7 C2!).
+    STRICT FAIL-CLOSED verification that a sampling client exposes explicit routing metadata
+    pointing to our active free training session (`accounts/<acct>/trainingSessions/<ts>/checkpoints/<model_path>`)
+    and NEVER to a paid standalone `trainingSamplers` route or opaque unverified wrapper
+    (closes Astra Pass 7 C2 & Pass 10 H10.5!).
     """
     if sampler is None:
         raise BillingGuardError("BLOCKED: Cannot verify route on None sampler.")
-    has_ds_attr = hasattr(sampler, "deployment_sampler")
-    has_model_attr = hasattr(sampler, "model")
     ds = getattr(sampler, "deployment_sampler", None)
     routed_model = getattr(ds, "model", None) if ds is not None else getattr(sampler, "model", None)
-    if routed_model is None:
-        if has_ds_attr or has_model_attr:
-            raise BillingGuardError(
-                f"BLOCKED: Sampler exposes routing attributes but resolved model route is None (expected {session_name}/checkpoints/{model_path})."
-            )
-        return
-    routed_str = str(routed_model)
-    if "/trainingSamplers/" in routed_str:
+    if not isinstance(routed_model, str) or not routed_model or routed_model != routed_model.strip():
         raise BillingGuardError(
-            f"BLOCKED: Sampler bound to paid standalone route {routed_str!r} instead of active free session {session_name!r}."
+            f"BLOCKED: Sampler exposes no verifiable active-session route (`deployment_sampler.model` / `model` missing or invalid; "
+            f"expected {session_name}/checkpoints/{model_path})."
+        )
+    if "/trainingSamplers/" in routed_model:
+        raise BillingGuardError(
+            f"BLOCKED: Sampler bound to paid standalone route {routed_model!r} instead of active free session {session_name!r}."
         )
     expected_route = f"{session_name}/checkpoints/{model_path}"
-    if routed_str != expected_route:
+    if routed_model != expected_route:
         raise BillingGuardError(
-            f"BLOCKED: Sampler route mismatch: expected active free session route {expected_route!r}, got {routed_str!r}."
+            f"BLOCKED: Sampler route mismatch: expected active free session route {expected_route!r}, got {routed_model!r}."
         )
 
 

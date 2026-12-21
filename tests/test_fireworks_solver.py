@@ -43,6 +43,9 @@ def test_guarded_free_session_solver_enforces_liveness_and_preserves_tokens() ->
             return ({"content": "```lean\nimport Spec\n```"}, SimpleNamespace(is_clean=True))
 
     class _FakeSampler:
+        def __init__(self, route: str):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kwargs):
             calls.append("sample")
             seq = SimpleNamespace(tokens=[101, 102, 200006], logprobs=[-0.1, -0.2, -0.05])
@@ -55,7 +58,7 @@ def test_guarded_free_session_solver_enforces_liveness_and_preserves_tokens() ->
         def create_sampling_client(self, *, model_path, tokenizer):
             calls.append("create_sampler")
             assert model_path == b0
-            return _FakeSampler()
+            return _FakeSampler(f"{guard.training_session_name}/checkpoints/{model_path}")
 
     solver = GuardedFreeSessionSolver(
         guard=guard,
@@ -134,6 +137,9 @@ def test_pass3_solver_deadline_before_sampler_single_result_malformed_and_bearer
             return SimpleNamespace(sequences=[seq])
 
     class _FakeSampler:
+        def __init__(self, route: str):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kwargs):
             calls.append("sample")
             return _FakeFut()
@@ -144,7 +150,7 @@ def test_pass3_solver_deadline_before_sampler_single_result_malformed_and_bearer
     class _FakeService:
         def create_sampling_client(self, *, model_path, tokenizer):
             calls.append("create_sampler")
-            return _FakeSampler()
+            return _FakeSampler(f"{guard.training_session_name}/checkpoints/{model_path}")
 
     class _FakeRenderer:
         def build_generation_prompt(self, msgs):
@@ -223,6 +229,9 @@ def test_pass5_solver_retains_pending_future_blocks_post_probe_expiry_and_reject
             return False
 
     class _FakeSampler:
+        def __init__(self, route: str):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kwargs):
             sample_calls["n"] += 1
             if return_nan["flag"]:
@@ -244,7 +253,7 @@ def test_pass5_solver_retains_pending_future_blocks_post_probe_expiry_and_reject
 
     class _FakeService:
         def create_sampling_client(self, *, model_path, tokenizer):
-            return _FakeSampler()
+            return _FakeSampler(f"{guard.training_session_name}/checkpoints/{model_path}")
 
     class _FakeRenderer:
         def build_generation_prompt(self, msgs):
@@ -321,6 +330,9 @@ def test_pass6_h4_delayed_stop_sequences_blocks_post_deadline_sampling() -> None
             return ({"content": "ok"}, SimpleNamespace(is_clean=True))
 
     class _Sampler:
+        def __init__(self, route: str):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kw):
             samples["n"] += 1
             return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[SimpleNamespace(tokens=[1])]))
@@ -330,7 +342,7 @@ def test_pass6_h4_delayed_stop_sequences_blocks_post_deadline_sampling() -> None
 
     class _Svc:
         def create_sampling_client(self, *, model_path, tokenizer):
-            return _Sampler()
+            return _Sampler(f"{guard.training_session_name}/checkpoints/{model_path}")
 
     solver = GuardedFreeSessionSolver(
         guard=guard,
@@ -551,3 +563,58 @@ def test_pass8_h84_late_sampler_before_close_and_initial_admission_deadline() ->
     assert elapsed < 0.14
     solver2.close(timeout_s=2.0)
     assert create_calls["n"] == 0
+
+
+def test_pass10_h105_opaque_sampler_without_route_rejected() -> None:
+    """Astra Pass 10 H10.5: An opaque sampler wrapper exposing only `sample`/`close` MUST fail closed with 0 samples!"""
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    session_name = "accounts/sunghyuncho/trainingSessions/ts-h105"
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name=session_name,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+    samples = {"n": 0}
+    closed = {"flag": False}
+
+    class _OpaqueSampler:
+        def sample(self, **kw):
+            samples["n"] += 1
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[SimpleNamespace(tokens=[1])]))
+
+        def close(self):
+            closed["flag"] = True
+
+    class _OpaqueSvc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _OpaqueSampler()
+
+    class _R:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_OpaqueSvc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_R(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    with pytest.raises(BillingGuardError, match="no verifiable active-session route"):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16)
+    assert samples["n"] == 0
+    assert closed["flag"] is True
+    solver.close()

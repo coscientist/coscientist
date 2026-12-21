@@ -635,3 +635,24 @@ def test_pass9_h94_quarantine_implicit_multi_and_shadowed_binders() -> None:
     assert statement_fingerprint("∀ x : Nat, (∃ x : Nat, x = 0) ∧ x = x") == statement_fingerprint(
         "∀ a : Nat, (∃ b : Nat, b = 0) ∧ a = a"
     )
+
+
+def test_pass10_h102_h103_quarantine_bounded_literals_curried_forall_let() -> None:
+    """
+    Astra Pass 10 H10.2 & H10.3:
+      - Bounded quantifiers (`∀ n < x` vs `∀ n < y`) and string literals (`"abc"` vs `"def"`) stay DISTINCT!
+      - Curried quantifiers, ASCII `forall`, alpha-renamed `let`, and conjunction spacing COLLIDE!
+    """
+    # H10.2: Mathematically distinct propositions MUST NOT collide!
+    assert statement_fingerprint("∀ x y : Nat, x = 0 → ∀ n < x, False") != statement_fingerprint(
+        "∀ x y : Nat, x = 0 → ∀ n < y, False"
+    )
+    assert statement_fingerprint('"abc" = "abc"') != statement_fingerprint('"abc" = "def"')
+
+    # H10.3: Equivalent propositions MUST collide!
+    assert statement_fingerprint("∀ x y : Nat, x + y = y + x") == statement_fingerprint(
+        "∀ a : Nat, ∀ b : Nat, a + b = b + a"
+    )
+    assert statement_fingerprint("forall (x : Nat), x = x") == statement_fingerprint("∀ y : Nat, y = y")
+    assert statement_fingerprint("let a := 1; a = a") == statement_fingerprint("let b := 1; b = b")
+    assert statement_fingerprint("∀ p q : Prop, p∧q") == statement_fingerprint("∀ a b : Prop, a ∧ b")

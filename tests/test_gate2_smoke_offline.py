@@ -209,6 +209,9 @@ def _make_sdk_faithful_double(
         delattr(_FakeFW, "get_training_run")
 
     class _FakeSampler:
+        def __init__(self, route: str = ""):
+            self.deployment_sampler = SimpleNamespace(model=route)
+
         def sample(self, **kwargs):
             if sample_submit_delay_s > 0:
                 time.sleep(sample_submit_delay_s)
@@ -287,7 +290,7 @@ def _make_sdk_faithful_double(
 
         def create_sampling_client(self, *, model_path, tokenizer):
             events["call_trace"].append("create_sampler")  # type: ignore[union-attr]
-            return _FakeSampler()
+            return _FakeSampler(route=f"{self.training_session_name}/checkpoints/{model_path}")
 
         def delete_training_session(self):
             if delete_fails or service_delete_fails_only:
@@ -891,6 +894,7 @@ def test_pass6_gate2_c1_h3_h4_m1_m2_l3_regressions(tmp_path: Path) -> None:
     class _NullingCloseSampler:
         def __init__(self, inner):
             self._inner = inner
+            self.deployment_sampler = inner.deployment_sampler
             self._loop_thread = alive_t
             self._pending_lock = threading.Lock()
             self._pending = set()
@@ -1509,3 +1513,191 @@ def test_pass9_gate2_c91_h91_h92_h93_m92_regressions(tmp_path: Path) -> None:
     assert r_m92["session_deleted"] is True
     assert len(ev_m92["deleted_sessions"]) == 1
     assert r_m92["evaluation"]["gate_passed"] is False
+
+
+def test_pass10_gate2_h101_h105_m101_l101_l103_l104_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 10 Gate 2 regressions:
+      - H10.1a: Blocked holder loop where `pool.close()` NEVER enters (`_transport_closed=False`, `_closed=False`) blocks delete & fails gate!
+      - H10.1b: Underlying HTTP client `close()` raising inside `pool.close()` (`asyncio.gather(..., return_exceptions=True)`) blocks delete & fails gate!
+      - H10.5: Opaque sampler exposing only `sample`/`close` fails closed with 0 samples!
+      - M10.1: Missing `reserve_training_session` fails closed immediately (no legacy unreserved fallback)!
+      - L10.1: Whitespace-padded run ID (`" run-..."`) rejected with 0 samples!
+      - L10.3: Unrelated custom class named `SamplingClientClosedError` is NOT swallowed by loop exception handler!
+      - L10.4: Settled `TimeoutError("custom settled error")` from `service.close()` preserves original message!
+    """
+    import asyncio
+    from coscientist.fireworks_guard import close_sampler_synchronously
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H10.1a: Pool close NEVER entered (`_transport_closed=False`, pool `_closed=False`) -> blocks delete!
+    sdk_unentered, ev_unentered = _make_sdk_faithful_double()
+    orig_svc_u = sdk_unentered["FiretitanServiceClient"]
+
+    class _UnenteredPool:
+        def __init__(self) -> None:
+            self._closed = False
+            self._clients = [SimpleNamespace(is_closed=lambda: False, close=lambda: None)]
+            self._retired_clients: list[object] = []
+
+        async def close(self):
+            self._closed = True
+
+    class _BlockedLoopHolder:
+        def __init__(self) -> None:
+            self._closed = True
+            self._transport_closed = False
+            self._client_pools = {"train": _UnenteredPool()}
+            self._auxiliary_pools: list[object] = []
+
+        def close(self) -> None:
+            # Simulates 5s loop block where close_pools() never even ran!
+            pass
+
+    class _UnenteredSvc(orig_svc_u):  # type: ignore[valid-type,misc]
+        def __init__(self, *, session_name: str):
+            super().__init__(session_name=session_name)
+            self.holder = _BlockedLoopHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_unentered["FiretitanServiceClient"] = _UnenteredSvc
+    r_u = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h101_unentered", "Approved", sdk_factory=sdk_unentered)
+    assert r_u["service_closed"] is False
+    assert r_u["pending_work_before_delete"] is True
+    assert r_u["session_deleted"] is False
+    assert ev_unentered["deleted_sessions"] == []
+
+    # (b) H10.1b: Underlying HTTP client `close()` raises & is swallowed by `pool.close()` -> STILL caught & blocks delete!
+    sdk_cboom, ev_cboom = _make_sdk_faithful_double()
+    orig_svc_cb = sdk_cboom["FiretitanServiceClient"]
+
+    class _BoomClient:
+        def __init__(self) -> None:
+            self._open = True
+
+        def is_closed(self) -> bool:
+            return not self._open
+
+        async def close(self) -> None:
+            raise RuntimeError("http client aclose exploded")
+
+    class _SwallowingPool:
+        def __init__(self) -> None:
+            self._closed = False
+            self._clients = [_BoomClient()]
+            self._retired_clients: list[object] = []
+
+        async def close(self) -> None:
+            self._closed = True
+            clients = [*self._clients, *self._retired_clients]
+            self._clients = []
+            self._retired_clients = []
+            await asyncio.gather(*(c.close() for c in clients), return_exceptions=True)
+
+    class _SwallowingHolder:
+        def __init__(self) -> None:
+            self._closed = False
+            self._transport_closed = False
+            self._client_pools = {"train": _SwallowingPool()}
+            self._auxiliary_pools: list[object] = []
+
+        def close(self) -> None:
+            self._closed = True
+            self._transport_closed = True
+            asyncio.run(self._client_pools["train"].close())
+
+    class _SwallowSvc(orig_svc_cb):  # type: ignore[valid-type,misc]
+        def __init__(self, *, session_name: str):
+            super().__init__(session_name=session_name)
+            self.holder = _SwallowingHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_cboom["FiretitanServiceClient"] = _SwallowSvc
+    r_cb = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h101_client_boom", "Approved", sdk_factory=sdk_cboom)
+    assert r_cb["service_closed"] is False
+    assert r_cb["pending_work_before_delete"] is True
+    assert r_cb["session_deleted"] is False
+    assert ev_cboom["deleted_sessions"] == []
+
+    # (c) H10.5: Opaque sampler without routing metadata blocked with 0 samples!
+    sdk_op, ev_op = _make_sdk_faithful_double()
+    orig_svc_op = sdk_op["FiretitanServiceClient"]
+
+    class _OpaqueOnlySampler:
+        def sample(self, **kw):
+            events_op.append("sample")
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[SimpleNamespace(tokens=[1])]))
+
+        def close(self):
+            pass
+
+    events_op: list[str] = []
+
+    class _OpaqueSvc(orig_svc_op):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _OpaqueOnlySampler()
+
+    sdk_op["FiretitanServiceClient"] = _OpaqueSvc
+    r_op = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h105_opaque", "Approved", sdk_factory=sdk_op)
+    assert events_op == []
+    assert r_op["evaluation"]["gate_passed"] is False
+
+    # (d) M10.1: Missing `reserve_training_session` fails closed immediately without legacy fallback!
+    sdk_m101, ev_m101 = _make_sdk_faithful_double()
+    orig_fw_m101 = sdk_m101["FireworksClient"]
+
+    class _NoReserveFW(orig_fw_m101):  # type: ignore[valid-type,misc]
+        reserve_training_session = None  # type: ignore[assignment]
+
+    sdk_m101["FireworksClient"] = _NoReserveFW
+    r_m101 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "m101_no_res", "Approved", sdk_factory=sdk_m101)
+    assert r_m101["evaluation"]["gate_passed"] is False
+    assert ev_m101["service_constructed"] is False
+
+    # (e) L10.1: Whitespace-padded run ID rejected with 0 samples!
+    sdk_l101, ev_l101 = _make_sdk_faithful_double(
+        run_id_returned_by_lookup=" run-0123456789abcdef0123456789abcdef"
+    )
+    r_l101 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "l101_ws_rid", "Approved", sdk_factory=sdk_l101)
+    assert "sample" not in ev_l101["call_trace"]
+    assert r_l101["evaluation"]["gate_passed"] is False
+
+    # (f) L10.3: Custom class named `SamplingClientClosedError` NOT swallowed by loop exception handler!
+    class SamplingClientClosedError(Exception):
+        pass
+
+    received_by_prev: list[object] = []
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda _lp, ctx: received_by_prev.append(ctx.get("exception")))
+
+    class _FakeLoopSampler:
+        def __init__(self):
+            self._loop = loop
+
+        def close(self, drain_timeout_s=0.0):
+            # Trigger loop exception handler with an unrelated fake SamplingClientClosedError!
+            loop.call_exception_handler({"exception": SamplingClientClosedError("unrelated")})
+            loop.close()
+
+    close_sampler_synchronously(_FakeLoopSampler())
+    assert len(received_by_prev) == 1 and isinstance(received_by_prev[0], SamplingClientClosedError)
+
+    # (g) L10.4: Settled TimeoutError from `service.close()` preserves original message (NOT "exceeded deadline")!
+    sdk_l104, _ = _make_sdk_faithful_double()
+    orig_svc_l104 = sdk_l104["FiretitanServiceClient"]
+
+    class _MsgTimeoutSvc(orig_svc_l104):  # type: ignore[valid-type,misc]
+        def close(self):
+            raise TimeoutError("custom settled close timeout msg")
+
+    sdk_l104["FiretitanServiceClient"] = _MsgTimeoutSvc
+    r_l104 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "l104_msg", "Approved", sdk_factory=sdk_l104)
+    assert "custom settled close timeout msg" in str(r_l104["service_close_error"])
+    assert "exceeded deadline" not in str(r_l104["service_close_error"])

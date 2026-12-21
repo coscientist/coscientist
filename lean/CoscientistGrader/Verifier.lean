@@ -49,6 +49,7 @@ structure VerifyReport where
   replayedConstants : Nat := 0
   specReplayedConstants : Nat := 0
   candidateImports : Array Name := #[]
+  targetCanonicalExpr : Option String := none
   error : Option String := none
 
 def VerifyReport.toJson (r : VerifyReport) : Json :=
@@ -60,6 +61,7 @@ def VerifyReport.toJson (r : VerifyReport) : Json :=
     ("replayed_constants", Json.num r.replayedConstants),
     ("spec_replayed_constants", Json.num r.specReplayedConstants),
     ("candidate_imports", Json.arr (r.candidateImports.map (fun n => Json.str n.toString))),
+    ("target_canonical_expr", match r.targetCanonicalExpr with | some s => Json.str s | none => Json.null),
     ("error", match r.error with | some e => Json.str e | none => Json.null)
   ]
 
@@ -236,6 +238,30 @@ private def collectAndValidateConstants
 private partial def stripMData : Expr → Expr
   | .mdata _ e => stripMData e
   | e => e
+
+/--
+Canonical alpha-invariant, de Bruijn kernel `Expr` serialization for exact Lean-kernel
+proposition equivalence & quarantine fingerprinting (closes Astra Pass 10 H10.2 & H10.3!).
+Preserves exact literals, universe levels, de Bruijn indices, constants, and structure while
+erasing binder names, binder infos, and source metadata.
+-/
+private partial def exprCanonicalSexps (e : Expr) : String :=
+  match stripMData e with
+  | .bvar i => s!"(b {i})"
+  | .fvar id => s!"(f {id.name})"
+  | .mvar id => s!"(m {id.name})"
+  | .sort u => s!"(s {u})"
+  | .const nm ls =>
+    let lstr := ",".intercalate (ls.map toString)
+    s!"(c {nm} [{lstr}])"
+  | .app fn arg => s!"(a {exprCanonicalSexps fn} {exprCanonicalSexps arg})"
+  | .lam _ ty body _ => s!"(l {exprCanonicalSexps ty} {exprCanonicalSexps body})"
+  | .forallE _ ty body _ => s!"(p {exprCanonicalSexps ty} {exprCanonicalSexps body})"
+  | .letE _ ty val body _ => s!"(e {exprCanonicalSexps ty} {exprCanonicalSexps val} {exprCanonicalSexps body})"
+  | .lit (.natVal n) => s!"(n {n})"
+  | .lit (.strVal s) => s!"(str {(Json.str s).compress})"
+  | .proj s i inner => s!"(j {s} {i} {exprCanonicalSexps inner})"
+  | .mdata _ inner => exprCanonicalSexps inner
 
 private partial def exprAlphaEq (a b : Expr) : Bool :=
   match stripMData a, stripMData b with
@@ -465,6 +491,10 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
       | _ =>
         return ← fail s!"Spec integrity violation: '{negName}' missing or not a definition" #[] 0 specConstants.size
 
+      let targetCanonical : Option String :=
+        match expectedInfo with
+        | .defnInfo dinfo => some (exprCanonicalSexps dinfo.value)
+        | _ => none
       let sortedSpecAxioms := specAudit.axioms.toList.toArray.qsort (fun a b => a.toString < b.toString)
       return {
         ok := true
@@ -474,6 +504,7 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         replayedConstants := 0
         specReplayedConstants := specConstants.size
         candidateImports := #[]
+        targetCanonicalExpr := targetCanonical
         error := none
       }
 

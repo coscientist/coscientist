@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Callable, Literal
@@ -94,8 +95,11 @@ def future_result_once(fut: Any, timeout_s: float) -> Any:
         return result_fn()
     except TimeoutError as exc:
         inner_futs = unwrap_sdk_futures(fut)
+        has_done_probe = any(callable(getattr(f, "done", None)) for f in inner_futs)
         still_pending = any(callable(getattr(f, "done", None)) and not f.done() for f in inner_futs)
-        if still_pending or (not str(exc) and (time.monotonic() - t_wait) >= timeout_s * 0.85):
+        if still_pending or (
+            not has_done_probe and not str(exc) and (time.monotonic() - t_wait) >= timeout_s * 0.85
+        ):
             raise DeadlineExceededError(f"SDK future exceeded deadline ({timeout_s:.3f}s).") from exc
         raise
 
@@ -523,12 +527,104 @@ def close_service_synchronously(service: Any) -> None:
         )
 
 
+def close_rest_client_synchronously(fw: Any) -> None:
+    """
+    Close a `FireworksClient` (or REST client test double) while POSITIVELY verifying that:
+      1. `fw.close` exists and is callable (raises `ServiceCloseIncompleteError` otherwise).
+      2. Captured sync/async HTTP transports (`_sync_client`, `_async_client`, `_client`, `_http_client`)
+         discovered BEFORE and AFTER `fw.close()` actually closed (catches no-op `close()`,
+         absent `close()`, and swallowed `aclose()` errors — closes Astra Pass 13 H13.2!).
+    """
+    if fw is None:
+        return
+    close_fn = getattr(fw, "close", None)
+    if not callable(close_fn):
+        raise ServiceCloseIncompleteError(
+            f"REST client {type(fw).__name__} exposes no callable close() method."
+        )
+
+    captured_transports: list[tuple[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _capture_transports() -> None:
+        for attr in ("_sync_client", "_async_client", "_client", "_http_client"):
+            obj = getattr(fw, attr, None)
+            if obj is not None and id(obj) not in seen_ids:
+                seen_ids.add(id(obj))
+                captured_transports.append((attr, obj))
+
+    _capture_transports()
+
+    close_exc: BaseException | None = None
+    try:
+        close_fn()
+    except BaseException as exc:
+        close_exc = exc
+    finally:
+        _capture_transports()
+
+    if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
+        raise close_exc
+
+    open_reasons: list[str] = []
+    if _obj_reports_open(fw):
+        open_reasons.append(f"REST client {type(fw).__name__} still reports open after close()")
+    for attr, transport in captured_transports:
+        if _obj_reports_open(transport):
+            open_reasons.append(f"REST client transport {attr} still reports open (is_closed=False) after close()")
+
+    if open_reasons:
+        raise ServiceCloseIncompleteError("REST client shutdown incomplete: " + "; ".join(open_reasons))
+    if close_exc is not None:
+        if isinstance(close_exc, Exception):
+            raise close_exc
+        raise ServiceCloseIncompleteError(
+            f"REST client close aborted ({type(close_exc).__name__}): {redact_secrets(str(close_exc))}"
+        )
+
+
 _CAPTURED_SAMPLER_LOCK = threading.Lock()
 _CAPTURED_SAMPLER_THREADS: dict[int, list[threading.Thread]] = {}
 _CAPTURED_SAMPLER_LOOPS: dict[int, list[Any]] = {}
 _CAPTURED_SAMPLER_ERRORS: dict[int, list[str]] = {}
 _CAPTURED_SAMPLER_INCOMPLETE: set[int] = set()
-_CAPTURED_SAMPLER_CLOSE_FUTURES: dict[int, concurrent.futures.Future[Any]] = {}
+_CAPTURED_SAMPLER_CLOSE_WORKERS: dict[int, tuple[threading.Event, threading.Thread, list[BaseException | None]]] = {}
+_CAPTURED_SAMPLER_CLOSED_CLEAN_WEAK: dict[int, weakref.ref[Any]] = {}
+_CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG: dict[int, Any] = {}
+
+
+def _is_sampler_cleanly_closed(sampler: Any) -> bool:
+    sid = id(sampler)
+    with _CAPTURED_SAMPLER_LOCK:
+        wref = _CAPTURED_SAMPLER_CLOSED_CLEAN_WEAK.get(sid)
+        if wref is not None and wref() is sampler:
+            return True
+        if _CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG.get(sid) is sampler:
+            return True
+    return False
+
+
+def _mark_sampler_cleanly_closed(sampler: Any) -> None:
+    sid = id(sampler)
+    with _CAPTURED_SAMPLER_LOCK:
+        try:
+            def _cleanup_weak(_r: Any, _sid: int = sid) -> None:
+                with _CAPTURED_SAMPLER_LOCK:
+                    _CAPTURED_SAMPLER_CLOSED_CLEAN_WEAK.pop(_sid, None)
+
+            _CAPTURED_SAMPLER_CLOSED_CLEAN_WEAK[sid] = weakref.ref(sampler, _cleanup_weak)
+        except TypeError:
+            if len(_CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG) >= 128:
+                oldest = next(iter(_CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG))
+                _CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG.pop(oldest, None)
+            _CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG[sid] = sampler
+
+
+def _clear_sampler_cleanly_closed(sampler: Any) -> None:
+    sid = id(sampler)
+    with _CAPTURED_SAMPLER_LOCK:
+        _CAPTURED_SAMPLER_CLOSED_CLEAN_WEAK.pop(sid, None)
+        _CAPTURED_SAMPLER_CLOSED_CLEAN_STRONG.pop(sid, None)
 
 
 def _record_sampler_internals(sampler: Any) -> tuple[list[threading.Thread], list[Any]]:
@@ -596,27 +692,42 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     deadline = _time.monotonic() + max(0.01, join_timeout_s)
     sid = id(sampler)
 
+    # Sequential successful closes are idempotent: do NOT re-invoke `sampler.close()` if this exact
+    # sampler instance already completed clean synchronous shutdown (closes Astra Pass 13 H13.3)!
+    if _is_sampler_cleanly_closed(sampler):
+        if not sampler_has_pending_work(sampler) and not _obj_reports_open(sampler):
+            return
+        _clear_sampler_cleanly_closed(sampler)
+
     # If a previous bounded close worker for this sampler is STILL active, wait on it instead of
-    # invoking `sampler.close()` a second time (closes Astra Pass 12 H12.1)!
+    # invoking `sampler.close()` a second time (closes Astra Pass 12 H12.1 & Pass 13 H13.3)!
     with _CAPTURED_SAMPLER_LOCK:
-        existing_cfut = _CAPTURED_SAMPLER_CLOSE_FUTURES.get(sid)
-    if existing_cfut is not None:
-        if not existing_cfut.done():
-            rem_existing = max(0.005, deadline - _time.monotonic())
-            done_ex, _ = concurrent.futures.wait([existing_cfut], timeout=rem_existing)
-            if existing_cfut not in done_ex:
+        existing_worker = _CAPTURED_SAMPLER_CLOSE_WORKERS.get(sid)
+    if existing_worker is not None:
+        ev_ex, th_ex, exc_box_ex = existing_worker
+        if not ev_ex.is_set():
+            rem_existing = max(0.001, deadline - _time.monotonic())
+            ev_ex.wait(timeout=rem_existing)
+            if not ev_ex.is_set():
                 with _CAPTURED_SAMPLER_LOCK:
                     _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
                 raise DeadlineExceededError(
                     f"Sampler close worker still active after cleanup timeout ({join_timeout_s:.3f}s)."
                 )
         with _CAPTURED_SAMPLER_LOCK:
-            _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
-        # Re-check whether the finished close left anything open or errored.
+            _CAPTURED_SAMPLER_CLOSE_WORKERS.pop(sid, None)
+        if exc_box_ex[0] is not None:
+            prev_exc = exc_box_ex[0]
+            if isinstance(prev_exc, (KeyboardInterrupt, SystemExit)):
+                raise prev_exc
+            if isinstance(prev_exc, Exception):
+                raise prev_exc
+            raise RuntimeError(f"Sampler close aborted ({type(prev_exc).__name__}): {redact_secrets(str(prev_exc))}")
         if sampler_has_pending_work(sampler) or _obj_reports_open(sampler):
             with _CAPTURED_SAMPLER_LOCK:
                 _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
             raise RuntimeError("Sampler shutdown remained incomplete after previous close worker finished.")
+        _mark_sampler_cleanly_closed(sampler)
         return
 
     close_fn = getattr(sampler, "close", None)
@@ -630,16 +741,38 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     # Snapshot live thread/loop references BEFORE the SDK can null them!
     _record_sampler_internals(sampler)
 
-    # Copy pending futures under `_pending_lock`, then cancel OUTSIDE the lock to avoid re-entrant deadlock.
+    # Copy pending futures under bounded `_pending_lock` acquisition (NEVER block caller unboundedly
+    # when another thread holds `_pending_lock` — closes Astra Pass 13 H13.3!).
     pending_lock = getattr(sampler, "_pending_lock", None)
     pending_set = getattr(sampler, "_pending", None)
     pending_copy: list[Any] = []
     if pending_lock is not None and pending_set is not None:
-        try:
-            with pending_lock:
-                pending_copy = list(pending_set)
-        except Exception:
-            pending_copy = []
+        acq_fn = getattr(pending_lock, "acquire", None)
+        rel_fn = getattr(pending_lock, "release", None)
+        if callable(acq_fn) and callable(rel_fn):
+            lock_wait = min(0.005, max(0.001, (deadline - _time.monotonic()) * 0.25))
+            acquired = False
+            try:
+                try:
+                    acquired = bool(acq_fn(timeout=lock_wait))
+                except TypeError:
+                    acquired = bool(acq_fn(False))
+                if acquired:
+                    pending_copy = list(pending_set)
+            except Exception:
+                pending_copy = []
+            finally:
+                if acquired:
+                    try:
+                        rel_fn()
+                    except Exception:
+                        pass
+        else:
+            try:
+                with pending_lock:
+                    pending_copy = list(pending_set)
+            except Exception:
+                pending_copy = []
     for pfut in pending_copy:
         cancel_sdk_future(pfut)
 
@@ -784,35 +917,41 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
         accepts_drain = False
 
     def _invoke_close() -> None:
-        if accepts_drain:
-            close_fn(drain_timeout_s=0.0)
-        else:
-            close_fn()
+        try:
+            if accepts_drain:
+                close_fn(drain_timeout_s=0.0)
+            else:
+                close_fn()
+        except BaseException as exc:
+            close_exc_box[0] = exc
+        finally:
+            close_done_ev.set()
 
-    close_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    close_fut = close_ex.submit(_invoke_close)
+    # Use a DAEMON thread (NOT ThreadPoolExecutor, whose atexit hook joins non-daemon workers
+    # and stalls Python interpreter exit when close() is permanently blocked — Astra Pass 13 H13.3!).
+    close_done_ev = threading.Event()
+    close_exc_box: list[BaseException | None] = [None]
+    close_thread = threading.Thread(target=_invoke_close, name=f"cosci-sampler-close-{sid}", daemon=True)
     with _CAPTURED_SAMPLER_LOCK:
-        _CAPTURED_SAMPLER_CLOSE_FUTURES[sid] = close_fut
+        _CAPTURED_SAMPLER_CLOSE_WORKERS[sid] = (close_done_ev, close_thread, close_exc_box)
+    close_thread.start()
     try:
-        rem_close = max(0.005, deadline - _time.monotonic())
-        done_c, _ = concurrent.futures.wait([close_fut], timeout=rem_close)
-        if close_fut not in done_c:
+        rem_close = max(0.001, deadline - _time.monotonic())
+        if not close_done_ev.wait(timeout=rem_close):
             close_timed_out = True
             with _CAPTURED_SAMPLER_LOCK:
                 _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
             _record_obs(f"sampler.close() exceeded cleanup timeout ({join_timeout_s:.3f}s)")
         else:
+            close_thread.join(timeout=max(0.001, min(0.05, deadline - _time.monotonic())))
             with _CAPTURED_SAMPLER_LOCK:
-                _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
-            try:
-                close_fut.result()
-            except BaseException as exc:
+                _CAPTURED_SAMPLER_CLOSE_WORKERS.pop(sid, None)
+            if close_exc_box[0] is not None:
                 # Catch BaseException (including synchronous asyncio.CancelledError — Astra Pass 9 H9.2!)
                 # so incomplete-shutdown accounting ALWAYS runs before raising!
-                close_exc = exc
-                _record_obs(exc)
+                close_exc = close_exc_box[0]
+                _record_obs(close_exc)
     finally:
-        close_ex.shutdown(wait=False, cancel_futures=False)
         sdk_logger.removeHandler(capture_handler)
         sdk_logger.setLevel(prev_level)
         if not close_timed_out:
@@ -903,13 +1042,15 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     if suppressed_errs:
         raise RuntimeError(f"SDK sampler reported suppressed shutdown error: {'; '.join(suppressed_errs)}")
 
-    # All threads dead, all loops closed, transports closed, zero errors -> clean up registry entry.
+    # All threads dead, all loops closed, transports closed, zero errors -> clean up registry entry
+    # and mark this exact instance cleanly closed so sequential calls stay idempotent (Astra Pass 13 H13.3).
     with _CAPTURED_SAMPLER_LOCK:
         _CAPTURED_SAMPLER_THREADS.pop(sid, None)
         _CAPTURED_SAMPLER_LOOPS.pop(sid, None)
         _CAPTURED_SAMPLER_ERRORS.pop(sid, None)
         _CAPTURED_SAMPLER_INCOMPLETE.discard(sid)
-        _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
+        _CAPTURED_SAMPLER_CLOSE_WORKERS.pop(sid, None)
+    _mark_sampler_cleanly_closed(sampler)
 
 
 def sampler_has_pending_work(sampler: Any) -> bool:
@@ -923,12 +1064,32 @@ def sampler_has_pending_work(sampler: Any) -> bool:
     pending_lock = getattr(sampler, "_pending_lock", None)
     pending_set = getattr(sampler, "_pending", None)
     if pending_lock is not None and pending_set is not None:
-        try:
-            with pending_lock:
+        acq_fn = getattr(pending_lock, "acquire", None)
+        rel_fn = getattr(pending_lock, "release", None)
+        if callable(acq_fn) and callable(rel_fn):
+            acquired = False
+            try:
+                acquired = bool(acq_fn(False))
+                if not acquired:
+                    # Lock is actively held by another operation -> work is definitely still active!
+                    return True
                 if any(not is_sdk_future_done(f) for f in pending_set):
                     return True
-        except Exception:
-            return True
+            except Exception:
+                return True
+            finally:
+                if acquired:
+                    try:
+                        rel_fn()
+                    except Exception:
+                        pass
+        else:
+            try:
+                with pending_lock:
+                    if any(not is_sdk_future_done(f) for f in pending_set):
+                        return True
+            except Exception:
+                return True
 
     for attr in ("_drain_thread", "_loop_thread"):
         th = getattr(sampler, attr, None)
@@ -947,8 +1108,10 @@ def sampler_has_pending_work(sampler: Any) -> bool:
         captured_threads = list(_CAPTURED_SAMPLER_THREADS.get(sid, ()))
         captured_loops = list(_CAPTURED_SAMPLER_LOOPS.get(sid, ()))
         incomplete_shutdown = sid in _CAPTURED_SAMPLER_INCOMPLETE
-        active_close_fut = _CAPTURED_SAMPLER_CLOSE_FUTURES.get(sid)
-    if incomplete_shutdown or (active_close_fut is not None and not active_close_fut.done()):
+        active_close_worker = _CAPTURED_SAMPLER_CLOSE_WORKERS.get(sid)
+    if incomplete_shutdown or (
+        active_close_worker is not None and (not active_close_worker[0].is_set() or active_close_worker[1].is_alive())
+    ):
         return True
     for th in captured_threads:
         if th.is_alive():

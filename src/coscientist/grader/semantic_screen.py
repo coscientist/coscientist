@@ -598,16 +598,19 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
             if depth == 0:
                 cand_start = k + 1
         elif j >= 0 and (cleaned[j].isalnum() or cleaned[j] == "_"):
-            k = j
-            while k >= 0:
-                ck = cleaned[k]
-                if ck.isalnum() or ck in "_.":
-                    k -= 1
-                elif ck in "+-" and k > 0 and cleaned[k - 1] in ("e", "E"):
-                    k -= 1
-                else:
-                    break
-            cand_start = k + 1
+            # Exact anchored Lean numeric literal match at the end of `cleaned[:j + 1]`
+            # so adjacent variable+operator tokens like `e+0.0e1⁻¹` NEVER swallow `e+` (closes Astra Pass 13 H13.4)!
+            m_tail = re.search(
+                r"(?<![A-Za-z0-9_.'])(?:"
+                r"0[xX][0-9a-fA-F][0-9a-fA-F_]*"
+                r"|0[bB][01][01_]*"
+                r"|0[oO][0-7][0-7_]*"
+                r"|\d(?:[0-9_]*\d)?(?:\.\d(?:[0-9_]*\d)?)?(?:[eE][+-]?\d(?:[0-9_]*\d)?)?"
+                r")$",
+                cleaned[: j + 1],
+            )
+            if m_tail is not None:
+                cand_start = m_tail.start()
 
         if cand_start is not None:
             ok, end_p = _match_parenthesized_zero_at(cleaned, cand_start)

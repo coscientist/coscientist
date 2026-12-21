@@ -2052,3 +2052,202 @@ def test_pass12_gate2_h121_h122_l112_regressions(tmp_path: Path) -> None:
     assert r_fwc["deadline_exceeded"] is False
     assert r_fwc["fw_closed"] is False
     assert "settled rest close timeout" in str(r_fwc["fw_close_error"])
+
+
+def test_pass13_gate2_h131_h132_h133_m131_l131_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 13 Gate 2 & Guard regressions:
+      - H13.1: Run deadline expiring during final download-response processing MUST STILL close the
+               service under independent `cleanup_timeout_s` BEFORE session deletion (never skip close)!
+      - H13.2: REST client (`FireworksClient`) with missing `close`, no-op `close`, or open `_sync_client`
+               after `close()` MUST set `fw_closed=False` and `gate_passed=False`!
+      - H13.3a: Held `_pending_lock` (350ms) under 25ms `join_timeout_s` returns in < 120ms!
+      - H13.3b: Blocked sampler close worker is a daemon thread and does NOT delay Python process exit!
+      - H13.3c: Sequential successful `close_sampler_synchronously()` calls invoke `close()` ONCE!
+      - M13.1: Non-finite auxiliary optimizer metric on step 2 marks `sft_telemetry` FAIL (NOT PASS)!
+      - L13.1: Completed future raising empty-message `TimeoutError()` at 90% of timeout stays plain
+               `TimeoutError` (NOT `DeadlineExceededError`)!
+    """
+    import concurrent.futures
+    import subprocess
+    import sys
+    import threading
+    import time
+    from coscientist.fireworks_guard import (
+        DeadlineExceededError,
+        close_sampler_synchronously,
+        future_result_once,
+        sampler_has_pending_work,
+    )
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H13.1: Run deadline expires during download-response `.json()` processing (with summary["error"] is None!)
+    #     -> service STILL closes cleanly under independent cleanup_timeout_s BEFORE session deletion!
+    sdk_h131, ev_h131 = _make_sdk_faithful_double(download_status=200)
+    orig_get = sdk_h131["httpx"].get
+    svc_closed_before_delete = {"ok": False}
+    svc_state = {"closed": False}
+    orig_svc_131 = sdk_h131["FiretitanServiceClient"]
+    orig_fw_131 = sdk_h131["FireworksClient"]
+
+    class _TrackedCloseSvc(orig_svc_131):  # type: ignore[valid-type,misc]
+        def close(self):
+            svc_state["closed"] = True
+            super().close()
+
+    class _CheckOrderFW(orig_fw_131):  # type: ignore[valid-type,misc]
+        def delete_training_session(self, name: str):
+            svc_closed_before_delete["ok"] = svc_state["closed"]
+            return super().delete_training_session(name)
+
+    def _slow_json_download_get(*a, **kw):
+        resp = orig_get(*a, **kw)
+        orig_json = resp.json
+
+        def _slow_json():
+            time.sleep(0.18)
+            return orig_json()
+
+        return SimpleNamespace(status_code=resp.status_code, json=_slow_json)
+
+    sdk_h131["FiretitanServiceClient"] = _TrackedCloseSvc
+    sdk_h131["FireworksClient"] = _CheckOrderFW
+    sdk_h131["httpx"] = SimpleNamespace(get=_slow_json_download_get)
+    r_131 = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "h131_dl_expire", "Approved", run_timeout_s=0.12, cleanup_timeout_s=2.0, sdk_factory=sdk_h131
+    )
+    assert r_131["error"] is None
+    assert r_131["deadline_exceeded"] is True
+    assert r_131["service_closed"] is True
+    assert svc_closed_before_delete["ok"] is True
+    assert r_131["session_deleted"] is True
+    assert r_131["evaluation"]["gate_passed"] is False
+
+    # (b) H13.2: REST client absent close, no-op close leaving `_sync_client` open, or open `_async_client`!
+    for label in ("no_close", "noop_sync_open", "open_async"):
+        sdk_fw, _ = _make_sdk_faithful_double()
+        orig_fw_x = sdk_fw["FireworksClient"]
+
+        class _OpenRestFW(orig_fw_x):  # type: ignore[valid-type,misc]
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                if label == "noop_sync_open":
+                    self._sync_client = SimpleNamespace(is_closed=False)
+                elif label == "open_async":
+                    self._sync_client = SimpleNamespace(is_closed=True)
+                    self._async_client = SimpleNamespace(is_closed=False)
+
+            if label == "no_close":
+                close = None  # type: ignore[assignment]
+            else:
+                def close(self):
+                    if label == "open_async":
+                        self._async_client = None  # Mimics SDK _RestClient.close() nulling ref before failed aclose!
+
+        sdk_fw["FireworksClient"] = _OpenRestFW
+        r_fw = gate2_free_smoke.execute_smoke(cfg, tmp_path / f"h132_{label}", "Approved", sdk_factory=sdk_fw)
+        assert r_fw["fw_closed"] is False, label
+        assert r_fw["evaluation"]["gate_passed"] is False, label
+
+    # (c) H13.3a: Held `_pending_lock` (350ms) under 25ms `join_timeout_s` returns promptly (< 120ms)!
+    held_lock = threading.Lock()
+    held_lock.acquire()
+
+    class _LockBlockedSampler:
+        def __init__(self) -> None:
+            self._pending_lock = held_lock
+            self._pending: set[object] = set()
+
+        def close(self, drain_timeout_s=0.0):
+            with self._pending_lock:
+                pass
+
+    lock_sampler = _LockBlockedSampler()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(DeadlineExceededError):
+            close_sampler_synchronously(lock_sampler, join_timeout_s=0.025)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.12
+        assert sampler_has_pending_work(lock_sampler) is True
+    finally:
+        held_lock.release()
+
+    # (d) H13.3b: Blocked sampler close worker is daemon and does NOT delay Python interpreter exit!
+    sub_code = (
+        "import time\n"
+        "from coscientist.fireworks_guard import close_sampler_synchronously, DeadlineExceededError\n"
+        "class S:\n"
+        "    def close(self):\n"
+        "        time.sleep(30.0)\n"
+        "try:\n"
+        "    close_sampler_synchronously(S(), join_timeout_s=0.02)\n"
+        "except DeadlineExceededError:\n"
+        "    pass\n"
+    )
+    t_sub = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", sub_code], capture_output=True, text=True, timeout=10.0)
+    assert proc.returncode == 0
+    assert time.monotonic() - t_sub < 6.0
+
+    # (e) H13.3c: Sequential successful close_sampler_synchronously calls invoke close() ONCE!
+    seq_calls = {"n": 0}
+
+    class _IdempotentSampler:
+        def __init__(self) -> None:
+            self._closed = False
+
+        def close(self) -> None:
+            seq_calls["n"] += 1
+            self._closed = True
+
+    s_idem = _IdempotentSampler()
+    close_sampler_synchronously(s_idem)
+    close_sampler_synchronously(s_idem)
+    assert seq_calls["n"] == 1
+
+    # (f) M13.1: Non-finite auxiliary optimizer metric on step 2 marks `sft_telemetry` FAIL!
+    sdk_m131, _ = _make_sdk_faithful_double()
+    orig_svc_m131 = sdk_m131["FiretitanServiceClient"]
+    step_counter = {"n": 0}
+
+    class _AuxInfSvc(orig_svc_m131):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            orig_opt = tc.optim_step
+
+            def _opt_aux(*a, **kw):
+                step_counter["n"] += 1
+                if step_counter["n"] == 2:
+                    return SimpleNamespace(
+                        result=lambda timeout=None: SimpleNamespace(
+                            metrics={"grad_norm": 0.3, "aux_metric": float("inf")}
+                        )
+                    )
+                return orig_opt(*a, **kw)
+
+            tc.optim_step = _opt_aux
+            return tc
+
+    sdk_m131["FiretitanServiceClient"] = _AuxInfSvc
+    r_m131 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "m131_auxinf", "Approved", sdk_factory=sdk_m131)
+    assert r_m131["promoted_model"] is None
+    assert r_m131["evaluation"]["checks"]["sft_telemetry"].startswith("FAIL")
+    assert r_m131["evaluation"]["gate_passed"] is False
+
+    # (g) L13.1: Completed future raising empty-message TimeoutError() at 90% of allowance is NOT DeadlineExceededError!
+    f_done: concurrent.futures.Future[object] = concurrent.futures.Future()
+
+    def _settle_empty_timeout() -> None:
+        time.sleep(0.09)
+        f_done.set_exception(TimeoutError())
+
+    th = threading.Thread(target=_settle_empty_timeout, daemon=True)
+    th.start()
+    try:
+        future_result_once(f_done, 0.10)
+        raise AssertionError("Expected TimeoutError")
+    except TimeoutError as exc:
+        assert not isinstance(exc, DeadlineExceededError)
+    th.join(timeout=1.0)

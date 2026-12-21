@@ -1510,3 +1510,40 @@ def test_pass12_gate3_h121_h123_preflight_regressions(tmp_path: Path) -> None:
             cfg, tmp_path / "p12_badkfp", "Approved", max_turns=1, grader=grader, cases=[bad_kfp_case], sdk_factory=sdk_kfp
         )
     assert ev_kfp["reserved_sessions"] == []
+
+
+def test_pass13_gate3_h132_open_rest_client_fails_gate(tmp_path: Path) -> None:
+    """
+    Astra Pass 13 H13.2: Gate 3 MUST set `fw_closed=False` and `gate_passed=False` when REST
+    client lacks callable `close()`, leaves `_sync_client` open, or leaves `_async_client` open!
+    """
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p13")
+    case1 = _make_gate3_case()
+
+    for label in ("no_close", "noop_sync_open", "open_async"):
+        sdk_fw, _ = _make_gate3_sdk_double()
+        orig_fw_x = sdk_fw["FireworksClient"]
+
+        class _OpenG3FW(orig_fw_x):  # type: ignore[valid-type,misc]
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                if label == "noop_sync_open":
+                    self._sync_client = SimpleNamespace(is_closed=False)
+                elif label == "open_async":
+                    self._sync_client = SimpleNamespace(is_closed=True)
+                    self._async_client = SimpleNamespace(is_closed=False)
+
+            if label == "no_close":
+                close = None  # type: ignore[assignment]
+            else:
+                def close(self):
+                    if label == "open_async":
+                        self._async_client = None
+
+        sdk_fw["FireworksClient"] = _OpenG3FW
+        r_fw = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / f"h132_g3_{label}", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_fw
+        )
+        assert r_fw["fw_closed"] is False, label
+        assert r_fw["gate_passed"] is False, label

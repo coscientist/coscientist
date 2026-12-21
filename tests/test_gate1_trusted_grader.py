@@ -1404,3 +1404,26 @@ def test_pass12_c121_h112_sci_m112_regressions(tmp_path: Path, monkeypatch: pyte
     p_huge = g_true.prepare_locked_spec(spec_huge_audit)
     assert p_huge.infrastructure_failure is True and p_huge.error is not None
     monkeypatch.undo()
+
+
+def test_pass13_h134_adjacent_var_scientific_zero_screened() -> None:
+    """
+    Astra Pass 13 H13.4: Equivalent scientific-zero expressions with adjacent identifier `e+0.0e1⁻¹`
+    and spaced `e + 0.0e1⁻¹` are BOTH blocked consistently while non-zero `e+1.0e1⁻¹` is allowed!
+    """
+    for must_block in (
+        "∀ e : ℝ, 0 < e → e+0.0e1⁻¹ = e",
+        "∀ e : ℝ, 0 < e → e + 0.0e1⁻¹ = e",
+        "∀ e : ℝ, 0 < e → e-0.0e-3⁻¹ = e",
+        "∀ e : ℝ, 0 < e → e+0e5⁻¹ = e",
+    ):
+        rep = screen_mathlib_junk_values(must_block)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings), must_block
+
+    for must_allow in (
+        "∀ e : ℝ, 0 < e → e+1.0e1⁻¹ = e + 0.1",
+        "∀ e : ℝ, 0 < e → e+0.5e1⁻¹ = e + 0.2",
+        "∀ a0 : ℝ, 0 < a0 → a0⁻¹ > 0",
+    ):
+        rep_ok = screen_mathlib_junk_values(must_allow)
+        assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_ok.findings), must_allow

@@ -361,14 +361,14 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                             k2 += 1
                         if semi_pos != -1:
                             val_raw = text[val_start:semi_pos].strip()
-                            body_raw = text[semi_pos + 1 :].lstrip()
+                            body_raw = text[semi_pos + 1 :].lstrip("\n")
                             norm_ann = f" {_rename_expr_scoped(ann_raw, env, counter)}" if ann_raw else ""
                             norm_val = _rename_expr_scoped(val_raw, env, counter)
                             counter[0] += 1
                             fresh = f"__v{counter[0]}"
                             child_env = dict(env)
                             child_env[let_var] = fresh
-                            norm_body = _rename_expr_scoped(body_raw, child_env, counter)
+                            norm_body = _rename_expr_scoped(body_raw, child_env, counter).lstrip()
                             out.append(f"let {fresh}{norm_ann} := {norm_val}; {norm_body}")
                             return "".join(out)
 
@@ -512,33 +512,35 @@ def normalize_lean_statement(statement: str) -> str:
     cleaned = _strip_comments_preserve_literals(statement)
 
     def _norm_code(seg: str) -> str:
-        # Preserve `\n` for multiline `let x := v\nbody` separation; collapse horizontal spaces only!
-        t = seg.replace("\r\n", "\n").replace("\r", "\n")
-        t = re.sub(r"[ \t]+", " ", t)
-        t = re.sub(r" *\n *", "\n", t)
+        # Preserve `\n` AND leading line indentation so layout-sensitive multiline `let` RHS continuations
+        # (e.g. `let x := Nat.succ\n  1\nx = 2`) retain true column offsets until `_rename_expr_scoped`
+        # converts them to `;` (closes Astra Pass 11 H11.3 & Pass 13 H13.5)!
+        t = seg.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+        t = re.sub(r"[ ]+\n", "\n", t)
+        t = re.sub(r"(?<=[^ \n])[ ]+", " ", t)
         t = re.sub(r"\bforall\b", "∀", t)
         t = re.sub(r"\bexists\b", "∃", t)
-        t = re.sub(r"[ \t]*<->[ \t]*", " ↔ ", t)
-        t = re.sub(r"[ \t]*->[ \t]*", " → ", t)
-        t = re.sub(r"[ \t]*/\\[ \t]*", " ∧ ", t)
-        t = re.sub(r"[ \t]*\\/[ \t]*", " ∨ ", t)
-        t = re.sub(r"\)[ \t]*\(", ") (", t)
-        t = re.sub(r"\([ \t]+", "(", t)
-        t = re.sub(r"[ \t]+\)", ")", t)
-        t = re.sub(r"\{[ \t]+", "{", t)
-        t = re.sub(r"[ \t]+\}", "}", t)
-        t = re.sub(r"[ \t]*,[ \t]*", ", ", t)
-        t = re.sub(r"[ \t]*;[ \t]*", "; ", t)
+        t = re.sub(r"[ ]*<->[ ]*", " ↔ ", t)
+        t = re.sub(r"[ ]*->[ ]*", " → ", t)
+        t = re.sub(r"[ ]*/\\[ ]*", " ∧ ", t)
+        t = re.sub(r"[ ]*\\/[ ]*", " ∨ ", t)
+        t = re.sub(r"\)[ ]*\(", ") (", t)
+        t = re.sub(r"\([ ]+", "(", t)
+        t = re.sub(r"[ ]+\)", ")", t)
+        t = re.sub(r"\{[ ]+", "{", t)
+        t = re.sub(r"[ ]+\}", "}", t)
+        t = re.sub(r"[ ]*,[ ]*", ", ", t)
+        t = re.sub(r"[ ]*;[ ]*", "; ", t)
         t = re.sub(
-            r"[ \t]*(:=|!=|<=|>=|=>|→|↔|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|=|<|>|\+|\*|/|\^)[ \t]*",
+            r"(?<=[^ \n])[ ]*(:=|!=|<=|>=|=>|→|↔|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|=|<|>|\+|\*|/|\^)[ ]*",
             r" \1 ",
             t,
         )
-        t = re.sub(r"(?<=[\w\)'\]])[ \t]*-[ \t]*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", t)
-        t = re.sub(r"(?<!:)[ \t]*:[ \t]*(?!=)", " : ", t)
-        return re.sub(r"[ \t]+", " ", t)
+        t = re.sub(r"(?<=[\w\)'\]])[ ]*-[ ]*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", t)
+        t = re.sub(r"(?<=[^ \n:])[ ]*:[ ]*(?!=)", " : ", t)
+        return re.sub(r"(?<=[^ \n])[ ]+", " ", t)
 
-    text = _normalize_outside_strings(cleaned, _norm_code).strip()
+    text = _normalize_outside_strings(cleaned, _norm_code).strip("\n")
     text = _rename_expr_scoped(text, {}, [0])
     # Now collapse remaining non-string newlines/spaces after multiline `let` has been canonicalized to `;`!
     text = _normalize_outside_strings(text, lambda s: re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", s)))

@@ -37,6 +37,7 @@ from coscientist.fireworks_guard import (
     ServiceCloseIncompleteError,
     build_active_free_session_probe,
     cancel_sdk_future,
+    close_rest_client_synchronously,
     close_sampler_synchronously,
     close_service_synchronously,
     future_result_once,
@@ -218,13 +219,15 @@ def _is_finite_number(v: Any) -> bool:
 
 
 def _all_metric_values_finite(metrics: Any) -> bool:
-    """Reject any NaN / +-Infinity float anywhere in a trainer telemetry dictionary (Astra Pass 12 H12.2)."""
+    """Reject any NaN / +-Infinity float (OR sanitized `"non-finite:..."` marker!) anywhere in telemetry (Astra Pass 12 H12.2 & Pass 13 M13.1)."""
     if isinstance(metrics, dict):
         return all(_all_metric_values_finite(v) for v in metrics.values())
     if isinstance(metrics, (list, tuple)):
         return all(_all_metric_values_finite(v) for v in metrics)
     if isinstance(metrics, float):
         return math.isfinite(metrics)
+    if isinstance(metrics, str) and metrics.startswith("non-finite:"):
+        return False
     return True
 
 
@@ -556,7 +559,8 @@ def evaluate_smoke_assertions(summary: dict[str, Any]) -> dict[str, Any]:
 
     steps = summary.get("steps") or []
     if len(steps) == 2 and all(
-        _is_finite_number((st.get("fb_metrics") or {}).get("loss:sum"))
+        st.get("telemetry_valid", True) is True
+        and _is_finite_number((st.get("fb_metrics") or {}).get("loss:sum"))
         and _all_metric_values_finite(st.get("fb_metrics") or {})
         and _extract_grad_norm(st.get("opt_metrics") or {}) is not None
         and _all_metric_values_finite(st.get("opt_metrics") or {})
@@ -1049,6 +1053,7 @@ def execute_smoke(
             if not fb_valid:
                 bad_step_rec = {
                     "step": step_idx + 1,
+                    "telemetry_valid": False,
                     "fb_metrics": _sanitize_json_value(raw_fb_metrics),
                     "opt_metrics": {},
                 }
@@ -1073,6 +1078,7 @@ def execute_smoke(
             opt_valid = _extract_grad_norm(raw_opt_metrics) is not None and _all_metric_values_finite(raw_opt_metrics)
             step_rec = {
                 "step": step_idx + 1,
+                "telemetry_valid": bool(fb_valid and opt_valid),
                 "fb_metrics": _sanitize_json_value(raw_fb_metrics),
                 "opt_metrics": _sanitize_json_value(raw_opt_metrics),
             }
@@ -1469,14 +1475,14 @@ def execute_smoke(
                 summary["error"] = f"BillingGuardError: {drift_msg}"
             _safe_append_journal(journal_path, "session_identity_drift", {"error": drift_msg}, journal_errors)
 
+        # Record run-deadline expiry BEFORE cleanup, and ALWAYS reserve the full independent
+        # `cleanup_timeout_s` budget for mandatory service/REST shutdown so an expired run deadline
+        # NEVER skips `close_service_synchronously` before session deletion (closes Astra Pass 13 H13.1)!
+        if summary["error"] is None and time.monotonic() > deadline:
+            summary["deadline_exceeded"] = True
+
         def _close_timeout() -> float:
-            if summary["error"] is None and not summary["deadline_exceeded"]:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    summary["deadline_exceeded"] = True
-                    return 0.0
-                return min(cleanup_timeout_s, rem)
-            return cleanup_timeout_s
+            return max(0.01, cleanup_timeout_s)
 
         # IMMUTABLE DELETION TARGETING (closes Astra Pass 7 CRITICAL C1!):
         # For reserved sessions, ALWAYS delete the immutable `reserved_session_name` directly
@@ -1496,10 +1502,15 @@ def execute_smoke(
                     if summary.get("service_close_error") is None and not unsettled_service_open:
                         summary["service_closed"] = True
                 except Exception as exc:
+                    never_started = len(close_svc_sink) == 0
                     still_running = bool(close_svc_sink and not close_svc_sink[0][1].done())
-                    if still_running:
+                    if still_running or isinstance(exc, DeadlineExceededError):
                         summary["deadline_exceeded"] = True
-                    if isinstance(exc, ServiceCloseIncompleteError) or still_running:
+                    if (
+                        never_started
+                        or still_running
+                        or isinstance(exc, (ServiceCloseIncompleteError, DeadlineExceededError))
+                    ):
                         summary["pending_work_before_delete"] = True
                         unsafe_to_delete = True
                     summary["service_closed"] = False
@@ -1590,22 +1601,23 @@ def execute_smoke(
                 summary["service_closed"] = True
 
         if fw is not None:
-            close_fw = getattr(fw, "close", None)
-            if callable(close_fw):
-                close_fw_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
-                try:
-                    ct = _close_timeout()
-                    _run_with_deadline(lambda: close_fw(), ct, "close_fw", future_sink=close_fw_sink)
-                    summary["fw_closed"] = True
-                except Exception as exc:
-                    if isinstance(exc, DeadlineExceededError) or (
-                        close_fw_sink and not close_fw_sink[0][1].done()
-                    ):
-                        summary["deadline_exceeded"] = True
-                    summary["fw_closed"] = False
-                    summary["fw_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-            else:
+            close_fw_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+            try:
+                ct = _close_timeout()
+                _run_with_deadline(
+                    lambda: close_rest_client_synchronously(fw),
+                    ct,
+                    "close_fw",
+                    future_sink=close_fw_sink,
+                )
                 summary["fw_closed"] = True
+            except Exception as exc:
+                if isinstance(exc, DeadlineExceededError) or (
+                    close_fw_sink and not close_fw_sink[0][1].done()
+                ):
+                    summary["deadline_exceeded"] = True
+                summary["fw_closed"] = False
+                summary["fw_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         else:
             summary["fw_closed"] = True
 

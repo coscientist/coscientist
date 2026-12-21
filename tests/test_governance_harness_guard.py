@@ -762,3 +762,19 @@ def test_pass12_h113_multiline_rhs_and_h123_redaction(tmp_path: Path) -> None:
     joined = "\n".join(dec.exact_obstructions)
     assert "fw_secret_harness_test_12345678" not in joined
     assert "[REDACTED]" in joined
+
+
+def test_pass13_h135_multiline_indented_let_quarantine() -> None:
+    """
+    Astra Pass 13 H13.5: Multiline `let` RHS continuation split by indentation
+    (`let x := Nat.succ\\n  1\\nx = 2`) matches `let y := Nat.succ 1; y = 2` (and nested inside `∀`)!
+    """
+    assert statement_fingerprint("let x := Nat.succ\n  1\nx = 2") == statement_fingerprint(
+        "let y := Nat.succ 1; y = 2"
+    )
+    assert statement_fingerprint("  let x := Nat.succ\n    1\n  x = 2") == statement_fingerprint(
+        "let y := Nat.succ 1; y = 2"
+    )
+    assert statement_fingerprint("∀ k : Nat,\n  let a := Nat.succ\n    k\n  a = k + 1") == statement_fingerprint(
+        "∀ n : Nat, let b := Nat.succ n; b = n + 1"
+    )

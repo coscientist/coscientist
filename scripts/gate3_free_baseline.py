@@ -37,6 +37,7 @@ from coscientist.fireworks_guard import (
     ServiceCloseIncompleteError,
     build_active_free_session_probe,
     cancel_sdk_future,
+    close_rest_client_synchronously,
     close_service_synchronously,
     future_result_once,
     redact_secrets,
@@ -782,16 +783,16 @@ def execute_gate3_baseline(
                     )
 
         if fw is not None:
-            close_fw = getattr(fw, "close", None)
-            if callable(close_fw):
-                try:
-                    _run_with_deadline(lambda: close_fw(), cleanup_timeout_s, "close_fw")
-                    summary["fw_closed"] = True
-                except Exception as exc:
-                    summary["fw_closed"] = False
-                    cleanup_errors.append(f"fw.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
-            else:
+            try:
+                _run_with_deadline(
+                    lambda: close_rest_client_synchronously(fw),
+                    max(0.01, cleanup_timeout_s),
+                    "close_fw",
+                )
                 summary["fw_closed"] = True
+            except Exception as exc:
+                summary["fw_closed"] = False
+                cleanup_errors.append(f"fw.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
         else:
             summary["fw_closed"] = True
 

@@ -575,7 +575,7 @@ def main() -> int:
                 steps_per_epoch = math.ceil(len(datums) / args.batch_size)
                 total_steps = steps_per_epoch * args.epochs
                 warmup_steps = max(2, int(0.08 * total_steps))
-                progress("training_started", total_steps=total_steps)
+                progress("training_started", step=0, total_steps=total_steps)
                 print(
                     f"[train] Starting $0 SFT: {len(datums)} datums x {args.epochs} epochs = {total_steps} steps "
                     f"(batch={args.batch_size}, base_lr={args.lr}, warmup={warmup_steps})",

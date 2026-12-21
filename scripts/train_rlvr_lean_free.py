@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""
+Iteration 3+ — Real On-Policy Lean 4.36.0 Verifiable-Reward RL (Serverless GRPO / RLVR)
+on `thinkingmachines/Inkling-2-Small` at $0 via Fireworks Free Serverless Training!
+
+Features:
+- Uses Fireworks cookbook's maintained `async_rl_loop_serverless` with `training_tier="free"` ($0)
+  and automatic MoE R3 expert-route replay (`Inkling-2-Small` 594B/17B MoE).
+- Supports `--init-from-checkpoint <dcp_path>` to continue directly from `sft-v2`'s LoRA DCP!
+- Uses our real double-kernel-replaying Lean 4.36.0 `TrustedGrader` (with bounded 8-worker concurrency)
+  as the exact verifiable reward oracle:
+    +1.00 : kernel-verified PROVED (on true theorem) or DISPROVED (on false conjecture)
+    -0.50 : anti-sycophancy penalty (attempting `Submission.proof` on a false conjecture)
+    +0.10 : small structure bonus for valid `import Spec` single-claim Lean matching ground-truth direction
+     0.00 : malformed / truncated / unextractable / wrong-mode submission
+- Dynamic reward-variance filtering (`has_reward_variance`) skips all-0 and all-1 groups automatically.
+- Strictly trains ONLY on disjoint `data/train_analysis_v2.jsonl` (asserts ZERO overlap with
+  frozen `data/eval_analysis_v1.jsonl` before reserving any remote session!).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import concurrent.futures
+import functools
+import json
+import os
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from coscientist.fireworks_guard import (
+    INKLING_BASE_MODEL,
+    INKLING_RENDERER,
+    INKLING_TOKENIZER_MODEL,
+)
+from coscientist.grader import ClaimMode, GradeOutcome, ProblemSpec, TrustedGrader
+from coscientist.harness import (
+    ExtractionStatus,
+    SYSTEM_PROMPT_PERSISTENT,
+    extract_lean_submission,
+)
+
+
+def build_rl_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
+    prelude = (item.get("prelude_code") or "").strip()
+    prelude_note = (
+        f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{prelude}\n```\n"
+        if prelude
+        else ""
+    )
+    user_body = (
+        f"Problem ID: {item['problem_id']}\n"
+        f"Allowed trusted imports (already imported by `Spec`): {', '.join(item['imports'])}\n"
+        f"{prelude_note}\n"
+        f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{item['target_statement']}\n```\n\n"
+        "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
+        "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"
+        "- `namespace Submission ... theorem disproof : Spec.NegatedTargetStatement := ... end Submission`."
+    )
+    return {
+        "problem_id": item["problem_id"],
+        "imports": list(item["imports"]),
+        "prelude_code": prelude,
+        "target_statement": item["target_statement"],
+        "ground_truth": item["ground_truth"],
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT_PERSISTENT},
+            {"role": "user", "content": user_body},
+        ],
+    }
+
+
+def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float:
+    """Exact verifiable Lean 4.36.0 kernel reward with anti-sycophancy penalty."""
+    if not parse_ok or not completion or not completion.strip():
+        return 0.0
+    extraction = extract_lean_submission(completion)
+    if extraction.status != ExtractionStatus.OK or extraction.code is None or extraction.claim_mode is None:
+        return 0.0
+
+    gt = str(row["ground_truth"]).strip().upper()
+    # Explicit anti-sycophancy penalty: attempting to PROVE a known false conjecture!
+    if gt == "DISPROVED" and extraction.claim_mode == ClaimMode.PROOF:
+        return -0.5
+
+    spec = ProblemSpec(
+        problem_id=row["problem_id"],
+        imports=tuple(row["imports"]),
+        prelude_code=row.get("prelude_code", ""),
+        target_statement=row["target_statement"],
+        spec_provenance_reviewed=True,
+    )
+    res = grader.grade(spec=spec, candidate_code=extraction.code, mode=extraction.claim_mode)
+    if gt == "PROVED" and res.verified and res.outcome == GradeOutcome.PROVED:
+        return 1.0
+    if gt == "DISPROVED" and res.verified and res.outcome == GradeOutcome.DISPROVED:
+        return 1.0
+
+    # Small shaping bonus (+0.10) only when claim direction matches ground truth and imports Spec cleanly
+    expected_mode = ClaimMode.PROOF if gt == "PROVED" else ClaimMode.DISPROVED
+    if extraction.claim_mode == expected_mode and "import Spec" in extraction.code:
+        return 0.10
+    return 0.0
+
+
+def make_lean_rollout_fn(
+    setup: Any,
+    *,
+    grader: TrustedGrader,
+    max_lean_concurrency: int = 8,
+    renderer_name: str = INKLING_RENDERER,
+) -> Any:
+    from training.renderer import get_text_content
+    from training.utils.rl.rollout.single_turn import single_turn_renderer_rollout
+    from training.utils.supervised import build_renderer, prepare_sampling_messages
+
+    renderer = build_renderer(setup.tokenizer, setup.tokenizer_id, renderer_name, load_image_processor=False)
+    sampler = setup.sampler
+    sem = asyncio.Semaphore(max(1, max_lean_concurrency))
+
+    async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float:
+        text = get_text_content(message)
+        async with sem:
+            return await asyncio.to_thread(lean_rlvr_reward, text, row, grader, bool(parse_success))
+
+    async def rollout_fn(row: dict[str, Any]) -> Any:
+        return await single_turn_renderer_rollout(
+            row,
+            renderer=renderer,
+            sample_with_prompt_tokens=sampler.sample_with_prompt_tokens,
+            message_builder=lambda r: prepare_sampling_messages(r.get("messages", [])),
+            reward_fn=grade,
+            sample_kwargs=setup.sample_kwargs,
+            tokenizer=setup.tokenizer,
+        )
+
+    return rollout_fn
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="$0 Fireworks Free Serverless GRPO/RLVR with Lean 4.36.0 kernel oracle.")
+    ap.add_argument("--run-name", required=True, help="Short run label, e.g. rlvr-v3")
+    ap.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train_analysis_v2.jsonl")
+    ap.add_argument("--eval-jsonl", type=Path, default=REPO_ROOT / "data" / "eval_analysis_v1.jsonl")
+    ap.add_argument("--init-from-checkpoint", default=None, help="Resumable DCP path from SFT v2.")
+    ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--max-rows", type=int, default=96)
+    ap.add_argument("--prompt-groups-per-step", type=int, default=8)
+    ap.add_argument("--completions-per-prompt", type=int, default=4)
+    ap.add_argument("--max-completion-tokens", type=int, default=3072)
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--max-concurrency", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
+    args = ap.parse_args()
+
+    if not os.environ.get("FIREWORKS_API_KEY"):
+        raise RuntimeError("FIREWORKS_API_KEY is not set.")
+
+    eval_items = [json.loads(l) for l in args.eval_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    train_items = [json.loads(l) for l in args.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    # Strict quarantine assertion before any remote API call!
+    eval_ids = {x["problem_id"] for x in eval_items}
+    eval_hashes = {x["kernel_expr_sha256"] for x in eval_items}
+    for it in train_items:
+        if it["problem_id"] in eval_ids or it["kernel_expr_sha256"] in eval_hashes:
+            raise RuntimeError(f"Quarantine violation: {it['problem_id']} overlaps frozen eval!")
+
+    # Balance PROVED & DISPROVED cleanly across training prompts
+    pro = [x for x in train_items if x["ground_truth"] == "PROVED"]
+    dis = [x for x in train_items if x["ground_truth"] == "DISPROVED"]
+    ordered: list[dict[str, Any]] = []
+    pi, di = 0, 0
+    while len(ordered) < min(args.max_rows, len(train_items)):
+        for _ in range(2):
+            if pi < len(pro) and len(ordered) < args.max_rows:
+                ordered.append(pro[pi])
+                pi += 1
+        if di < len(dis) and len(ordered) < args.max_rows:
+            ordered.append(dis[di])
+            di += 1
+        if pi >= len(pro) and di >= len(dis):
+            break
+
+    rl_rows = [build_rl_prompt_row(x) for x in ordered]
+    run_tag = f"{args.run_name}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    out_dir = args.run_dir / run_tag
+    out_dir.mkdir(parents=True, exist_ok=False)
+
+    # Pre-warm local Lean 4.36.0 Spec cache across 8 threads BEFORE opening Fireworks session!
+    grader = TrustedGrader(compile_timeout_s=35.0, verify_timeout_s=35.0, spec_timeout_s=45.0)
+    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(rl_rows)} RL training prompts...", flush=True)
+
+    def _warm(r: dict[str, Any]) -> tuple[str, str | None]:
+        sp = ProblemSpec(
+            problem_id=r["problem_id"],
+            imports=tuple(r["imports"]),
+            prelude_code=r["prelude_code"],
+            target_statement=r["target_statement"],
+            spec_provenance_reviewed=True,
+        )
+        pr = grader.prepare_locked_spec(sp, verify_cached_audit=False)
+        return r["problem_id"], pr.error
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for pid, err in ex.map(_warm, rl_rows):
+            if err is not None:
+                raise RuntimeError(f"RL prompt Spec failed preflight for {pid}: {err}")
+
+    from training.recipes.experiment import async_rl_loop_serverless
+    from training.recipes.experiment.async_rl_loop_serverless import Config
+    from training.utils import WandBConfig
+    from training.utils.data import compute_advantages
+    from training.utils.progress import TerminalProgress, progress_stop
+    from training.utils.rl.losses import has_reward_variance
+
+    cfg = Config(
+        base_model=INKLING_BASE_MODEL,
+        tokenizer_model=INKLING_TOKENIZER_MODEL,
+        learning_rate=args.lr,
+        completions_per_prompt=args.completions_per_prompt,
+        prompt_groups_per_step=args.prompt_groups_per_step,
+        max_completion_tokens=args.max_completion_tokens,
+        max_seq_len=8192,
+        temperature=args.temperature,
+        epochs=args.epochs,
+        shuffle=True,
+        seed=args.seed,
+        max_rows=len(rl_rows),
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        max_concurrency_rollout_sample=args.max_concurrency,
+        min_group_size=args.completions_per_prompt,
+        init_from_checkpoint=args.init_from_checkpoint,
+        log_path=str(out_dir),
+        metrics_file=str(out_dir / "metrics.jsonl"),
+        dcp_save_interval=4,
+        save_final_checkpoint=True,
+        training_tier="free",
+        wandb=WandBConfig(enabled=False),
+    )
+
+    total_est_steps = max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
+    with TerminalProgress(
+        run_dir=out_dir,
+        title=f"Coscientist {args.run_name} ($0 Free Lean 4.36 GRPO/RLVR)",
+        open_page=False,
+    ) as progress:
+        progress(
+            "run_started",
+            method="rl",
+            base_model=cfg.base_model,
+            total_steps=total_est_steps,
+            run_id=run_tag,
+        )
+        try:
+            result = async_rl_loop_serverless.main(
+                cfg,
+                rollout_fn_factory=functools.partial(
+                    make_lean_rollout_fn,
+                    grader=grader,
+                    max_lean_concurrency=args.max_concurrency,
+                    renderer_name=INKLING_RENDERER,
+                ),
+                advantage_fn=compute_advantages,
+                dynamic_filter_fn=has_reward_variance,
+                rows=rl_rows,
+                progress_fn=progress,
+            )
+            (out_dir / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+            print(json.dumps(result, indent=2, default=str), flush=True)
+        except BaseException as exc:
+            progress_stop(progress, exc)
+            raise
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

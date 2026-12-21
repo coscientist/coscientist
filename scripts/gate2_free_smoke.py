@@ -43,10 +43,12 @@ from coscientist.fireworks_guard import (
     future_result_once,
     is_clean_parse_termination,
     redact_secrets,
+    run_with_daemon_deadline,
     sampler_has_pending_work,
     validate_checkpoint_name,
     verify_sampler_session_route,
     wait_sdk_future_settled,
+    wait_work_handle,
 )
 
 
@@ -295,26 +297,13 @@ def _run_with_deadline(
     timeout_s: float,
     label: str,
     *,
-    future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+    future_sink: list[tuple[str, Any]] | None = None,
 ) -> Any:
     """
-    Bound blocking SDK calls with a real wall deadline (Astra H1 & Pass 10 L10.4).
-    Uses `concurrent.futures.wait()` BEFORE `.result()` so settled `TimeoutError` raised by `fn()`
-    preserves its exact diagnostic message instead of being mislabeled as an elapsed deadline!
+    Bound blocking SDK calls on a DAEMON thread with exact deadline enforcement
+    (closes Astra H1, Pass 10 L10.4 & Pass 14 H14.4 — never stalls interpreter exit!).
     """
-    if timeout_s <= 0:
-        raise DeadlineExceededError(f"Deadline already expired before {label}.")
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(fn)
-    if future_sink is not None:
-        future_sink.append((label, fut))
-    try:
-        done_set, _ = concurrent.futures.wait([fut], timeout=timeout_s)
-        if fut not in done_set:
-            raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
-        return fut.result()
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    return run_with_daemon_deadline(fn, timeout_s, label, future_sink=future_sink)
 
 
 def _submit_and_wait_bounded(
@@ -367,7 +356,7 @@ def _submit_and_wait_bounded(
             if sdk_future_sink is not None:
                 sdk_future_sink.append((label, sf))
             if abort_check is not None and abort_check():
-                cancel_sdk_future(sf)
+                cancel_sdk_future(sf, timeout_s=min(0.008, max(0.002, timeout_s * 0.25)))
                 raise RuntimeError(f"Aborted concurrently with submitting {label}.")
             return sf
 
@@ -375,7 +364,7 @@ def _submit_and_wait_bounded(
 
         rem = op_deadline - time.monotonic()
         if rem <= 0:
-            cancel_sdk_future(sdk_fut)
+            cancel_sdk_future(sdk_fut, timeout_s=min(0.008, max(0.002, timeout_s * 0.25)))
             raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
         return future_result_once(sdk_fut, rem)
 
@@ -384,7 +373,7 @@ def _submit_and_wait_bounded(
     except Exception:
         with box_lock:
             for sf in sdk_fut_box:
-                cancel_sdk_future(sf)
+                cancel_sdk_future(sf, timeout_s=min(0.008, max(0.002, timeout_s * 0.25)))
         raise
 
 
@@ -1348,10 +1337,7 @@ def execute_smoke(
         #    `TimeoutError` are NEVER misclassified as still-pending (closes Astra Pass 8 H8.5!).
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
-            done_res, _ = concurrent.futures.wait(
-                [reserve_fut], timeout=max(0.05, teardown_deadline - time.monotonic())
-            )
-            if reserve_fut not in done_res:
+            if not wait_work_handle(reserve_fut, max(0.01, teardown_deadline - time.monotonic())):
                 reserve_settled = False
                 summary["pending_work_before_delete"] = True
                 summary["session_delete_error"] = (
@@ -1366,8 +1352,7 @@ def execute_smoke(
         for _lbl, inf_fut in in_flight_remote:
             if not inf_fut.done():
                 rem_td = max(0.01, teardown_deadline - time.monotonic())
-                done_inf, _ = concurrent.futures.wait([inf_fut], timeout=rem_td)
-                if inf_fut not in done_inf:
+                if not wait_work_handle(inf_fut, rem_td):
                     summary["pending_work_before_delete"] = True
                     if _lbl == "open_reserved_training_session":
                         unsettled_service_open = True
@@ -1437,9 +1422,14 @@ def execute_smoke(
                         future_sink=close_late_sink,
                     )
                 except Exception as exc:
-                    # Only treat as pending work when the close worker is STILL running OR an HTTP pool remained open (Astra Pass 9 H9.1 & M9.2)!
-                    if isinstance(exc, ServiceCloseIncompleteError) or (
-                        close_late_sink and not close_late_sink[0][1].done()
+                    # Block session deletion whenever late service close never started, timed out,
+                    # is still running, or left HTTP pools open (closes Astra Pass 9 H9.1 & Pass 14 H14.1)!
+                    never_started = len(close_late_sink) == 0
+                    still_running = bool(close_late_sink and not close_late_sink[0][1].done())
+                    if (
+                        never_started
+                        or still_running
+                        or isinstance(exc, (ServiceCloseIncompleteError, DeadlineExceededError))
                     ):
                         summary["pending_work_before_delete"] = True
                     summary["service_close_error"] = (

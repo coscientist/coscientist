@@ -1424,6 +1424,8 @@ def test_pass13_h134_adjacent_var_scientific_zero_screened() -> None:
         "∀ e : ℝ, 0 < e → e+1.0e1⁻¹ = e + 0.1",
         "∀ e : ℝ, 0 < e → e+0.5e1⁻¹ = e + 0.2",
         "∀ a0 : ℝ, 0 < a0 → a0⁻¹ > 0",
+        "∀ α0 : ℝ, 0 < α0 → α0⁻¹ > 0",
+        "∀ ε0 : ℝ, 0 < ε0 → ε0⁻¹ > 0",
     ):
         rep_ok = screen_mathlib_junk_values(must_allow)
         assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_ok.findings), must_allow

@@ -29,6 +29,7 @@ from coscientist.benchmarks import AnalysisBenchmarkCase, build_gate3_diagnostic
 from coscientist.contract import ComputeBudget, EpistemicStatus, TerminationReason
 from coscientist.fireworks_guard import (
     BillingGuardError,
+    DeadlineExceededError,
     FireworksRunConfig,
     FreeSessionGuard,
     INKLING_BASE_MODEL,
@@ -41,7 +42,9 @@ from coscientist.fireworks_guard import (
     close_service_synchronously,
     future_result_once,
     redact_secrets,
+    run_with_daemon_deadline,
     wait_sdk_future_settled,
+    wait_work_handle,
 )
 from coscientist.fireworks_solver import GuardedFreeSessionSolver
 from coscientist.grader import ProblemSpec, TrustedGrader
@@ -63,22 +66,10 @@ def _run_with_deadline(
     timeout_s: float,
     label: str,
     *,
-    future_sink: list[tuple[str, concurrent.futures.Future[Any]]] | None = None,
+    future_sink: list[tuple[str, Any]] | None = None,
 ) -> Any:
-    """Bound blocking calls and preserve settled TimeoutError messages verbatim (Astra Pass 10 L10.4)."""
-    if timeout_s <= 0:
-        raise TimeoutError(f"Deadline already expired before {label}.")
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(fn)
-    if future_sink is not None:
-        future_sink.append((label, fut))
-    try:
-        done_set, _ = concurrent.futures.wait([fut], timeout=timeout_s)
-        if fut not in done_set:
-            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
-        return fut.result()
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    """Bound blocking calls on a DAEMON thread and preserve settled TimeoutError messages verbatim (Astra Pass 10 L10.4 & Pass 14 H14.4)."""
+    return run_with_daemon_deadline(fn, timeout_s, label, future_sink=future_sink)
 
 
 def build_gate3_plan(
@@ -615,10 +606,7 @@ def execute_gate3_baseline(
         #    `TimeoutError` are NEVER misclassified as still-pending (closes Astra Pass 8 H8.5 & H8.6!).
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
-            done_res, _ = concurrent.futures.wait(
-                [reserve_fut], timeout=max(0.05, teardown_deadline - time.monotonic())
-            )
-            if reserve_fut not in done_res:
+            if not wait_work_handle(reserve_fut, max(0.01, teardown_deadline - time.monotonic())):
                 reserve_settled = False
                 unsafe_to_delete = True
                 summary["pending_work_before_delete"] = True
@@ -632,8 +620,7 @@ def execute_gate3_baseline(
         for lbl, inf_fut in in_flight_remote:
             if not inf_fut.done():
                 rem_td = max(0.01, teardown_deadline - time.monotonic())
-                done_inf, _ = concurrent.futures.wait([inf_fut], timeout=rem_td)
-                if inf_fut not in done_inf:
+                if not wait_work_handle(inf_fut, rem_td):
                     unsafe_to_delete = True
                     summary["pending_work_before_delete"] = True
                     cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
@@ -678,8 +665,12 @@ def execute_gate3_baseline(
                     )
                 except Exception as exc:
                     late_service_close_failed = True
-                    if isinstance(exc, ServiceCloseIncompleteError) or (
-                        close_late_sink and not close_late_sink[0][1].done()
+                    never_started = len(close_late_sink) == 0
+                    still_running = bool(close_late_sink and not close_late_sink[0][1].done())
+                    if (
+                        never_started
+                        or still_running
+                        or isinstance(exc, (ServiceCloseIncompleteError, DeadlineExceededError))
                     ):
                         unsafe_to_delete = True
                         summary["pending_work_before_delete"] = True
@@ -712,18 +703,22 @@ def execute_gate3_baseline(
                 summary["error"] = f"BillingGuardError: {drift_msg}"
 
         if service is not None:
-            close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+            close_svc_sink: list[tuple[str, Any]] = []
             try:
                 _run_with_deadline(
                     lambda: close_service_synchronously(service),
-                    cleanup_timeout_s,
+                    max(0.01, cleanup_timeout_s),
                     "close_service",
                     future_sink=close_svc_sink,
                 )
                 summary["service_closed"] = (not late_service_close_failed) and (not unsettled_service_open)
             except Exception as exc:
-                if isinstance(exc, ServiceCloseIncompleteError) or (
-                    close_svc_sink and not close_svc_sink[0][1].done()
+                never_started = len(close_svc_sink) == 0
+                still_running = bool(close_svc_sink and not close_svc_sink[0][1].done())
+                if (
+                    never_started
+                    or still_running
+                    or isinstance(exc, (ServiceCloseIncompleteError, DeadlineExceededError))
                 ):
                     unsafe_to_delete = True
                     summary["pending_work_before_delete"] = True

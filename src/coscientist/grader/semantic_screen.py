@@ -601,7 +601,7 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
             # Exact anchored Lean numeric literal match at the end of `cleaned[:j + 1]`
             # so adjacent variable+operator tokens like `e+0.0e1⁻¹` NEVER swallow `e+` (closes Astra Pass 13 H13.4)!
             m_tail = re.search(
-                r"(?<![A-Za-z0-9_.'])(?:"
+                r"(?<![\w.'])(?:"
                 r"0[xX][0-9a-fA-F][0-9a-fA-F_]*"
                 r"|0[bB][01][01_]*"
                 r"|0[oO][0-7][0-7_]*"

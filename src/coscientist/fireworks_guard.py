@@ -69,6 +69,111 @@ class DeadlineExceededError(TimeoutError):
     """Raised ONLY when our own wall-clock/operation deadline expires (never for settled backend TimeoutError)."""
 
 
+class DaemonWorkHandle:
+    """
+    Future-compatible work handle backed by a DAEMON thread so permanently blocked SDK/network
+    operations NEVER stall Python interpreter exit (unlike `ThreadPoolExecutor`, whose `atexit`
+    hook joins non-daemon worker threads — closes Astra Pass 14 H14.4!).
+    """
+
+    def __init__(self, fn: Callable[[], Any], *, name: str) -> None:
+        self._done_ev = threading.Event()
+        self._val: Any = None
+        self._exc: BaseException | None = None
+        self._callbacks: list[Callable[[DaemonWorkHandle], None]] = []
+        self._cb_lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, args=(fn,), name=name, daemon=True)
+        self._thread.start()
+
+    def _run(self, fn: Callable[[], Any]) -> None:
+        try:
+            self._val = fn()
+        except BaseException as exc:
+            self._exc = exc
+        finally:
+            self._done_ev.set()
+            with self._cb_lock:
+                cbs = list(self._callbacks)
+                self._callbacks.clear()
+            for cb in cbs:
+                try:
+                    cb(self)
+                except Exception:
+                    pass
+
+    def done(self) -> bool:
+        return self._done_ev.is_set()
+
+    def cancelled(self) -> bool:
+        return False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._done_ev.wait(timeout=timeout)
+
+    def result(self, timeout: float | None = None) -> Any:
+        if not self._done_ev.wait(timeout=timeout):
+            raise DeadlineExceededError("DaemonWorkHandle wait timed out.")
+        if self._exc is not None:
+            raise self._exc
+        return self._val
+
+    def add_done_callback(self, cb: Callable[[DaemonWorkHandle], None]) -> None:
+        run_now = False
+        with self._cb_lock:
+            if self._done_ev.is_set():
+                run_now = True
+            else:
+                self._callbacks.append(cb)
+        if run_now:
+            try:
+                cb(self)
+            except Exception:
+                pass
+
+
+def wait_work_handle(handle: Any, timeout_s: float) -> bool:
+    """Wait up to `timeout_s` for a `DaemonWorkHandle` or `concurrent.futures.Future` to finish."""
+    if handle is None:
+        return True
+    if isinstance(handle, DaemonWorkHandle):
+        return handle.wait(timeout=max(0.0, timeout_s))
+    if callable(getattr(handle, "done", None)):
+        try:
+            if handle.done():
+                return True
+        except Exception:
+            pass
+    try:
+        done_set, _ = concurrent.futures.wait([handle], timeout=max(0.0, timeout_s))
+        return handle in done_set
+    except Exception:
+        return bool(callable(getattr(handle, "done", None)) and handle.done())
+
+
+def run_with_daemon_deadline(
+    fn: Callable[[], Any],
+    timeout_s: float,
+    label: str,
+    *,
+    future_sink: list[tuple[str, Any]] | None = None,
+) -> Any:
+    """
+    Bound blocking SDK/service calls on a DAEMON thread with exact deadline enforcement:
+    - Preserves settled `TimeoutError` messages verbatim (raises `DeadlineExceededError` ONLY on real timeout).
+    - Appends `(label, handle)` to `future_sink` ONLY after the thread actually starts (so thread-start
+      failures leave `future_sink` empty for fail-closed `never_started` detection — Astra Pass 14 H14.1!).
+    - Never blocks Python interpreter exit if the wrapped call hangs permanently (Astra Pass 14 H14.4!).
+    """
+    if timeout_s <= 0:
+        raise DeadlineExceededError(f"Deadline already expired before {label}.")
+    handle = DaemonWorkHandle(fn, name=f"cosci-{label}")
+    if future_sink is not None:
+        future_sink.append((label, handle))
+    if not handle.wait(timeout=timeout_s):
+        raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
+    return handle.result(timeout=0.0)
+
+
 def future_result_once(fut: Any, timeout_s: float) -> Any:
     """
     Wait on an SDK future with exact timeout WITHOUT ever invoking `.result()` a second time
@@ -142,20 +247,74 @@ def unwrap_sdk_futures(fut: Any) -> list[Any]:
     return result
 
 
-def cancel_sdk_future(fut: Any) -> None:
-    """Cancel an SDK future AND every underlying wrapped future (e.g. `_MappedAPIFuture._inner`)."""
-    for item in unwrap_sdk_futures(fut):
-        cancel_fn = getattr(item, "cancel", None)
-        if callable(cancel_fn):
+_ACTIVE_CANCEL_LOCK = threading.Lock()
+_ACTIVE_CANCEL_HANDLES: dict[int, list[DaemonWorkHandle]] = {}
+
+
+def _has_active_cancel_handle(obj: Any) -> bool:
+    oid = id(obj)
+    with _ACTIVE_CANCEL_LOCK:
+        handles = _ACTIVE_CANCEL_HANDLES.get(oid)
+        if not handles:
+            return False
+        live = [h for h in handles if not h.done()]
+        if live:
+            _ACTIVE_CANCEL_HANDLES[oid] = live
+            return True
+        _ACTIVE_CANCEL_HANDLES.pop(oid, None)
+        return False
+
+
+def cancel_sdk_future(fut: Any, *, timeout_s: float = 0.015) -> bool:
+    """
+    Cancel an SDK future AND every underlying wrapped future (e.g. `_MappedAPIFuture._inner`)
+    inside a bounded DAEMON thread so blocking done-callbacks (such as SDK `_discard_pending`
+    contending on a held `_pending_lock`) can NEVER defeat caller/cleanup deadlines (closes
+    Astra Pass 14 H14.3!). While any cancel callback is still running, `is_sdk_future_done(fut)`
+    reports False so session deletion is blocked until callbacks actually settle.
+    """
+    items = unwrap_sdk_futures(fut)
+    cancel_fns = [getattr(item, "cancel", None) for item in items if callable(getattr(item, "cancel", None))]
+    if not cancel_fns:
+        return True
+
+    def _do_cancels() -> None:
+        for fn in cancel_fns:
             try:
-                cancel_fn()
+                fn()
             except Exception:
                 pass
 
+    try:
+        handle = DaemonWorkHandle(_do_cancels, name="cosci-cancel-sdk-fut")
+    except Exception:
+        return False
+
+    item_ids = [id(it) for it in items]
+    with _ACTIVE_CANCEL_LOCK:
+        for oid in item_ids:
+            _ACTIVE_CANCEL_HANDLES.setdefault(oid, []).append(handle)
+
+    def _cleanup_cancel_handle(_done_h: DaemonWorkHandle) -> None:
+        with _ACTIVE_CANCEL_LOCK:
+            for oid in item_ids:
+                hl = _ACTIVE_CANCEL_HANDLES.get(oid)
+                if hl:
+                    rem = [h for h in hl if h is not _done_h and not h.done()]
+                    if rem:
+                        _ACTIVE_CANCEL_HANDLES[oid] = rem
+                    else:
+                        _ACTIVE_CANCEL_HANDLES.pop(oid, None)
+
+    handle.add_done_callback(_cleanup_cancel_handle)
+    return handle.wait(timeout=max(0.001, timeout_s))
+
 
 def is_sdk_future_done(fut: Any) -> bool:
-    """Return True only if every unwrapped future exposing `.done()` reports done."""
+    """Return True only if every unwrapped future reports done AND no cancel callback is still active."""
     for item in unwrap_sdk_futures(fut):
+        if _has_active_cancel_handle(item):
+            return False
         done_fn = getattr(item, "done", None)
         if callable(done_fn):
             try:
@@ -169,14 +328,17 @@ def is_sdk_future_done(fut: Any) -> bool:
 def wait_sdk_future_settled(fut: Any, timeout_s: float) -> bool:
     """
     Cancel and wait (bounded by `timeout_s`) until an SDK future and ALL wrapped
-    underlying futures (e.g. `_MappedAPIFuture._inner`) have fully settled (Astra Pass 5 H4).
+    underlying futures (e.g. `_MappedAPIFuture._inner`) have fully settled (Astra Pass 5 H4 & Pass 14 H14.3).
     """
     import time as _time
 
-    cancel_sdk_future(fut)
+    deadline = _time.monotonic() + max(0.0, timeout_s)
+    cancel_budget = min(0.01, max(0.002, timeout_s * 0.25)) if timeout_s > 0 else 0.002
+    cancel_ok = cancel_sdk_future(fut, timeout_s=cancel_budget)
+    if not cancel_ok:
+        return False
     if is_sdk_future_done(fut):
         return True
-    deadline = _time.monotonic() + max(0.0, timeout_s)
     # Wait leaf-first (reversed unwrap order puts deepest concurrent.futures.Future first)
     for item in reversed(unwrap_sdk_futures(fut)):
         done_fn = getattr(item, "done", None)
@@ -531,9 +693,12 @@ def close_rest_client_synchronously(fw: Any) -> None:
     """
     Close a `FireworksClient` (or REST client test double) while POSITIVELY verifying that:
       1. `fw.close` exists and is callable (raises `ServiceCloseIncompleteError` otherwise).
-      2. Captured sync/async HTTP transports (`_sync_client`, `_async_client`, `_client`, `_http_client`)
-         discovered BEFORE and AFTER `fw.close()` actually closed (catches no-op `close()`,
-         absent `close()`, and swallowed `aclose()` errors — closes Astra Pass 13 H13.2!).
+      2. Captured sync/async HTTP clients (`_sync_client`, `_async_client`, `_client`, `_http_client`)
+         AND their underlying HTTPX transports (`_transport`, `_mounts`) discovered BEFORE and AFTER
+         `fw.close()` actually entered and completed `close()`/`aclose()` cleanly without raising
+         (catches HTTPX setting `is_closed=True` BEFORE failing `await self._transport.aclose()`
+         when Fireworks `_RestClient.close()` suppresses the exception — closes Astra Pass 13 H13.2
+         & Pass 14 H14.2!).
     """
     if fw is None:
         return
@@ -543,17 +708,87 @@ def close_rest_client_synchronously(fw: Any) -> None:
             f"REST client {type(fw).__name__} exposes no callable close() method."
         )
 
-    captured_transports: list[tuple[str, Any]] = []
+    captured_records: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
 
-    def _capture_transports() -> None:
+    def _register_transport_obj(label: str, obj: Any, *, wrap_methods: bool) -> None:
+        if obj is None or id(obj) in seen_ids:
+            return
+        seen_ids.add(id(obj))
+        was_open = _obj_reports_open(obj)
+        rec: dict[str, Any] = {
+            "label": label,
+            "obj": obj,
+            "was_open": was_open,
+            "patches": [],
+            "entered": False,
+            "completed": False,
+            "error": None,
+        }
+        if wrap_methods:
+            for meth_name in ("aclose", "close"):
+                orig_m = getattr(obj, meth_name, None)
+                if not callable(orig_m):
+                    continue
+                if inspect.iscoroutinefunction(orig_m):
+                    async def _obs_async(*args: Any, _orig=orig_m, _rec=rec, **kwargs: Any) -> Any:
+                        _rec["entered"] = True
+                        try:
+                            res = await _orig(*args, **kwargs)
+                            _rec["completed"] = True
+                            return res
+                        except BaseException as exc:
+                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                            raise
+
+                    wrapped: Any = _obs_async
+                else:
+                    def _obs_sync(*args: Any, _orig=orig_m, _rec=rec, **kwargs: Any) -> Any:
+                        _rec["entered"] = True
+                        try:
+                            res = _orig(*args, **kwargs)
+                        except BaseException as exc:
+                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                            raise
+                        if inspect.isawaitable(res):
+                            async def _await_res() -> Any:
+                                try:
+                                    val = await res
+                                    _rec["completed"] = True
+                                    return val
+                                except BaseException as exc:
+                                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                                    raise
+
+                            return _await_res()
+                        _rec["completed"] = True
+                        return res
+
+                    wrapped = _obs_sync
+                try:
+                    setattr(obj, meth_name, wrapped)
+                    rec["patches"].append((meth_name, orig_m))
+                except Exception:
+                    pass
+        captured_records.append(rec)
+
+        # Also inspect inner HTTPX transport(s) (`_transport`, `_mounts`)!
+        inner_tr = getattr(obj, "_transport", None)
+        if inner_tr is not None:
+            _register_transport_obj(f"{label}._transport", inner_tr, wrap_methods=wrap_methods)
+        mounts = getattr(obj, "_mounts", None)
+        if isinstance(mounts, dict):
+            for mk, mv in list(mounts.items()):
+                if mv is not None:
+                    _register_transport_obj(f"{label}._mounts[{mk!r}]", mv, wrap_methods=wrap_methods)
+
+    def _capture_transports(*, wrap_methods: bool) -> None:
         for attr in ("_sync_client", "_async_client", "_client", "_http_client"):
             obj = getattr(fw, attr, None)
-            if obj is not None and id(obj) not in seen_ids:
-                seen_ids.add(id(obj))
-                captured_transports.append((attr, obj))
+            if obj is not None:
+                _register_transport_obj(attr, obj, wrap_methods=wrap_methods)
 
-    _capture_transports()
+    _capture_transports(wrap_methods=True)
 
     close_exc: BaseException | None = None
     try:
@@ -561,7 +796,13 @@ def close_rest_client_synchronously(fw: Any) -> None:
     except BaseException as exc:
         close_exc = exc
     finally:
-        _capture_transports()
+        for rec in captured_records:
+            for meth_name, orig_m in rec["patches"]:
+                try:
+                    setattr(rec["obj"], meth_name, orig_m)
+                except Exception:
+                    pass
+        _capture_transports(wrap_methods=False)
 
     if isinstance(close_exc, (KeyboardInterrupt, SystemExit)):
         raise close_exc
@@ -569,9 +810,16 @@ def close_rest_client_synchronously(fw: Any) -> None:
     open_reasons: list[str] = []
     if _obj_reports_open(fw):
         open_reasons.append(f"REST client {type(fw).__name__} still reports open after close()")
-    for attr, transport in captured_transports:
-        if _obj_reports_open(transport):
-            open_reasons.append(f"REST client transport {attr} still reports open (is_closed=False) after close()")
+    for rec in captured_records:
+        lbl = rec["label"]
+        if rec["error"] is not None:
+            open_reasons.append(f"REST transport {lbl} close failed ({rec['error']})")
+        elif rec["entered"] and not rec["completed"]:
+            open_reasons.append(f"REST transport {lbl} close did not complete before fw.close() returned")
+        elif rec["was_open"] and rec["patches"] and not rec["entered"]:
+            open_reasons.append(f"REST transport {lbl} close() never executed during fw.close()")
+        if _obj_reports_open(rec["obj"]):
+            open_reasons.append(f"REST client transport {lbl} still reports open (is_closed=False) after close()")
 
     if open_reasons:
         raise ServiceCloseIncompleteError("REST client shutdown incomplete: " + "; ".join(open_reasons))
@@ -773,8 +1021,18 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
                     pending_copy = list(pending_set)
             except Exception:
                 pending_copy = []
+    cancel_incomplete = False
     for pfut in pending_copy:
-        cancel_sdk_future(pfut)
+        rem_cancel = deadline - _time.monotonic()
+        if rem_cancel <= 0:
+            cancel_incomplete = True
+            break
+        per_cancel = min(0.005, max(0.001, rem_cancel * 0.25))
+        if not cancel_sdk_future(pfut, timeout_s=per_cancel):
+            cancel_incomplete = True
+    if cancel_incomplete:
+        with _CAPTURED_SAMPLER_LOCK:
+            _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
 
     # Observe SDK-suppressed transport-close/shutdown failures AND positive completion DIRECTLY
     # (100% independent of `logging.disable`, catching BaseException/CancelledError AND SDK internal

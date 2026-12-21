@@ -1547,3 +1547,109 @@ def test_pass13_gate3_h132_open_rest_client_fails_gate(tmp_path: Path) -> None:
         )
         assert r_fw["fw_closed"] is False, label
         assert r_fw["gate_passed"] is False, label
+
+
+def test_pass14_gate3_h141_h142_h143_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 14 Gate 3 regressions:
+      - H14.1: Thread-start failure on `close_service` (ordinary) AND `close_late_service` blocks deletion!
+      - H14.2: Real `httpx.AsyncClient` with failing `_transport.aclose()` -> `fw_closed=False`, `gate_passed=False`!
+      - H14.3: Blocking done-callback on pending SDK future during `solver.close(timeout_s=0.03)` stays bounded (< 0.15s)!
+    """
+    import concurrent.futures
+    import httpx
+    import threading
+    import time
+    from coscientist.fireworks_guard import FreeSessionGuard
+    from coscientist.fireworks_solver import GuardedFreeSessionSolver
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p14")
+    case1 = _make_gate3_case()
+
+    # (a) H14.1: Thread-start failure on ordinary `close_service` blocks session deletion!
+    sdk_141, ev_141 = _make_gate3_sdk_double()
+    orig_rwd = gate3_free_baseline._run_with_deadline
+
+    def _fail_svc_close(fn, timeout_s, label, *, future_sink=None):
+        if label == "close_service":
+            raise RuntimeError("can't start new thread")
+        return orig_rwd(fn, timeout_s, label, future_sink=future_sink)
+
+    monkeypatch.setattr(gate3_free_baseline, "_run_with_deadline", _fail_svc_close)
+    try:
+        r_141 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h141_g3_ord", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_141
+        )
+    finally:
+        monkeypatch.undo()
+    assert r_141["service_closed"] is False
+    assert r_141["pending_work_before_delete"] is True
+    assert r_141["session_deleted"] is False
+    assert ev_141["deleted_sessions"] == []
+
+    # (b) H14.2: Real httpx.AsyncClient with failing transport aclose -> fw_closed=False, gate_passed=False!
+    class _FailG3AsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200)
+
+        async def aclose(self) -> None:
+            raise RuntimeError("g3 async transport aclose exploded")
+
+    sdk_142, _ = _make_gate3_sdk_double()
+    orig_fw_142 = sdk_142["FireworksClient"]
+
+    class _FailAsyncG3FW(orig_fw_142):  # type: ignore[valid-type,misc]
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._async_client = httpx.AsyncClient(transport=_FailG3AsyncTransport())
+
+        def close(self):
+            ac = self._async_client
+            self._async_client = None
+            if ac is not None:
+                import asyncio
+
+                try:
+                    asyncio.run(ac.aclose())
+                except Exception:
+                    pass
+            super().close()
+
+    sdk_142["FireworksClient"] = _FailAsyncG3FW
+    r_142 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h142_g3", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_142
+    )
+    assert r_142["fw_closed"] is False
+    assert r_142["gate_passed"] is False
+
+    # (c) H14.3: Solver close with blocking callback on active SDK future stays bounded (< 0.15s vs 0.5s block)!
+    cb_gate = threading.Event()
+    blocking_fut: concurrent.futures.Future[object] = concurrent.futures.Future()
+    blocking_fut.add_done_callback(lambda _f: cb_gate.wait(timeout=0.5))
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-h143",
+        run_id=run_id,
+        client_session_id="1234abcd",
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-1234abcd")
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=SimpleNamespace(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=SimpleNamespace(),
+        tinker_module=SimpleNamespace(),
+        get_text_content_fn=lambda m: "",
+    )
+    solver._register_sdk_future(blocking_fut)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError):
+            solver.close(timeout_s=0.03)
+        assert time.monotonic() - t0 < 0.15
+    finally:
+        cb_gate.set()

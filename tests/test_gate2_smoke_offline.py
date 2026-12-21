@@ -2251,3 +2251,138 @@ def test_pass13_gate2_h131_h132_h133_m131_l131_regressions(tmp_path: Path) -> No
     except TimeoutError as exc:
         assert not isinstance(exc, DeadlineExceededError)
     th.join(timeout=1.0)
+
+
+def test_pass14_gate2_h141_h142_h143_h144_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 14 Gate 2 & Guard regressions:
+      - H14.1: Thread-start failure on late-service close (and ordinary close) blocks session deletion!
+      - H14.2: Real `FireworksClient` with real `httpx.AsyncClient` whose `_transport.aclose()` raises
+               (after HTTPX already set `is_closed=True` and SDK suppressed exception) -> `fw_closed=False`, `gate_passed=False`!
+      - H14.3: Blocking done-callback on pending future (`_discard_pending` contending on held `_pending_lock`)
+               is bounded in BOTH Gate 2 submission AND direct `close_sampler_synchronously` (< 120ms vs 450ms lock)!
+      - H14.4: Permanently blocked `service.close()` in Gate 2 does NOT delay Python subprocess exit!
+    """
+    import concurrent.futures
+    import httpx
+    import subprocess
+    import sys
+    import threading
+    import time
+    from fireworks.training.sdk import FireworksClient as RealFireworksClient
+    from coscientist.fireworks_guard import (
+        ServiceCloseIncompleteError,
+        close_rest_client_synchronously,
+        close_sampler_synchronously,
+        sampler_has_pending_work,
+    )
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H14.2: Real FireworksClient + real httpx.AsyncClient with failing AsyncBaseTransport.aclose()!
+    class _FailingAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200)
+
+        async def aclose(self) -> None:
+            raise RuntimeError("real httpx async transport aclose exploded")
+
+    real_fw = RealFireworksClient(api_key="fw_test_offline_dummy")
+    real_fw._async_client = httpx.AsyncClient(transport=_FailingAsyncTransport())
+    with pytest.raises(ServiceCloseIncompleteError, match="exploded"):
+        close_rest_client_synchronously(real_fw)
+
+    # Also verify through Gate 2 runner end-to-end!
+    sdk_h142, _ = _make_sdk_faithful_double()
+    orig_fw_142 = sdk_h142["FireworksClient"]
+
+    class _RealAsyncFailFW(orig_fw_142):  # type: ignore[valid-type,misc]
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._async_client = httpx.AsyncClient(transport=_FailingAsyncTransport())
+
+        def close(self):
+            ac = self._async_client
+            self._async_client = None
+            if ac is not None:
+                import asyncio
+
+                try:
+                    asyncio.run(ac.aclose())
+                except Exception:
+                    pass
+            super().close()
+
+    sdk_h142["FireworksClient"] = _RealAsyncFailFW
+    r_142 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h142_g2", "Approved", sdk_factory=sdk_h142)
+    assert r_142["fw_closed"] is False
+    assert r_142["evaluation"]["gate_passed"] is False
+
+    # (b) H14.1: Thread-start failure on `close_late_service` blocks session deletion!
+    sdk_h141, ev_h141 = _make_sdk_faithful_double()
+    orig_svc_141 = sdk_h141["FiretitanServiceClient"]
+    release_open = threading.Event()
+
+    class _DelayedOpenSvc(orig_svc_141):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            release_open.wait(timeout=0.06)
+            return cls(session_name=name)
+
+    sdk_h141["FiretitanServiceClient"] = _DelayedOpenSvc
+    orig_rwd = gate2_free_smoke._run_with_deadline
+
+    def _fail_late_close(fn, timeout_s, label, *, future_sink=None):
+        if label == "close_late_service":
+            raise RuntimeError("can't start new thread")
+        return orig_rwd(fn, timeout_s, label, future_sink=future_sink)
+
+    monkeypatch.setattr(gate2_free_smoke, "_run_with_deadline", _fail_late_close)
+    try:
+        r_141 = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "h141_late_startfail", "Approved", op_timeout_s=0.02, cleanup_timeout_s=0.5, sdk_factory=sdk_h141
+        )
+    finally:
+        release_open.set()
+        monkeypatch.undo()
+    assert r_141["service_closed"] is False
+    assert r_141["pending_work_before_delete"] is True
+    assert r_141["session_deleted"] is False
+    assert ev_h141["deleted_sessions"] == []
+
+    # (c) H14.3: Blocking done-callback on pending future bounded in BOTH direct close AND Gate 2 submission!
+    cb_gate = threading.Event()
+    fut_cb: concurrent.futures.Future[object] = concurrent.futures.Future()
+    fut_cb.add_done_callback(lambda _f: cb_gate.wait(timeout=0.5))
+
+    class _CbSampler:
+        def __init__(self) -> None:
+            self._pending_lock = threading.Lock()
+            self._pending = {fut_cb}
+
+        def close(self, drain_timeout_s=0.0) -> None:
+            pass
+
+    cb_s = _CbSampler()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError):
+            close_sampler_synchronously(cb_s, join_timeout_s=0.03)
+        assert time.monotonic() - t0 < 0.15
+        assert sampler_has_pending_work(cb_s) is True
+    finally:
+        cb_gate.set()
+
+    # (d) H14.4: Permanently blocked service.close() does NOT delay Python subprocess exit!
+    sub_code = (
+        "import time\n"
+        "from coscientist.fireworks_guard import run_with_daemon_deadline, DeadlineExceededError\n"
+        "try:\n"
+        "    run_with_daemon_deadline(lambda: time.sleep(30.0), 0.02, 'blocked_svc_close')\n"
+        "except DeadlineExceededError:\n"
+        "    pass\n"
+    )
+    t_sub = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", sub_code], capture_output=True, text=True, timeout=10.0)
+    assert proc.returncode == 0
+    assert time.monotonic() - t_sub < 6.0

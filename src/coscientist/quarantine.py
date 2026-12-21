@@ -223,18 +223,25 @@ def _expand_binder_segment(
     return out_binders, child_env
 
 
-def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> str:
+def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int], *, base_col: int = 0) -> str:
     """
-    Lexically-scoped recursive alpha-renamer for Lean expressions (closes Astra Pass 9 H9.4 & Pass 10 H10.2/H10.3):
+    Lexically-scoped recursive alpha-renamer for Lean expressions (closes Astra Pass 9 H9.4, Pass 10 H10.2/H10.3 & Pass 14 H14.5):
     - Preserves string literals verbatim without renaming words inside quotes!
     - Curries multi-binder `∀`/`∃` into nested single-binder `∀ b1, ∀ b2, body`.
-    - Alpha-renames `let <x> [: T] := <val>; <body>` in lexical scope.
+    - Alpha-renames `let <x> [: T] := <val>; <body>` (and multiline/nested RHS `let`) with exact
+      original-line column tracking via `base_col`!
     - Tracks balanced delimiters so inner quantifiers never leak across sibling conjuncts.
     """
     out: list[str] = []
     i = 0
     n = len(text)
     pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+
+    def _col_at(idx: int) -> int:
+        last_nl = text.rfind("\n", 0, idx)
+        if last_nl == -1:
+            return base_col + idx
+        return idx - (last_nl + 1)
 
     while i < n:
         ch = text[i]
@@ -301,7 +308,7 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                     if assign_pos != -1:
                         ann_raw = text[m_nm.end() : assign_pos].strip()
                         val_start = assign_pos + 2
-                        let_col = i - (text.rfind("\n", 0, i) + 1)
+                        let_col = _col_at(i)
                         _cont_suffixes = (
                             ":=", "=>", "⇒", "->", "<->", "++", "::",
                             "+", "-", "*", "/", "^", "=", "≠", "<", ">", "≤", "≥",
@@ -309,6 +316,7 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                         )
                         k2 = val_start
                         depth2 = 0
+                        nested_lets = 0
                         semi_pos = -1
                         while k2 < n:
                             ck2 = text[k2]
@@ -331,18 +339,26 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                                 depth2 += 1
                             elif ck2 in ")]}⟩":
                                 depth2 = max(0, depth2 - 1)
+                            elif depth2 == 0 and text.startswith("let", k2):
+                                p_ok = k2 == val_start or not (text[k2 - 1].isalnum() or text[k2 - 1] in "_'")
+                                n_ok = k2 + 3 < n and text[k2 + 3].isspace()
+                                if p_ok and n_ok:
+                                    nested_lets += 1
+                                    k2 += 3
+                                    continue
                             elif depth2 == 0 and ck2 == ";":
-                                if text[val_start:k2].strip():
+                                if nested_lets > 0:
+                                    nested_lets -= 1
+                                elif text[val_start:k2].strip():
                                     semi_pos = k2
                                     break
                             elif depth2 == 0 and ck2 == "\n":
-                                # Layout-aware multiline `let` RHS boundary (closes Astra Pass 11 H11.3 & Pass 12):
+                                # Layout-aware multiline `let` RHS boundary (closes Astra Pass 11 H11.3, Pass 12 & Pass 14 H14.5):
                                 # Do NOT split when RHS ends with a continuation operator (`1 +\n  2`) OR when the
-                                # next non-blank line is indented strictly right of `let`!
+                                # next non-blank line is indented strictly right of `let_col`!
                                 lhs_so_far = text[val_start:k2].rstrip()
                                 if lhs_so_far:
                                     ends_cont = any(lhs_so_far.endswith(op) for op in _cont_suffixes)
-                                    # Find next non-blank line's indentation column
                                     p_next = k2 + 1
                                     while p_next < n:
                                         line_end = text.find("\n", p_next)
@@ -360,15 +376,24 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                                         break
                             k2 += 1
                         if semi_pos != -1:
-                            val_raw = text[val_start:semi_pos].strip()
-                            body_raw = text[semi_pos + 1 :].lstrip("\n")
+                            # Preserve original line column offset for BOTH RHS (nested `let`!) and body!
+                            val_off = val_start
+                            while val_off < semi_pos and text[val_off] == "\n":
+                                val_off += 1
+                            val_raw = text[val_off:semi_pos].rstrip()
+                            val_base_col = _col_at(val_off)
+                            body_off = semi_pos + 1
+                            while body_off < n and text[body_off] == "\n":
+                                body_off += 1
+                            body_raw = text[body_off:]
+                            body_base_col = _col_at(body_off)
                             norm_ann = f" {_rename_expr_scoped(ann_raw, env, counter)}" if ann_raw else ""
-                            norm_val = _rename_expr_scoped(val_raw, env, counter)
+                            norm_val = _rename_expr_scoped(val_raw, env, counter, base_col=val_base_col).strip()
                             counter[0] += 1
                             fresh = f"__v{counter[0]}"
                             child_env = dict(env)
                             child_env[let_var] = fresh
-                            norm_body = _rename_expr_scoped(body_raw, child_env, counter).lstrip()
+                            norm_body = _rename_expr_scoped(body_raw, child_env, counter, base_col=body_base_col).lstrip()
                             out.append(f"let {fresh}{norm_ann} := {norm_val}; {norm_body}")
                             return "".join(out)
 
@@ -412,7 +437,10 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
             if sep is not None:
                 bseg = text[bstart:j].strip()
                 binder_atoms, child_env = _expand_binder_segment(bseg, env, counter)
-                body_rest = _rename_expr_scoped(text[j + len(sep) :], child_env, counter).lstrip()
+                rest_start = j + len(sep)
+                body_rest = _rename_expr_scoped(
+                    text[rest_start:], child_env, counter, base_col=_col_at(rest_start)
+                ).lstrip()
                 if sep == "=>":
                     out.append(f"{matched_quant} {' '.join(binder_atoms)} => {body_rest}")
                 else:
@@ -444,7 +472,9 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                     depth -= 1
                 j += 1
             if depth == 0:
-                inner_renamed = _rename_expr_scoped(text[i + 1 : j - 1], env, counter)
+                inner_renamed = _rename_expr_scoped(
+                    text[i + 1 : j - 1], env, counter, base_col=_col_at(i + 1)
+                )
                 out.append(f"{ch}{inner_renamed}{close_ch}")
                 i = j
                 continue

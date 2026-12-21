@@ -778,3 +778,20 @@ def test_pass13_h135_multiline_indented_let_quarantine() -> None:
     assert statement_fingerprint("∀ k : Nat,\n  let a := Nat.succ\n    k\n  a = k + 1") == statement_fingerprint(
         "∀ n : Nat, let b := Nat.succ n; b = n + 1"
     )
+
+
+def test_pass14_h145_inline_forall_multiline_let_and_nested_rhs_let() -> None:
+    """
+    Astra Pass 14 H14.5:
+      - `∀ k : Nat, let a := Nat.succ k\\n  a = k + 1` matches `∀ n : Nat, let b := Nat.succ n; b = n + 1`!
+      - Nested `let` on RHS (both single-line `;` and multiline indented) match identically!
+    """
+    assert statement_fingerprint("∀ k : Nat, let a := Nat.succ k\n  a = k + 1") == statement_fingerprint(
+        "∀ n : Nat, let b := Nat.succ n; b = n + 1"
+    )
+    assert statement_fingerprint("let x :=\n  let u := 1\n  u + 1\nx = 2") == statement_fingerprint(
+        "let y := let v := 1; v + 1; y = 2"
+    )
+    assert statement_fingerprint("let x := let u := 1\n  u + 1\nx = 2") == statement_fingerprint(
+        "let y := let v := 1; v + 1; y = 2"
+    )

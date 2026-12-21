@@ -9,6 +9,7 @@ from typing import Any
 
 from coscientist.fireworks_guard import (
     BillingGuardError,
+    DaemonWorkHandle,
     FreeSessionGuard,
     cancel_sdk_future,
     close_sampler_synchronously,
@@ -112,17 +113,16 @@ class GuardedFreeSessionSolver:
         if timeout_s <= 0:
             raise TimeoutError("Wall-clock deadline expired before create_sampling_client.")
 
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        f = ex.submit(_create)
+        f = DaemonWorkHandle(_create, name="cosci-create-sampler")
         with self._lock:
             self._active_workers.add(f)
 
-        def _on_create_done(done_f: concurrent.futures.Future[Any]) -> None:
+        def _on_create_done(done_f: Any) -> None:
             # Keep `done_f` in `_active_workers` until any abandoned/orphaned late sampler is ALSO synchronously closed!
             try:
                 if not done_f.cancelled():
                     try:
-                        created_late = done_f.result()
+                        created_late = done_f.result(timeout=0.0)
                     except Exception:
                         created_late = None
                     if created_late is not None:
@@ -147,14 +147,13 @@ class GuardedFreeSessionSolver:
 
         f.add_done_callback(_on_create_done)
         try:
-            done_set, _ = concurrent.futures.wait([f], timeout=timeout_s)
-            if f not in done_set:
+            if not f.wait(timeout=timeout_s):
                 with self._lock:
                     caller_abandoned[0] = True
                 # Handle tight race where f finished right after wait returned: close if unowned.
                 if f.done() and not f.cancelled():
                     try:
-                        late_obj = f.result()
+                        late_obj = f.result(timeout=0.0)
                     except Exception:
                         late_obj = None
                     if late_obj is not None:
@@ -169,7 +168,7 @@ class GuardedFreeSessionSolver:
                                 with self._lock:
                                     self._late_close_errors.append(f"{type(exc).__name__}: {exc}")
                 raise TimeoutError(f"create_sampling_client exceeded deadline ({timeout_s:.3f}s).")
-            created = f.result()
+            created = f.result(timeout=0.0)
             with self._lock:
                 caller_claimed[0] = True
         except BaseException:
@@ -177,8 +176,6 @@ class GuardedFreeSessionSolver:
                 if not caller_claimed[0]:
                     caller_abandoned[0] = True
             raise
-        finally:
-            ex.shutdown(wait=False, cancel_futures=True)
 
         # Verify actual SDK route bound to active free session (NEVER standalone trainingSamplers — Astra Pass 7 C2)!
         try:
@@ -243,12 +240,16 @@ class GuardedFreeSessionSolver:
             samplers = [s for s in ([self._sampler] + list(self._closed_samplers)) if s is not None]
         return any(sampler_has_pending_work(s) for s in samplers)
 
-    def cancel_in_flight(self) -> None:
-        """Proactively cancel any currently pending SDK sample futures (outside lock to avoid callback deadlock)."""
+    def cancel_in_flight(self, *, timeout_s: float = 0.01) -> None:
+        """Proactively cancel pending SDK sample futures with bounded timeout (Astra Pass 14 H14.3)."""
         with self._lock:
             sdk_futs = list(self._active_sdk_futures.values())
+        cancel_deadline = time.monotonic() + max(0.002, timeout_s)
         for sdk_fut in sdk_futs:
-            cancel_sdk_future(sdk_fut)
+            rem = cancel_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            cancel_sdk_future(sdk_fut, timeout_s=min(0.008, max(0.002, rem)))
 
     def _register_sdk_future(self, sdk_fut: Any) -> int:
         fid = id(sdk_fut)
@@ -371,25 +372,20 @@ class GuardedFreeSessionSolver:
             if timeout_s <= 0:
                 raise TimeoutError("Wall-clock deadline already expired before sampling.")
 
-            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            f = ex.submit(_do_sample)
+            f = DaemonWorkHandle(_do_sample, name="cosci-solver-sample")
             with self._lock:
                 self._active_workers.add(f)
 
-            def _on_worker_done(done_f: concurrent.futures.Future[Any]) -> None:
+            def _on_worker_done(done_f: Any) -> None:
                 with self._lock:
                     self._active_workers.discard(done_f)
                     self._idle_cond.notify_all()
 
             f.add_done_callback(_on_worker_done)
-            try:
-                done_set, _ = concurrent.futures.wait([f], timeout=timeout_s)
-                if f not in done_set:
-                    self.cancel_in_flight()
-                    raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).")
-                out = f.result()
-            finally:
-                ex.shutdown(wait=False, cancel_futures=True)
+            if not f.wait(timeout=timeout_s):
+                self.cancel_in_flight(timeout_s=min(0.01, max(0.002, timeout_s * 0.25)))
+                raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).")
+            out = f.result(timeout=0.0)
 
             if deadline_s is not None and time.monotonic() > deadline_s:
                 raise TimeoutError("Wall-clock deadline exceeded while waiting for sampler output.")
@@ -439,11 +435,14 @@ class GuardedFreeSessionSolver:
             sdk_futs = list(self._active_sdk_futures.values())
 
         for sdk_fut in sdk_futs:
-            cancel_sdk_future(sdk_fut)
+            rem_c = close_deadline - time.monotonic()
+            if rem_c <= 0:
+                break
+            cancel_sdk_future(sdk_fut, timeout_s=min(0.008, max(0.002, rem_c * 0.25)))
 
         close_err: BaseException | None = None
         if sampler is not None:
-            rem = max(0.01, close_deadline - time.monotonic())
+            rem = max(0.005, close_deadline - time.monotonic())
             try:
                 close_sampler_synchronously(sampler, join_timeout_s=rem)
             except (Exception, asyncio.CancelledError) as exc:

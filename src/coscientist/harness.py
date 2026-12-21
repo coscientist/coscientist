@@ -18,7 +18,7 @@ from coscientist.contract import (
     TurnTrace,
     detect_premature_surrender,
 )
-from coscientist.fireworks_guard import redact_secrets
+from coscientist.fireworks_guard import DaemonWorkHandle, redact_secrets
 from coscientist.grader.models import ClaimMode, GradeOutcome, ProblemSpec
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 from coscientist.grader.trusted_grader import TrustedGrader, render_locked_spec_lean
@@ -335,12 +335,13 @@ class OrchestrationHarness:
             if rem_wall <= 0:
                 break
 
-            # Bound prompt token counting with the remaining wall-clock deadline AND re-check BEFORE
-            # invoking model.generate() so slow prompt counters can never overrun into a post-deadline call (Astra Pass 8 M8.5)!
-            cnt_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            cnt_fut = cnt_ex.submit(self._count_prompt_tokens, messages)
+            # Bound prompt token counting with the remaining wall-clock deadline on a DAEMON thread
+            # AND re-check BEFORE invoking model.generate() (Astra Pass 8 M8.5 & Pass 14 H14.4)!
+            cnt_handle = DaemonWorkHandle(lambda: self._count_prompt_tokens(messages), name="cosci-prompt-count")
             try:
-                est_prompt_tokens = cnt_fut.result(timeout=max(0.001, rem_wall))
+                if not cnt_handle.wait(timeout=max(0.001, rem_wall)):
+                    raise TimeoutError("prompt token counting timed out")
+                est_prompt_tokens = cnt_handle.result(timeout=0.0)
             except (concurrent.futures.TimeoutError, TimeoutError):
                 infra_failures += 1
                 if time.monotonic() >= deadline_s:
@@ -362,8 +363,6 @@ class OrchestrationHarness:
                     failed_approaches=tuple(memory.failed_approaches),
                     surrender_intercepts=surrender_intercepts,
                 )
-            finally:
-                cnt_ex.shutdown(wait=False, cancel_futures=True)
 
             rem_wall = deadline_s - time.monotonic()
             if rem_wall <= 0:
@@ -403,11 +402,9 @@ class OrchestrationHarness:
                     deadline_s=deadline_s,
                 )
 
-            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            fut = ex.submit(_invoke_generate)
+            fut = DaemonWorkHandle(_invoke_generate, name="cosci-harness-gen")
             try:
-                done_set, _ = concurrent.futures.wait([fut], timeout=max(0.001, rem_wall))
-                if fut not in done_set:
+                if not fut.wait(timeout=max(0.001, rem_wall)):
                     cancel_fn = getattr(model, "cancel_in_flight", None)
                     if callable(cancel_fn):
                         try:
@@ -434,7 +431,7 @@ class OrchestrationHarness:
                         failed_approaches=tuple(memory.failed_approaches),
                         surrender_intercepts=surrender_intercepts,
                     )
-                out = fut.result()
+                out = fut.result(timeout=0.0)
             except TimeoutError as exc:
                 # Settled TimeoutError returned by model.generate() before deadline (preserve accurate diagnostic — Astra Pass 11 L11.2)!
                 cancel_fn = getattr(model, "cancel_in_flight", None)
@@ -464,8 +461,6 @@ class OrchestrationHarness:
                     failed_approaches=tuple(memory.failed_approaches),
                     surrender_intercepts=surrender_intercepts,
                 )
-            finally:
-                ex.shutdown(wait=False, cancel_futures=True)
 
             turns_used += 1
             prompt_tokens_used += max(0, out.prompt_tokens)

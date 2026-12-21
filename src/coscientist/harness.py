@@ -18,6 +18,7 @@ from coscientist.contract import (
     TurnTrace,
     detect_premature_surrender,
 )
+from coscientist.fireworks_guard import redact_secrets
 from coscientist.grader.models import ClaimMode, GradeOutcome, ProblemSpec
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 from coscientist.grader.trusted_grader import TrustedGrader, render_locked_spec_lean
@@ -447,7 +448,7 @@ class OrchestrationHarness:
                     budget_overrun = True
                     msg = f"Turn {turns_used + 1}: model generation timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
                 else:
-                    msg = f"Turn {turns_used + 1}: model generation failed with settled TimeoutError: {exc}"
+                    msg = f"Turn {turns_used + 1}: model generation failed with settled TimeoutError: {redact_secrets(str(exc))}"
                 memory.exact_obstructions.append(msg)
                 return EpistemicDecision(
                     problem_id=spec.problem_id,

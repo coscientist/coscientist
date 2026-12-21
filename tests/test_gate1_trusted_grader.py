@@ -1288,3 +1288,119 @@ def test_pass11_h112_m111_m112_regressions(tmp_path: Path, monkeypatch: pytest.M
     res_null_err = g.grade(spec=spec, candidate_code=cand_ok)
     assert res_null_err.outcome == GradeOutcome.REJECTED and res_null_err.infrastructure_failure is False
     monkeypatch.undo()
+
+
+def test_pass12_c121_h112_sci_m112_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 12 Gate 1 regressions:
+      - C12.1 (CRITICAL): Stale/swapped cache directory containing valid compiled `True` Spec.olean
+                          and corresponding `meta.json` placed under requested `False` cache key MUST
+                          fail HMAC binding, recompile `False` fresh, and return `REJECTED` (NEVER `PROVED`)!
+      - H11.2 (scientific zero): `x / (0.0e1 : ℝ) = 0`, `x / (0.0e-3 : ℝ) = 0`, `x / (0e5 : ℝ) = 0`,
+                                 and `x * 0.0e1⁻¹ = 0` are BLOCKED while `x / (1.0e1 : ℝ)` and
+                                 `x / (0.0e1 : ℝ) ^ 0` remain ALLOWED.
+      - M11.2 (positive error & huge int): Positive checker JSON with non-null `error: {"x": 1}`
+                                           AND 4,400-digit integer JSON BOTH return `SANDBOX_ERROR`
+                                           cleanly (zero uncaught `ValueError`).
+    """
+    import json
+    import os
+    import shutil
+    from coscientist.grader import trusted_grader as tg_mod
+    from coscientist.grader.sandbox import SandboxResult
+
+    # (a) C12.1: Swapping a compiled `True` Spec.olean + meta.json into `False`'s cache slot MUST NOT certify `False`!
+    cache_dir = tmp_path / "c121_cache"
+    g_true = TrustedGrader(spec_cache_dir=cache_dir)
+    g_false = TrustedGrader(spec_cache_dir=cache_dir)
+    spec_true = ProblemSpec(problem_id="c121_p", imports=("Init",), target_statement="True")
+    spec_false = ProblemSpec(problem_id="c121_p", imports=("Init",), target_statement="False")
+
+    p_true = g_true.prepare_locked_spec(spec_true)
+    p_false_init = g_false.prepare_locked_spec(spec_false)
+    assert p_true.error is None and p_false_init.error is None
+
+    # Overwrite `False`'s cache directory with `True`'s compiled Spec.olean AND matching meta.json
+    # (claiming `False`'s `spec_sha256` with `True`'s `spec_olean_sha256` & `target_canonical_expr`)!
+    os.chmod(p_false_init.spec_dir, 0o700)
+    for fname in ("Spec.olean", "meta.json"):
+        dst = p_false_init.spec_dir / fname
+        if dst.exists():
+            os.chmod(dst, 0o600)
+    shutil.copy2(p_true.spec_olean, p_false_init.spec_olean)
+    true_meta = json.loads((p_true.spec_dir / "meta.json").read_text(encoding="utf-8"))
+    true_meta["spec_sha256"] = p_false_init.spec_sha256
+    (p_false_init.spec_dir / "meta.json").write_text(json.dumps(true_meta), encoding="utf-8")
+
+    # Even with verify_cached_audit=True OR grade(verify_cached_audit=False), HMAC check rejects the
+    # swapped artifact, recompiles `False` fresh, and rejects `True.intro`!
+    cand_true = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := True.intro\nend Submission\n"
+    p_recheck = g_false.prepare_locked_spec(spec_false, verify_cached_audit=True)
+    assert p_recheck.error is None and p_recheck.cache_hit is False
+    assert p_recheck.target_expr_sha256 != p_true.target_expr_sha256
+
+    # Re-poison again and test `grade()` directly (which uses `verify_cached_audit=False`)!
+    os.chmod(p_false_init.spec_dir, 0o700)
+    for fname in ("Spec.olean", "meta.json"):
+        os.chmod(p_false_init.spec_dir / fname, 0o600)
+    shutil.copy2(p_true.spec_olean, p_false_init.spec_olean)
+    (p_false_init.spec_dir / "meta.json").write_text(json.dumps(true_meta), encoding="utf-8")
+
+    grade_res = g_false.grade(spec=spec_false, candidate_code=cand_true)
+    assert grade_res.verified is False
+    assert grade_res.outcome == GradeOutcome.REJECTED
+
+    # A separate grader instance pointing at an unauthenticated pre-populated disk cache MUST also recompile!
+    g_other = TrustedGrader(spec_cache_dir=cache_dir)
+    p_other = g_other.prepare_locked_spec(spec_true)
+    assert p_other.error is None and p_other.cache_hit is False
+
+    # (b) H11.2: Scientific-notation zero denominators blocked; non-zero scientific & ^0 allowed!
+    for must_block in (
+        "∀ x : ℝ, 0 < x → x / (0.0e1 : ℝ) = 0",
+        "∀ x : ℝ, 0 < x → x / (0.0e-3 : ℝ) = 0",
+        "∀ x : ℝ, 0 < x → x / (0e5 : ℝ) = 0",
+        "∀ x : ℝ, 0 < x → x / (0.00E+2 : ℝ) ^ 2 = 0",
+        "∀ x : ℝ, 0 < x → x * 0.0e1⁻¹ = 0",
+        "∀ x : ℝ, 0 < x → x * (0.0e-2 : ℝ)⁻¹ = 0",
+    ):
+        rep = screen_mathlib_junk_values(must_block)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings), must_block
+
+    for must_allow in (
+        "∀ x : ℝ, 0 < x → x / (1.0e1 : ℝ) = x / 10",
+        "∀ x : ℝ, 0 < x → x / (0.0e1 : ℝ) ^ 0 = x",
+    ):
+        rep_ok = screen_mathlib_junk_values(must_allow)
+        assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_ok.findings), must_allow
+
+    # (c) M11.2: Positive payload with non-null object `error` AND 4400-digit integer JSON -> SANDBOX_ERROR cleanly!
+    spec_ok = ProblemSpec(problem_id="p12_m112", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+    cand_ok = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n"
+    huge_int = "9" * 4400
+    for bad_json in (
+        '{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 1, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Spec"], "error": {"msg": "unexpected"}}',
+        f'{{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": {huge_int}, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Spec"], "error": null}}',
+    ):
+        monkeypatch.setattr(
+            tg_mod,
+            "run_sandboxed_checker",
+            lambda *a, _j=bad_json, **kw: SandboxResult(0, _j, "", False, 0.01, "macos-seatbelt"),
+        )
+        r_bad = g_true.grade(spec=spec_ok, candidate_code=cand_ok)
+        assert r_bad.verified is False
+        assert r_bad.outcome == GradeOutcome.SANDBOX_ERROR
+        assert r_bad.infrastructure_failure is True
+        monkeypatch.undo()
+
+    # Also test 4400-digit integer in `--spec-only` audit JSON -> infrastructure_failure cleanly (no ValueError)!
+    spec_huge_audit = ProblemSpec(problem_id="p12_huge_audit", imports=("Init",), target_statement="∀ k : Nat, k = k")
+    huge_audit_json = f'{{"ok": true, "expected_const": "Spec.TargetStatement", "submission_const": "Spec.TargetStatement", "spec_replayed_constants": {huge_int}, "axioms": [], "target_canonical_expr": "(x)", "error": null}}'
+    monkeypatch.setattr(
+        tg_mod,
+        "run_sandboxed_spec_audit",
+        lambda *a, **kw: SandboxResult(0, huge_audit_json, "", False, 0.01, "macos-seatbelt"),
+    )
+    p_huge = g_true.prepare_locked_spec(spec_huge_audit)
+    assert p_huge.infrastructure_failure is True and p_huge.error is not None
+    monkeypatch.undo()

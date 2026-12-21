@@ -3,10 +3,12 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -24,7 +26,7 @@ from coscientist.grader.sandbox import (
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v7_verified_expr_fp"
+_POLICY_VERSION = "v8_hmac_bound_cache"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_SORRY_RE = re.compile(
     r"(?:"
@@ -220,11 +222,15 @@ class TrustedGrader:
         spec_cache_dir: Path | None = None,
         require_os_sandbox: bool = True,
         require_reviewed_prelude: bool = False,
+        cache_hmac_key: bytes | None = None,
     ) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parents[3]).resolve()
         self.lean_dir = self.repo_root / "lean"
         self.toolchain = _parse_toolchain_version(self.lean_dir)
         _check_soundness_patched_toolchain(self.toolchain)
+        if cache_hmac_key is not None and (not isinstance(cache_hmac_key, bytes) or len(cache_hmac_key) < 16):
+            raise ValueError("cache_hmac_key must be bytes of length >= 16.")
+        self._cache_hmac_key: bytes = cache_hmac_key if cache_hmac_key is not None else secrets.token_bytes(32)
 
         self.compile_timeout_s = compile_timeout_s
         self.verify_timeout_s = verify_timeout_s
@@ -248,9 +254,44 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v7"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v8"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _compute_cache_hmac(
+        self,
+        *,
+        spec_module: str,
+        spec_sha: str,
+        olean_sha: str,
+        target_canonical_expr: str,
+        target_expr_sha: str,
+        manifest_sha: str,
+        checker_sha: str,
+    ) -> str:
+        """
+        Cryptographically bind rendered Spec source (`spec_sha`) to its compiled `Spec.olean`,
+        kernel canonical target expression, toolchain, manifest, and checker binary using an
+        in-memory CSPRNG HMAC key so no stale, swapped, or tampered disk cache entry can certify
+        a mismatched specification (closes Astra Pass 12 CRITICAL C12.1).
+        """
+        binding_bytes = json.dumps(
+            {
+                "policy_version": _POLICY_VERSION,
+                "spec_module": spec_module,
+                "spec_sha256": spec_sha,
+                "spec_olean_sha256": olean_sha,
+                "target_canonical_expr": target_canonical_expr,
+                "target_expr_sha256": target_expr_sha,
+                "toolchain": self.toolchain,
+                "lean_binary_version": self._lean_binary_version,
+                "lake_manifest_sha256": manifest_sha,
+                "checker_binary_sha256": checker_sha,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(self._cache_hmac_key, binding_bytes, hashlib.sha256).hexdigest()
 
     def _detect_sandbox_backend(self) -> str:
         sys_name = platform.system()
@@ -350,7 +391,7 @@ class TrustedGrader:
                 parsed_audit = json.loads(audit_sb.stdout.strip())
                 if isinstance(parsed_audit, dict) and type(parsed_audit.get("ok")) is bool:
                     audit_payload = parsed_audit
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 audit_payload = None
 
         if (
@@ -393,7 +434,8 @@ class TrustedGrader:
             raw_canon_expr = audit_payload.get("target_canonical_expr")
             canon_expr_valid = isinstance(raw_canon_expr, str) and bool(raw_canon_expr.strip())
             if (
-                audit_payload.get("expected_const") == expected_target_const
+                audit_payload.get("error") is None
+                and audit_payload.get("expected_const") == expected_target_const
                 and audit_payload.get("submission_const") == expected_target_const
                 and type(audit_payload.get("spec_replayed_constants")) is int
                 and audit_payload["spec_replayed_constants"] >= 1
@@ -562,32 +604,53 @@ class TrustedGrader:
         )[:32]
 
         entry_dir = self.spec_cache_dir / cache_key
+        spec_lean = entry_dir / f"{spec_module}.lean"
         spec_olean = entry_dir / f"{spec_module}.olean"
         meta_file = entry_dir / "meta.json"
         lock_file = self.spec_cache_dir / f"{cache_key}.lock"
 
         def _try_load_cache() -> PreparedSpec | None:
-            if not (spec_olean.is_file() and meta_file.is_file()):
+            if not (spec_lean.is_file() and spec_olean.is_file() and meta_file.is_file()):
                 return None
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
                 if not isinstance(meta, dict):
                     return None
+                actual_lean_sha = _sha256_file(spec_lean)
                 actual_sha = _sha256_file(spec_olean)
                 cached_expr_sha = meta.get("target_expr_sha256")
                 cached_canon_expr = meta.get("target_canonical_expr")
+                cached_hmac = meta.get("cache_hmac")
                 if not (
                     meta.get("policy_version") == _POLICY_VERSION
+                    and actual_lean_sha == spec_sha
                     and meta.get("spec_sha256") == spec_sha
                     and meta.get("spec_olean_sha256") == actual_sha
+                    and meta.get("toolchain") == self.toolchain
+                    and meta.get("lean_binary_version") == self._lean_binary_version
+                    and meta.get("lake_manifest_sha256") == manifest_sha
+                    and meta.get("checker_binary_sha256") == checker_sha
                     and isinstance(cached_expr_sha, str)
                     and bool(_HEX64_RE.fullmatch(cached_expr_sha))
                     and isinstance(cached_canon_expr, str)
                     and bool(cached_canon_expr.strip())
                     and _sha256_bytes(cached_canon_expr.encode("utf-8")) == cached_expr_sha
+                    and isinstance(cached_hmac, str)
+                    and bool(_HEX64_RE.fullmatch(cached_hmac))
                 ):
                     return None
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                expected_hmac = self._compute_cache_hmac(
+                    spec_module=spec_module,
+                    spec_sha=spec_sha,
+                    olean_sha=actual_sha,
+                    target_canonical_expr=cached_canon_expr,
+                    target_expr_sha=cached_expr_sha,
+                    manifest_sha=manifest_sha,
+                    checker_sha=checker_sha,
+                )
+                if not hmac.compare_digest(cached_hmac, expected_hmac):
+                    return None
+            except (OSError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
                 return None
 
             if verify_cached_audit:
@@ -818,6 +881,15 @@ class TrustedGrader:
                             os.chmod(p, 0o600)
                     os.replace(tmp_lean, final_lean)
                     os.replace(tmp_olean, final_olean)
+                    cache_hmac = self._compute_cache_hmac(
+                        spec_module=spec_module,
+                        spec_sha=spec_sha,
+                        olean_sha=olean_sha,
+                        target_canonical_expr=raw_canon_expr,
+                        target_expr_sha=target_expr_sha,
+                        manifest_sha=manifest_sha,
+                        checker_sha=checker_sha,
+                    )
                     meta_tmp = entry_dir / "meta.json.tmp"
                     meta_tmp.write_text(
                         json.dumps(
@@ -829,6 +901,9 @@ class TrustedGrader:
                                 "target_expr_sha256": target_expr_sha,
                                 "toolchain": self.toolchain,
                                 "lean_binary_version": self._lean_binary_version,
+                                "lake_manifest_sha256": manifest_sha,
+                                "checker_binary_sha256": checker_sha,
+                                "cache_hmac": cache_hmac,
                                 "sandbox_backend": sb.sandbox_backend,
                             },
                             sort_keys=True,
@@ -1195,7 +1270,7 @@ class TrustedGrader:
                     parsed = json.loads(raw_out)
                     if isinstance(parsed, dict) and type(parsed.get("ok")) is bool:
                         payload = parsed
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     payload = None
 
             # Strict schema & return-code consistency validation for BOTH positive AND negative checker
@@ -1229,6 +1304,7 @@ class TrustedGrader:
                 rc_consistent
                 and payload is not None
                 and payload["ok"] is True
+                and payload.get("error") is None
                 and payload.get("submission_const") == submission_const
                 and payload.get("expected_const") == expected_const
                 and type(payload.get("replayed_constants")) is int

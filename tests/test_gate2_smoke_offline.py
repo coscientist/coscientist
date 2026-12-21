@@ -1866,3 +1866,189 @@ def test_pass11_gate2_h111_m114_l111_l112_regressions(tmp_path: Path) -> None:
     assert r_to["deadline_exceeded"] is False
     assert "backend settled timeout" in str(r_to["error"])
     assert r_to["evaluation"]["gate_passed"] is False
+
+
+def test_pass12_gate2_h121_h122_l112_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 12 Gate 2 regressions:
+      - H12.1a: Sampler lacking callable `close()` OR remaining explicitly open (`_closed=False`) blocks delete & fails gate!
+      - H12.1b: Holder with non-callable pool `close` method blocks delete & fails gate!
+      - H12.1c: Slow 280ms `sampler.close()` under 50ms cleanup allowance is bounded and runs ONCE (< 250ms total)!
+      - H12.2a: `grad_norm=Infinity` with finite `grad_norm:last=0.4` aborts BEFORE promotion AND persists valid JSON!
+      - H12.2b: Missing/non-finite `loss:sum` aborts BEFORE calling `optim_step` AND persists valid JSON!
+      - L11.2a: Immediate settled `TimeoutError("upstream exceeded deadline")` keeps `deadline_exceeded=False`!
+      - L11.2b: Immediate settled `TimeoutError` from `fw.close()` keeps `deadline_exceeded=False`!
+    """
+    import json
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H12.1a: Sampler with no callable close() AND sampler staying explicitly open (_closed=False)
+    for mode in ("no_close", "stays_open"):
+        sdk_s, ev_s = _make_sdk_faithful_double()
+        orig_svc_s = sdk_s["FiretitanServiceClient"]
+
+        class _BadSamplerSvc(orig_svc_s):  # type: ignore[valid-type,misc]
+            def create_sampling_client(self, *, model_path, tokenizer):
+                inner = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+                if mode == "no_close":
+                    inner.close = None
+                else:
+                    inner._closed = False
+                    inner.close = lambda *a, **kw: None
+                return inner
+
+        sdk_s["FiretitanServiceClient"] = _BadSamplerSvc
+        r_s = gate2_free_smoke.execute_smoke(cfg, tmp_path / f"h121_{mode}", "Approved", sdk_factory=sdk_s)
+        assert r_s["pending_work_before_delete"] is True, mode
+        assert r_s["session_deleted"] is False, mode
+        assert ev_s["deleted_sessions"] == [], mode
+        assert r_s["evaluation"]["gate_passed"] is False, mode
+
+    # (b) H12.1b: Holder with non-callable pool `close` method blocks delete & fails gate!
+    sdk_ncp, ev_ncp = _make_sdk_faithful_double()
+    orig_svc_ncp = sdk_ncp["FiretitanServiceClient"]
+
+    class _NonCallablePool:
+        _closed = False
+        _clients: list[object] = []
+        _retired_clients: list[object] = []
+        close = "not-callable"
+
+    class _NonCallablePoolHolder:
+        def __init__(self) -> None:
+            self._closed = False
+            self._transport_closed = False
+            self._client_pools = {"telemetry": _NonCallablePool()}
+            self._auxiliary_pools: list[object] = []
+
+        def close(self) -> None:
+            self._closed = True
+            self._transport_closed = True
+
+    class _NonCallablePoolSvc(orig_svc_ncp):  # type: ignore[valid-type,misc]
+        def __init__(self, *, session_name: str):
+            super().__init__(session_name=session_name)
+            self.holder = _NonCallablePoolHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_ncp["FiretitanServiceClient"] = _NonCallablePoolSvc
+    r_ncp = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h121_ncpool", "Approved", sdk_factory=sdk_ncp)
+    assert r_ncp["service_closed"] is False
+    assert r_ncp["pending_work_before_delete"] is True
+    assert r_ncp["session_deleted"] is False
+    assert ev_ncp["deleted_sessions"] == []
+
+    # (c) H12.1c: Slow 280ms sampler.close() runs ONCE and is bounded by 50ms cleanup_timeout_s!
+    sdk_slowc, ev_slowc = _make_sdk_faithful_double()
+    orig_svc_slowc = sdk_slowc["FiretitanServiceClient"]
+    close_calls = {"n": 0}
+
+    class _SlowCloseSvc(orig_svc_slowc):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            inner = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+
+            def _slow_close(*a, **kw):
+                close_calls["n"] += 1
+                time.sleep(0.28)
+
+            inner.close = _slow_close
+            return inner
+
+    sdk_slowc["FiretitanServiceClient"] = _SlowCloseSvc
+    t0 = time.monotonic()
+    r_slowc = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "h121_slowclose", "Approved", run_timeout_s=0.12, cleanup_timeout_s=0.05, sdk_factory=sdk_slowc
+    )
+    elapsed = time.monotonic() - t0
+    assert close_calls["n"] == 1
+    assert elapsed < 0.24
+    assert r_slowc["pending_work_before_delete"] is True
+    assert r_slowc["session_deleted"] is False
+    assert ev_slowc["deleted_sessions"] == []
+
+    # (d) H12.2a: `grad_norm=Infinity` alongside `grad_norm:last=0.4` aborts BEFORE promotion & persists strict JSON!
+    sdk_infg, _ = _make_sdk_faithful_double()
+    orig_svc_infg = sdk_infg["FiretitanServiceClient"]
+
+    class _InfGradSvc(orig_svc_infg):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc.optim_step = lambda *a, **kw: SimpleNamespace(
+                result=lambda timeout=None: SimpleNamespace(metrics={"grad_norm": float("inf"), "grad_norm:last": 0.4})
+            )
+            return tc
+
+    sdk_infg["FiretitanServiceClient"] = _InfGradSvc
+    r_infg = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h122_infgrad", "Approved", sdk_factory=sdk_infg)
+    assert r_infg["promoted_model"] is None
+    assert r_infg["summary_write_error"] is None
+    assert r_infg["evaluation"]["gate_passed"] is False
+    persisted = json.loads((Path(r_infg["run_dir"]) / "summary.json").read_text(encoding="utf-8"))
+    assert persisted["evaluation"]["gate_passed"] is False
+
+    # (e) H12.2b: Non-finite loss:sum aborts BEFORE calling optim_step AND persists strict JSON!
+    sdk_nanl, _ = _make_sdk_faithful_double()
+    orig_svc_nanl = sdk_nanl["FiretitanServiceClient"]
+    optim_calls = {"n": 0}
+
+    class _NanLossSvc(orig_svc_nanl):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc.forward_backward = lambda *a, **kw: SimpleNamespace(
+                result=lambda timeout=None: SimpleNamespace(metrics={"loss:sum": float("nan")})
+            )
+            orig_opt = tc.optim_step
+
+            def _track_opt(*a, **kw):
+                optim_calls["n"] += 1
+                return orig_opt(*a, **kw)
+
+            tc.optim_step = _track_opt
+            return tc
+
+    sdk_nanl["FiretitanServiceClient"] = _NanLossSvc
+    r_nanl = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h122_nanloss", "Approved", sdk_factory=sdk_nanl)
+    assert optim_calls["n"] == 0
+    assert r_nanl["promoted_model"] is None
+    assert r_nanl["summary_write_error"] is None
+    assert r_nanl["evaluation"]["gate_passed"] is False
+
+    # (f) L11.2a: Immediate settled TimeoutError whose message contains "exceeded deadline" -> deadline_exceeded=False!
+    sdk_msg, _ = _make_sdk_faithful_double()
+    orig_svc_msg = sdk_msg["FiretitanServiceClient"]
+
+    class _DeceptiveTimeoutSvc(orig_svc_msg):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s.sample = lambda **kw: SimpleNamespace(
+                result=lambda timeout=None: (_ for _ in ()).throw(TimeoutError("upstream exceeded deadline"))
+            )
+            return s
+
+    sdk_msg["FiretitanServiceClient"] = _DeceptiveTimeoutSvc
+    r_msg = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "l112_deceptive_msg", "Approved", run_timeout_s=30.0, op_timeout_s=10.0, sdk_factory=sdk_msg
+    )
+    assert r_msg["deadline_exceeded"] is False
+    assert "upstream exceeded deadline" in str(r_msg["error"])
+
+    # (g) L11.2b: Immediate settled TimeoutError from fw.close() -> deadline_exceeded=False!
+    sdk_fwc, _ = _make_sdk_faithful_double()
+    orig_fw_c = sdk_fwc["FireworksClient"]
+
+    class _TimeoutCloseFW(orig_fw_c):  # type: ignore[valid-type,misc]
+        def close(self):
+            raise TimeoutError("settled rest close timeout")
+
+    sdk_fwc["FireworksClient"] = _TimeoutCloseFW
+    r_fwc = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "l112_fw_close", "Approved", run_timeout_s=30.0, op_timeout_s=10.0, sdk_factory=sdk_fwc
+    )
+    assert r_fwc["deadline_exceeded"] is False
+    assert r_fwc["fw_closed"] is False
+    assert "settled rest close timeout" in str(r_fwc["fw_close_error"])

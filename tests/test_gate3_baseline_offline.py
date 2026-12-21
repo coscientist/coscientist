@@ -1417,3 +1417,96 @@ def test_pass11_gate3_h111_m111_m113_l112_regressions(tmp_path: Path) -> None:
     assert r_l112["budget_overrun_problems"] == 0
     assert r_l112["total_infra_failures"] >= 2
     assert r_l112["gate_passed"] is False
+
+
+def test_pass12_gate3_h121_h123_preflight_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 12 Gate 3 regressions:
+      - H12.1: Sampler without callable `close()` OR remaining explicitly open (`_closed=False`)
+               blocks deletion & fails Gate 3!
+      - H12.3: Settled TimeoutError containing a synthetic Bearer secret is redacted in persisted JSONL!
+      - Preflight additions: Unsupported `ground_truth="UNKNOWN"` AND inconsistent supplied
+                             `quarantine_item.kernel_expr_sha256` are BOTH rejected BEFORE reservation!
+    """
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p12")
+    case1 = _make_gate3_case()
+
+    # (a) H12.1: Sampler missing callable close() or remaining open blocks deletion!
+    for mode in ("no_close", "stays_open"):
+        sdk_s, ev_s = _make_gate3_sdk_double()
+        orig_svc_s = sdk_s["FiretitanServiceClient"]
+
+        class _BadG3SamplerSvc(orig_svc_s):  # type: ignore[valid-type,misc]
+            def create_sampling_client(self, *, model_path, tokenizer):
+                s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+                if mode == "no_close":
+                    s.close = None
+                else:
+                    s._closed = False
+                    s.close = lambda *a, **kw: None
+                return s
+
+        sdk_s["FiretitanServiceClient"] = _BadG3SamplerSvc
+        r_s = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / f"h121_g3_{mode}", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_s
+        )
+        assert r_s["solver_closed"] is False, mode
+        assert r_s["pending_work_before_delete"] is True, mode
+        assert r_s["session_deleted"] is False, mode
+        assert ev_s["deleted_sessions"] == [], mode
+        assert r_s["gate_passed"] is False, mode
+
+    # (b) H12.3: Bearer token in settled TimeoutError is redacted in persisted results.jsonl!
+    secret_marker = "Bearer fw_secret_pass12_leak_check_99999999"
+    sdk_sec, _ = _make_gate3_sdk_double()
+    orig_svc_sec = sdk_sec["FiretitanServiceClient"]
+
+    class _SecretTimeoutSvc(orig_svc_sec):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            s.sample = lambda **kw: SimpleNamespace(
+                result=lambda timeout=None: (_ for _ in ()).throw(TimeoutError(f"auth failed: {secret_marker}"))
+            )
+            return s
+
+    sdk_sec["FiretitanServiceClient"] = _SecretTimeoutSvc
+    r_sec = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h123_g3_redact", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_sec
+    )
+    persisted_jsonl = (Path(r_sec["run_dir"]) / "results.jsonl").read_text(encoding="utf-8")
+    assert "fw_secret_pass12_leak_check_99999999" not in persisted_jsonl
+    assert "[REDACTED]" in persisted_jsonl
+
+    # (c) Gate 3 preflight: unsupported `ground_truth="UNKNOWN"` rejected BEFORE reservation!
+    unknown_gt_case = AnalysisBenchmarkCase(
+        spec=case1.spec,
+        ground_truth="UNKNOWN",  # type: ignore[arg-type]
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    sdk_ugt, ev_ugt = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="unsupported ground_truth"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "p12_ugt", "Approved", max_turns=1, grader=grader, cases=[unknown_gt_case], sdk_factory=sdk_ugt
+        )
+    assert ev_ugt["reserved_sessions"] == []
+
+    # (d) Gate 3 preflight: inconsistent supplied `quarantine_item.kernel_expr_sha256` rejected BEFORE reservation!
+    bad_kfp_q = case1.quarantine_item.model_copy(update={"kernel_expr_sha256": "0" * 64})
+    bad_kfp_case = AnalysisBenchmarkCase(
+        spec=case1.spec,
+        ground_truth=case1.ground_truth,
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=bad_kfp_q,
+    )
+    sdk_kfp, ev_kfp = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="kernel_expr_sha256"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "p12_badkfp", "Approved", max_turns=1, grader=grader, cases=[bad_kfp_case], sdk_factory=sdk_kfp
+        )
+    assert ev_kfp["reserved_sessions"] == []

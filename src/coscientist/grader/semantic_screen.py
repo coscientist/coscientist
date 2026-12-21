@@ -491,22 +491,41 @@ def _eval_nonneg_int_expr_at(text: str, pos: int) -> tuple[bool, int, int]:
         m_num = _LEAN_INT_LIT_RE.match(text, i)
         if m_num is not None:
             j = m_num.end()
-            # Reject trailing identifier characters; accept exact-zero decimals (`0.0`, `0.00`) as 0, reject non-zero decimals (`0.5`).
-            if j < n and (text[j].isalnum() or text[j] == "_"):
-                return False, 0, pos
+            # Reject trailing identifier characters; accept exact-zero decimals/scientific literals
+            # (`0.0`, `0.00`, `0.0e1`, `0.0e-3`, `0e5`, `0.00E+2`) as 0, reject non-zero decimals/exponents (`0.5`, `1.0e1`).
             if j < n and text[j] == "." and j + 1 < n and text[j + 1].isdigit():
                 k_frac = j + 1
                 while k_frac < n and (text[k_frac].isdigit() or text[k_frac] == "_"):
                     k_frac += 1
-                if k_frac < n and (text[k_frac].isalnum() or text[k_frac] == "_"):
+                k_end = k_frac
+                if k_end < n and text[k_end] in ("e", "E"):
+                    m_exp = re.match(r"[eE][+-]?\d(?:[0-9_]*\d)?", text[k_end:])
+                    if m_exp is None:
+                        return False, 0, pos
+                    k_end += m_exp.end()
+                if k_end < n and (text[k_end].isalnum() or text[k_end] == "_"):
                     return False, 0, pos
                 frac_digits = text[j + 1 : k_frac].replace("_", "")
                 raw_int = m_num.group(0).replace("_", "")
                 if raw_int.isdigit() and int(raw_int) == 0 and frac_digits and all(ch == "0" for ch in frac_digits):
-                    atom_ok, atom_val, atom_end = True, 0, k_frac
+                    atom_ok, atom_val, atom_end = True, 0, k_end
+                else:
+                    return False, 0, pos
+            elif j < n and text[j] in ("e", "E") and not m_num.group(0).startswith(("0x", "0X")):
+                m_exp = re.match(r"[eE][+-]?\d(?:[0-9_]*\d)?", text[j:])
+                if m_exp is None:
+                    return False, 0, pos
+                k_end = j + m_exp.end()
+                if k_end < n and (text[k_end].isalnum() or text[k_end] == "_"):
+                    return False, 0, pos
+                raw_int = m_num.group(0).replace("_", "")
+                if raw_int.isdigit() and int(raw_int) == 0:
+                    atom_ok, atom_val, atom_end = True, 0, k_end
                 else:
                     return False, 0, pos
             else:
+                if j < n and (text[j].isalnum() or text[j] == "_"):
+                    return False, 0, pos
                 raw_num = m_num.group(0).replace("_", "")
                 try:
                     if raw_num.startswith(("0x", "0X")):
@@ -580,8 +599,14 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
                 cand_start = k + 1
         elif j >= 0 and (cleaned[j].isalnum() or cleaned[j] == "_"):
             k = j
-            while k >= 0 and (cleaned[k].isalnum() or cleaned[k] in "_."):
-                k -= 1
+            while k >= 0:
+                ck = cleaned[k]
+                if ck.isalnum() or ck in "_.":
+                    k -= 1
+                elif ck in "+-" and k > 0 and cleaned[k - 1] in ("e", "E"):
+                    k -= 1
+                else:
+                    break
             cand_start = k + 1
 
         if cand_start is not None:

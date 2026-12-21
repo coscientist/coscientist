@@ -301,6 +301,12 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                     if assign_pos != -1:
                         ann_raw = text[m_nm.end() : assign_pos].strip()
                         val_start = assign_pos + 2
+                        let_col = i - (text.rfind("\n", 0, i) + 1)
+                        _cont_suffixes = (
+                            ":=", "=>", "⇒", "->", "<->", "++", "::",
+                            "+", "-", "*", "/", "^", "=", "≠", "<", ">", "≤", "≥",
+                            "∧", "∨", "→", "↔", "|", ",",
+                        )
                         k2 = val_start
                         depth2 = 0
                         semi_pos = -1
@@ -325,11 +331,33 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                                 depth2 += 1
                             elif ck2 in ")]}⟩":
                                 depth2 = max(0, depth2 - 1)
-                            elif depth2 == 0 and ck2 in (";", "\n"):
-                                # Semicolon or newline-separated body on multiline `let`!
+                            elif depth2 == 0 and ck2 == ";":
                                 if text[val_start:k2].strip():
                                     semi_pos = k2
                                     break
+                            elif depth2 == 0 and ck2 == "\n":
+                                # Layout-aware multiline `let` RHS boundary (closes Astra Pass 11 H11.3 & Pass 12):
+                                # Do NOT split when RHS ends with a continuation operator (`1 +\n  2`) OR when the
+                                # next non-blank line is indented strictly right of `let`!
+                                lhs_so_far = text[val_start:k2].rstrip()
+                                if lhs_so_far:
+                                    ends_cont = any(lhs_so_far.endswith(op) for op in _cont_suffixes)
+                                    # Find next non-blank line's indentation column
+                                    p_next = k2 + 1
+                                    while p_next < n:
+                                        line_end = text.find("\n", p_next)
+                                        if line_end == -1:
+                                            line_end = n
+                                        line_slice = text[p_next:line_end]
+                                        if line_slice.strip():
+                                            next_col = len(line_slice) - len(line_slice.lstrip(" \t"))
+                                            break
+                                        p_next = line_end + 1
+                                    else:
+                                        next_col = let_col
+                                    if not ends_cont and next_col <= let_col:
+                                        semi_pos = k2
+                                        break
                             k2 += 1
                         if semi_pos != -1:
                             val_raw = text[val_start:semi_pos].strip()

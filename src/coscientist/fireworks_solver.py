@@ -429,7 +429,7 @@ class GuardedFreeSessionSolver:
         Synchronously close the solver and abort/drain ALL pending SDK requests, background
         transports, and worker threads so ZERO work remains live before session deletion (Astra Pass 6 H3/H4).
         """
-        close_deadline = time.monotonic() + max(0.1, timeout_s)
+        close_deadline = time.monotonic() + max(0.01, timeout_s)
         with self._lock:
             self._closed = True
             sampler = self._sampler
@@ -443,7 +443,7 @@ class GuardedFreeSessionSolver:
 
         close_err: BaseException | None = None
         if sampler is not None:
-            rem = max(0.05, close_deadline - time.monotonic())
+            rem = max(0.01, close_deadline - time.monotonic())
             try:
                 close_sampler_synchronously(sampler, join_timeout_s=rem)
             except (Exception, asyncio.CancelledError) as exc:

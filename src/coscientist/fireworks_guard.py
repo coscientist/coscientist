@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import inspect
 import logging
 import os
@@ -63,15 +64,19 @@ def is_clean_parse_termination(term: Any) -> bool:
     return normalized in {"clean", "stop", "parsetermination.clean", "parsetermination.stop"}
 
 
+class DeadlineExceededError(TimeoutError):
+    """Raised ONLY when our own wall-clock/operation deadline expires (never for settled backend TimeoutError)."""
+
+
 def future_result_once(fut: Any, timeout_s: float) -> Any:
     """
     Wait on an SDK future with exact timeout WITHOUT ever invoking `.result()` a second time
-    if the future raises an internal `TypeError` (closes Astra H1 & Pass 11 L11.2).
-    Distinguishes genuine deadline expiry (underlying future still pending) from an
-    already-settled `TimeoutError` raised by the operation itself.
+    if the future raises an internal `TypeError` (closes Astra H1, Pass 11 L11.2 & Pass 12 L11.2).
+    Distinguishes genuine deadline expiry (raises `DeadlineExceededError`) from an
+    already-settled `TimeoutError` raised by the operation itself (re-raised verbatim).
     """
     if timeout_s <= 0:
-        raise TimeoutError("Deadline already expired before waiting on SDK future.")
+        raise DeadlineExceededError("Deadline already expired before waiting on SDK future.")
     result_fn = fut.result
     accepts_timeout = False
     try:
@@ -91,7 +96,7 @@ def future_result_once(fut: Any, timeout_s: float) -> Any:
         inner_futs = unwrap_sdk_futures(fut)
         still_pending = any(callable(getattr(f, "done", None)) and not f.done() for f in inner_futs)
         if still_pending or (not str(exc) and (time.monotonic() - t_wait) >= timeout_s * 0.85):
-            raise TimeoutError(f"SDK future exceeded deadline ({timeout_s:.3f}s).") from exc
+            raise DeadlineExceededError(f"SDK future exceeded deadline ({timeout_s:.3f}s).") from exc
         raise
 
 
@@ -300,6 +305,8 @@ def close_service_synchronously(service: Any) -> None:
                     crec["patched"] = True
                 except Exception:
                     crec["patched"] = False
+            else:
+                crec["error"] = f"HTTP client {type(c).__name__} exposes no callable close() method"
             client_records.append(crec)
 
     def _scan_pool_clients(p: Any) -> None:
@@ -319,6 +326,17 @@ def close_service_synchronously(service: Any) -> None:
             seen_pool_ids.add(id(p))
             orig_close = getattr(p, "close", None)
             if not callable(orig_close):
+                # Never silently skip a pool lacking callable close() (closes Astra Pass 12 H12.1)!
+                pool_records.append(
+                    {
+                        "pool": p,
+                        "orig_close": orig_close,
+                        "patched": False,
+                        "entered": False,
+                        "completed": False,
+                        "error": f"HTTP pool {type(p).__name__} exposes no callable close() method",
+                    }
+                )
                 return
             rec: dict[str, Any] = {
                 "pool": p,
@@ -510,6 +528,7 @@ _CAPTURED_SAMPLER_THREADS: dict[int, list[threading.Thread]] = {}
 _CAPTURED_SAMPLER_LOOPS: dict[int, list[Any]] = {}
 _CAPTURED_SAMPLER_ERRORS: dict[int, list[str]] = {}
 _CAPTURED_SAMPLER_INCOMPLETE: set[int] = set()
+_CAPTURED_SAMPLER_CLOSE_FUTURES: dict[int, concurrent.futures.Future[Any]] = {}
 
 
 def _record_sampler_internals(sampler: Any) -> tuple[list[threading.Thread], list[Any]]:
@@ -574,8 +593,39 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
 
     if sampler is None:
         return
-    deadline = _time.monotonic() + max(0.05, join_timeout_s)
+    deadline = _time.monotonic() + max(0.01, join_timeout_s)
     sid = id(sampler)
+
+    # If a previous bounded close worker for this sampler is STILL active, wait on it instead of
+    # invoking `sampler.close()` a second time (closes Astra Pass 12 H12.1)!
+    with _CAPTURED_SAMPLER_LOCK:
+        existing_cfut = _CAPTURED_SAMPLER_CLOSE_FUTURES.get(sid)
+    if existing_cfut is not None:
+        if not existing_cfut.done():
+            rem_existing = max(0.005, deadline - _time.monotonic())
+            done_ex, _ = concurrent.futures.wait([existing_cfut], timeout=rem_existing)
+            if existing_cfut not in done_ex:
+                with _CAPTURED_SAMPLER_LOCK:
+                    _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
+                raise DeadlineExceededError(
+                    f"Sampler close worker still active after cleanup timeout ({join_timeout_s:.3f}s)."
+                )
+        with _CAPTURED_SAMPLER_LOCK:
+            _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
+        # Re-check whether the finished close left anything open or errored.
+        if sampler_has_pending_work(sampler) or _obj_reports_open(sampler):
+            with _CAPTURED_SAMPLER_LOCK:
+                _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
+            raise RuntimeError("Sampler shutdown remained incomplete after previous close worker finished.")
+        return
+
+    close_fn = getattr(sampler, "close", None)
+    if not callable(close_fn):
+        with _CAPTURED_SAMPLER_LOCK:
+            _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
+        raise ServiceCloseIncompleteError(
+            f"Sampler object {type(sampler).__name__} exposes no callable close() method."
+        )
 
     # Snapshot live thread/loop references BEFORE the SDK can null them!
     _record_sampler_internals(sampler)
@@ -722,51 +772,74 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
             installed_loop_handler = False
 
     close_exc: BaseException | None = None
+    close_timed_out = False
+    accepts_drain = False
     try:
-        close_fn = getattr(sampler, "close", None)
-        if callable(close_fn):
-            accepts_drain = False
+        sig = inspect.signature(close_fn)
+        params = sig.parameters
+        accepts_drain = "drain_timeout_s" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_drain = False
+
+    def _invoke_close() -> None:
+        if accepts_drain:
+            close_fn(drain_timeout_s=0.0)
+        else:
+            close_fn()
+
+    close_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    close_fut = close_ex.submit(_invoke_close)
+    with _CAPTURED_SAMPLER_LOCK:
+        _CAPTURED_SAMPLER_CLOSE_FUTURES[sid] = close_fut
+    try:
+        rem_close = max(0.005, deadline - _time.monotonic())
+        done_c, _ = concurrent.futures.wait([close_fut], timeout=rem_close)
+        if close_fut not in done_c:
+            close_timed_out = True
+            with _CAPTURED_SAMPLER_LOCK:
+                _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
+            _record_obs(f"sampler.close() exceeded cleanup timeout ({join_timeout_s:.3f}s)")
+        else:
+            with _CAPTURED_SAMPLER_LOCK:
+                _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
             try:
-                sig = inspect.signature(close_fn)
-                params = sig.parameters
-                accepts_drain = "drain_timeout_s" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                accepts_drain = False
-            if accepts_drain:
-                close_fn(drain_timeout_s=0.0)
-            else:
-                close_fn()
-    except BaseException as exc:
-        # Catch BaseException (including synchronous asyncio.CancelledError — Astra Pass 9 H9.2!)
-        # so incomplete-shutdown accounting ALWAYS runs before raising!
-        close_exc = exc
-        _record_obs(exc)
+                close_fut.result()
+            except BaseException as exc:
+                # Catch BaseException (including synchronous asyncio.CancelledError — Astra Pass 9 H9.2!)
+                # so incomplete-shutdown accounting ALWAYS runs before raising!
+                close_exc = exc
+                _record_obs(exc)
     finally:
+        close_ex.shutdown(wait=False, cancel_futures=False)
         sdk_logger.removeHandler(capture_handler)
         sdk_logger.setLevel(prev_level)
-        if installed_loop_handler and pre_loop is not None:
-            try:
-                if not pre_loop.is_closed():
-                    pre_loop.set_exception_handler(prev_loop_exc_handler)
-            except Exception:
-                pass
-        if patched_shutdown:
-            try:
-                setattr(sampler, "_shutdown", orig_shutdown)
-            except Exception:
-                pass
-        if patched_aclose:
-            try:
-                setattr(sampler, "_aclose_sampler", orig_aclose)
-            except Exception:
-                pass
-        if patched_ds_close and ds is not None:
-            try:
-                setattr(ds, "close", orig_ds_close)
-            except Exception:
-                pass
+        if not close_timed_out:
+            if installed_loop_handler and pre_loop is not None:
+                try:
+                    if not pre_loop.is_closed():
+                        pre_loop.set_exception_handler(prev_loop_exc_handler)
+                except Exception:
+                    pass
+            if patched_shutdown:
+                try:
+                    setattr(sampler, "_shutdown", orig_shutdown)
+                except Exception:
+                    pass
+            if patched_aclose:
+                try:
+                    setattr(sampler, "_aclose_sampler", orig_aclose)
+                except Exception:
+                    pass
+            if patched_ds_close and ds is not None:
+                try:
+                    setattr(ds, "close", orig_ds_close)
+                except Exception:
+                    pass
+
+    if close_timed_out:
+        raise DeadlineExceededError(f"Sampler close exceeded cleanup timeout ({join_timeout_s:.3f}s).")
 
     # Re-capture any thread/loop created during close as well.
     all_threads, all_loops = _record_sampler_internals(sampler)
@@ -774,10 +847,11 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     # Wait for EVERY captured background thread to terminate before returning.
     for th in all_threads:
         if th.is_alive():
-            rem = max(0.01, deadline - _time.monotonic())
+            rem = max(0.005, deadline - _time.monotonic())
             th.join(timeout=rem)
 
-    # Require positive completion confirmation for every entered shutdown/close hook AND transport closedness (Astra Pass 8 H8.3 & Pass 9 H9.2)!
+    # Require positive completion confirmation for every entered shutdown/close hook AND transport/sampler closedness
+    # (closes Astra Pass 8 H8.3, Pass 9 H9.2 & Pass 12 H12.1)!
     shutdown_incomplete = close_exc is not None and not isinstance(close_exc, Exception)
     if shutdown_state[0] and not shutdown_state[1]:
         shutdown_incomplete = True
@@ -788,15 +862,18 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     if ds_close_state[0] and not ds_close_state[1]:
         shutdown_incomplete = True
         _record_obs("SDK deployment_sampler.close() did not complete cleanly.")
-    if captured_async_client is not None and getattr(captured_async_client, "is_closed", None) is False:
+    if _obj_reports_open(sampler):
+        shutdown_incomplete = True
+        _record_obs("Sampler still reports open (_closed/is_closed=False) after sampler.close().")
+    if _obj_reports_open(captured_async_client):
         shutdown_incomplete = True
         _record_obs("Underlying async HTTP transport remained open (is_closed=False) after sampler close.")
-    if captured_sync_client is not None and getattr(captured_sync_client, "is_closed", None) is False:
+    if _obj_reports_open(captured_sync_client):
         shutdown_incomplete = True
         _record_obs("Underlying sync HTTP transport remained open (is_closed=False) after sampler close.")
-    if ds is not None and getattr(ds, "is_closed", None) is False:
+    if _obj_reports_open(ds):
         shutdown_incomplete = True
-        _record_obs("Underlying deployment_sampler remained open (is_closed=False) after sampler close.")
+        _record_obs("Underlying deployment_sampler remained open (_closed/is_closed=False) after sampler close.")
 
     if shutdown_incomplete:
         with _CAPTURED_SAMPLER_LOCK:
@@ -832,6 +909,7 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
         _CAPTURED_SAMPLER_LOOPS.pop(sid, None)
         _CAPTURED_SAMPLER_ERRORS.pop(sid, None)
         _CAPTURED_SAMPLER_INCOMPLETE.discard(sid)
+        _CAPTURED_SAMPLER_CLOSE_FUTURES.pop(sid, None)
 
 
 def sampler_has_pending_work(sampler: Any) -> bool:
@@ -869,7 +947,8 @@ def sampler_has_pending_work(sampler: Any) -> bool:
         captured_threads = list(_CAPTURED_SAMPLER_THREADS.get(sid, ()))
         captured_loops = list(_CAPTURED_SAMPLER_LOOPS.get(sid, ()))
         incomplete_shutdown = sid in _CAPTURED_SAMPLER_INCOMPLETE
-    if incomplete_shutdown:
+        active_close_fut = _CAPTURED_SAMPLER_CLOSE_FUTURES.get(sid)
+    if incomplete_shutdown or (active_close_fut is not None and not active_close_fut.done()):
         return True
     for th in captured_threads:
         if th.is_alive():

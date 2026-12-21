@@ -193,6 +193,11 @@ def execute_gate3_baseline(
         if c.spec.problem_id in seen_ids:
             raise ValueError(f"Duplicate problem_id {c.spec.problem_id!r} in Gate 3 diagnostic suite.")
         seen_ids.add(c.spec.problem_id)
+        if c.ground_truth not in ("PROVED", "DISPROVED"):
+            raise ValueError(
+                f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                f"unsupported ground_truth label {c.ground_truth!r} (expected 'PROVED' or 'DISPROVED')."
+            )
         if not c.quarantine_item.dependency_extraction_complete:
             raise ValueError(
                 f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
@@ -227,6 +232,15 @@ def execute_gate3_baseline(
         if prepared.error is not None or prepared.timed_out or prepared.infrastructure_failure or not prepared.target_expr_sha256:
             raise ValueError(
                 f"Preflight rejected invalid/uncompilable Spec for {c.spec.problem_id!r}: {prepared.error}"
+            )
+        if (
+            c.quarantine_item.kernel_expr_sha256 is not None
+            and c.quarantine_item.kernel_expr_sha256 != prepared.target_expr_sha256
+        ):
+            raise ValueError(
+                f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                f"supplied quarantine_item.kernel_expr_sha256 ({c.quarantine_item.kernel_expr_sha256!r}) "
+                f"does not match kernel-audited Spec.TargetStatement digest ({prepared.target_expr_sha256!r})."
             )
         if c.quarantine_item.statement != c.spec.target_statement:
             q_spec = ProblemSpec(
@@ -570,16 +584,16 @@ def execute_gate3_baseline(
         if guard is not None:
             guard.mark_session_closed()
 
-        teardown_deadline = time.monotonic() + max(0.2, cleanup_timeout_s)
+        teardown_deadline = time.monotonic() + max(0.01, cleanup_timeout_s)
         unsafe_to_delete = False
 
-        # 1. Close solver synchronously with tracked deadline; NEVER delete session if close is still running (Astra Pass 5 H3)!
+        # 1. Close solver synchronously with tracked deadline; NEVER delete session if close is still running (Astra Pass 5 H3 & Pass 12 H12.1)!
         if solver is not None:
             close_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
             try:
                 _run_with_deadline(
                     lambda: solver.close(timeout_s=cleanup_timeout_s),
-                    cleanup_timeout_s + 1.0,
+                    max(0.02, cleanup_timeout_s + 0.05),
                     "close_solver",
                     future_sink=close_sink,
                 )

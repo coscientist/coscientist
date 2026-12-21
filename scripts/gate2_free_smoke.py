@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 from coscientist.fireworks_guard import (
     BillingGuardError,
+    DeadlineExceededError,
     FireworksRunConfig,
     FreeSessionGuard,
     INKLING_BASE_MODEL,
@@ -216,11 +217,43 @@ def _is_finite_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
+def _all_metric_values_finite(metrics: Any) -> bool:
+    """Reject any NaN / +-Infinity float anywhere in a trainer telemetry dictionary (Astra Pass 12 H12.2)."""
+    if isinstance(metrics, dict):
+        return all(_all_metric_values_finite(v) for v in metrics.values())
+    if isinstance(metrics, (list, tuple)):
+        return all(_all_metric_values_finite(v) for v in metrics)
+    if isinstance(metrics, float):
+        return math.isfinite(metrics)
+    return True
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    """Convert non-finite floats to readable string markers so strict `allow_nan=False` JSON persistence never fails (Astra Pass 12 H12.2)."""
+    if isinstance(val, float) and not math.isfinite(val):
+        return f"non-finite:{val}"
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
 def _extract_grad_norm(opt_metrics: dict[str, Any]) -> float | None:
-    for key in ("grad_norm", "grad_norm:last"):
-        if key in opt_metrics and _is_finite_number(opt_metrics[key]):
-            return float(opt_metrics[key])
-    return None
+    """
+    Validate ALL populated grad-norm aliases (`grad_norm`, `grad_norm:last`).
+    If ANY populated alias is non-finite (e.g. `grad_norm=Infinity, grad_norm:last=0.4`),
+    reject fail-closed by returning None (closes Astra Pass 12 H12.2)!
+    """
+    present_keys = [k for k in ("grad_norm", "grad_norm:last") if k in opt_metrics]
+    if not present_keys:
+        return None
+    for key in present_keys:
+        if not _is_finite_number(opt_metrics[key]):
+            return None
+    return float(opt_metrics[present_keys[0]])
 
 
 def _is_valid_signed_https_url(uval: Any) -> bool:
@@ -267,7 +300,7 @@ def _run_with_deadline(
     preserves its exact diagnostic message instead of being mislabeled as an elapsed deadline!
     """
     if timeout_s <= 0:
-        raise TimeoutError(f"Deadline already expired before {label}.")
+        raise DeadlineExceededError(f"Deadline already expired before {label}.")
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     fut = ex.submit(fn)
     if future_sink is not None:
@@ -275,7 +308,7 @@ def _run_with_deadline(
     try:
         done_set, _ = concurrent.futures.wait([fut], timeout=timeout_s)
         if fut not in done_set:
-            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
+            raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s).")
         return fut.result()
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
@@ -300,7 +333,7 @@ def _submit_and_wait_bounded(
     `_MappedAPIFuture._inner`) are cancelled and tracked for teardown settlement (Astra H1, Pass 4 & Pass 5 H4/H6).
     """
     if timeout_s <= 0:
-        raise TimeoutError(f"Deadline already expired before {label}.")
+        raise DeadlineExceededError(f"Deadline already expired before {label}.")
     op_deadline = time.monotonic() + timeout_s
     sdk_fut_box: list[Any] = []
     box_lock = threading.Lock()
@@ -310,20 +343,20 @@ def _submit_and_wait_bounded(
             if abort_check is not None and abort_check():
                 raise RuntimeError(f"Aborted before submitting {label}.")
             if time.monotonic() >= op_deadline:
-                raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
+                raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
             if pre_submit_check is not None:
                 pre_submit_check()
                 # Re-check abort & deadline AFTER pre-submit admission probe returns (Astra Pass 5 H6)!
                 if abort_check is not None and abort_check():
                     raise RuntimeError(f"Aborted during pre-submit check for {label}.")
                 if time.monotonic() >= op_deadline:
-                    raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during pre-submit check.")
+                    raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during pre-submit check.")
             if submit_lock is not None:
                 with submit_lock:
                     if abort_check is not None and abort_check():
                         raise RuntimeError(f"Aborted before submitting {label}.")
                     if time.monotonic() >= op_deadline:
-                        raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
+                        raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) before submission.")
             # Submit OUTSIDE `submit_lock` so blocking submissions cannot block teardown (Astra Pass 6 H4)!
             sf = submit_fn()
             with box_lock:
@@ -340,7 +373,7 @@ def _submit_and_wait_bounded(
         rem = op_deadline - time.monotonic()
         if rem <= 0:
             cancel_sdk_future(sdk_fut)
-            raise TimeoutError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
+            raise DeadlineExceededError(f"Operation '{label}' exceeded deadline ({timeout_s:.3f}s) during submission.")
         return future_result_once(sdk_fut, rem)
 
     try:
@@ -524,12 +557,14 @@ def evaluate_smoke_assertions(summary: dict[str, Any]) -> dict[str, Any]:
     steps = summary.get("steps") or []
     if len(steps) == 2 and all(
         _is_finite_number((st.get("fb_metrics") or {}).get("loss:sum"))
+        and _all_metric_values_finite(st.get("fb_metrics") or {})
         and _extract_grad_norm(st.get("opt_metrics") or {}) is not None
+        and _all_metric_values_finite(st.get("opt_metrics") or {})
         for st in steps
     ):
         checks["sft_telemetry"] = "PASS"
     else:
-        checks["sft_telemetry"] = "FAIL (missing finite loss:sum or grad_norm/grad_norm:last)"
+        checks["sft_telemetry"] = "FAIL (missing or non-finite loss:sum / grad_norm telemetry)"
 
     paths = [summary.get("b0_path"), summary.get("d1_path"), summary.get("s1_path")]
     checks["distinct_checkpoints"] = "PASS" if all(paths) and len(set(paths)) == 3 else f"FAIL ({paths})"
@@ -639,6 +674,7 @@ def execute_smoke(
     in_flight_remote: list[tuple[str, concurrent.futures.Future[Any]]] = []
     active_sdk_futures: list[tuple[str, Any]] = []
     created_samplers: list[Any] = []
+    sampler_close_attempted: set[int] = set()
     sample_lock = threading.RLock()
     teardown_started = False
 
@@ -646,13 +682,13 @@ def execute_smoke(
         rem = deadline - time.monotonic()
         if rem <= 0:
             summary["deadline_exceeded"] = True
-            raise TimeoutError(f"Overall Gate 2 smoke deadline ({run_timeout_s}s) exceeded.")
+            raise DeadlineExceededError(f"Overall Gate 2 smoke deadline ({run_timeout_s}s) exceeded.")
         return min(cap, rem)
 
     def _check_deadline_after(label: str) -> None:
         if time.monotonic() > deadline:
             summary["deadline_exceeded"] = True
-            raise TimeoutError(f"Overall Gate 2 smoke deadline ({run_timeout_s}s) exceeded during {label}.")
+            raise DeadlineExceededError(f"Overall Gate 2 smoke deadline ({run_timeout_s}s) exceeded during {label}.")
 
     summary: dict[str, Any] = {
         "run_dir": str(run_dir),
@@ -969,6 +1005,7 @@ def execute_smoke(
             in_flight_remote.extend(b0_sample_sink)
             with sample_lock:
                 b0_closed = True
+            sampler_close_attempted.add(id(sampler_b0))
             try:
                 close_sampler_synchronously(sampler_b0, join_timeout_s=min(cleanup_timeout_s, 10.0))
             except BaseException as exc:
@@ -995,7 +1032,7 @@ def execute_smoke(
                 f"clean_termination={summary.get('b0_termination_clean')!r})."
             )
 
-        # 5. Run 2 SFT optimizer steps with grad norm telemetry.
+        # 5. Run 2 SFT optimizer steps with strict pre-optim and pre-promotion telemetry validation (Astra Pass 12 H12.2).
         for step_idx in range(2):
             _check_deadline_after(f"before_step_{step_idx + 1}")
             batch = datums[step_idx * 2 : (step_idx + 1) * 2]
@@ -1007,6 +1044,20 @@ def execute_smoke(
                 sdk_future_sink=active_sdk_futures,
             )
             _check_deadline_after(f"forward_backward_step_{step_idx + 1}")
+            raw_fb_metrics = dict(getattr(fb, "metrics", None) or {})
+            fb_valid = _is_finite_number(raw_fb_metrics.get("loss:sum")) and _all_metric_values_finite(raw_fb_metrics)
+            if not fb_valid:
+                bad_step_rec = {
+                    "step": step_idx + 1,
+                    "fb_metrics": _sanitize_json_value(raw_fb_metrics),
+                    "opt_metrics": {},
+                }
+                summary["steps"].append(bad_step_rec)
+                _safe_append_journal(journal_path, "step_aborted_invalid_fb_metrics", bad_step_rec, journal_errors)
+                raise RuntimeError(
+                    f"Aborting Gate 2 smoke before optim_step {step_idx + 1}: missing or non-finite forward_backward loss:sum telemetry."
+                )
+
             opt = _submit_and_wait_bounded(
                 lambda: tc.optim_step(
                     tinker.AdamParams(learning_rate=1e-4),
@@ -1018,20 +1069,18 @@ def execute_smoke(
                 sdk_future_sink=active_sdk_futures,
             )
             _check_deadline_after(f"optim_step_{step_idx + 1}")
+            raw_opt_metrics = dict(getattr(opt, "metrics", None) or {})
+            opt_valid = _extract_grad_norm(raw_opt_metrics) is not None and _all_metric_values_finite(raw_opt_metrics)
             step_rec = {
                 "step": step_idx + 1,
-                "fb_metrics": dict(getattr(fb, "metrics", None) or {}),
-                "opt_metrics": dict(getattr(opt, "metrics", None) or {}),
+                "fb_metrics": _sanitize_json_value(raw_fb_metrics),
+                "opt_metrics": _sanitize_json_value(raw_opt_metrics),
             }
             summary["steps"].append(step_rec)
             _safe_append_journal(journal_path, "step_finished", step_rec, journal_errors)
-            # Fail closed immediately on missing finite loss or grad_norm telemetry before checkpointing/promotion (Astra Pass 11 M11.4)!
-            if (
-                not _is_finite_number(step_rec["fb_metrics"].get("loss:sum"))
-                or _extract_grad_norm(step_rec["opt_metrics"]) is None
-            ):
+            if not opt_valid:
                 raise RuntimeError(
-                    f"Aborting Gate 2 smoke after step {step_idx + 1}: missing finite loss:sum or grad_norm telemetry."
+                    f"Aborting Gate 2 smoke after step {step_idx + 1}: missing or non-finite grad_norm/optimizer telemetry."
                 )
 
         # 6. Save DCP `d1` (unsuffixed) + promotable sampler `s1` (suffixed) and sample `s1` at $0.
@@ -1142,6 +1191,7 @@ def execute_smoke(
             in_flight_remote.extend(s1_sample_sink)
             with sample_lock:
                 s1_closed = True
+            sampler_close_attempted.add(id(sampler_s1))
             try:
                 close_sampler_synchronously(sampler_s1, join_timeout_s=min(cleanup_timeout_s, 10.0))
             except BaseException as exc:
@@ -1259,27 +1309,27 @@ def execute_smoke(
                 }
                 _safe_append_journal(journal_path, "download_probe", summary["download_probe"], journal_errors)
     except Exception as exc:
-        if time.monotonic() > deadline or (
-            isinstance(exc, TimeoutError)
-            and ("exceeded deadline" in str(exc) or "Deadline already expired" in str(exc) or "Wall-clock deadline" in str(exc))
-        ):
+        if time.monotonic() > deadline or isinstance(exc, DeadlineExceededError):
             summary["deadline_exceeded"] = True
         summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         _safe_append_journal(journal_path, "error", {"error": summary["error"]}, journal_errors)
     finally:
         # Isolated cleanup blocks with race-free settlement, synchronous sampler shutdown,
         # wrapped SDK future draining (`_MappedAPIFuture`), ownership verification, and REST fallback
-        # (closes Astra Pass 5 H3, H4, H5, H6).
+        # (closes Astra Pass 5 H3, H4, H5, H6 & Pass 12 H12.1).
         with sample_lock:
             teardown_started = True
         if guard is not None:
             guard.mark_session_closed()
 
-        teardown_deadline = time.monotonic() + max(0.2, cleanup_timeout_s)
+        teardown_deadline = time.monotonic() + max(0.01, cleanup_timeout_s)
 
-        # 1. Synchronously abort/drain ALL samplers (drain_timeout_s=0.0) BEFORE deleting the session!
+        # 1. Synchronously abort/drain any sampler not yet closed (never double-close slow samplers — Astra Pass 12 H12.1)!
         for smplr in created_samplers:
-            rem_td = max(0.05, teardown_deadline - time.monotonic())
+            if id(smplr) in sampler_close_attempted:
+                continue
+            sampler_close_attempted.add(id(smplr))
+            rem_td = max(0.01, teardown_deadline - time.monotonic())
             try:
                 close_sampler_synchronously(smplr, join_timeout_s=rem_td)
             except BaseException as exc:
@@ -1542,12 +1592,15 @@ def execute_smoke(
         if fw is not None:
             close_fw = getattr(fw, "close", None)
             if callable(close_fw):
+                close_fw_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
                 try:
                     ct = _close_timeout()
-                    _run_with_deadline(lambda: close_fw(), ct, "close_fw")
+                    _run_with_deadline(lambda: close_fw(), ct, "close_fw", future_sink=close_fw_sink)
                     summary["fw_closed"] = True
                 except Exception as exc:
-                    if isinstance(exc, TimeoutError):
+                    if isinstance(exc, DeadlineExceededError) or (
+                        close_fw_sink and not close_fw_sink[0][1].done()
+                    ):
                         summary["deadline_exceeded"] = True
                     summary["fw_closed"] = False
                     summary["fw_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
@@ -1561,7 +1614,7 @@ def execute_smoke(
 
         summary["evaluation"] = evaluate_smoke_assertions(summary)
         try:
-            _atomic_write_json(summary_path, summary)
+            _atomic_write_json(summary_path, _sanitize_json_value(summary))
         except Exception as exc:
             summary["summary_write_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
             summary["evaluation"] = evaluate_smoke_assertions(summary)

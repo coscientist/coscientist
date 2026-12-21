@@ -728,3 +728,37 @@ def test_pass11_h113_l112_quarantine_multiline_raw_kernel_and_harness_settled_ti
     assert dec.usage.budget_overrun is False
     assert dec.usage.infrastructure_failures >= 1
     assert any("settled TimeoutError" in n and "immediate upstream 504" in n for n in dec.exact_obstructions)
+
+
+def test_pass12_h113_multiline_rhs_and_h123_redaction(tmp_path: Path) -> None:
+    """
+    Astra Pass 12 regressions:
+      - H11.3: Multiline `let` RHS split after binary operator (`let x := 1 +\\n  2\\nx = 3`)
+               matches single-line `let y := 1 + 2; y = 3` in standalone quarantine!
+      - H12.3: Settled TimeoutError containing a synthetic Bearer token is redacted in `exact_obstructions`!
+    """
+    # (a) H11.3: Multiline `let` RHS split after `1 +` collides with single-line & renamed equivalents!
+    assert statement_fingerprint("let x := 1 +\n  2\nx = 3") == statement_fingerprint("let y := 1 + 2; y = 3")
+    assert statement_fingerprint("let x := 1 +\n  2\nx = 3") == statement_fingerprint("let z := 1 +\n  2\nz = 3")
+
+    # (b) H12.3: Synthetic Bearer token in settled TimeoutError redacted before recording!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "p12_h123_cache")
+    spec = ProblemSpec(problem_id="p12_h123_spec", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+
+    class _SecretSettledTimeoutModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            raise TimeoutError("failed with Authorization: Bearer fw_secret_harness_test_12345678")
+
+    harness = OrchestrationHarness(
+        grader=grader,
+        mode=HarnessMode.ORDINARY,
+        prompt_token_counter=lambda _msgs: 10,
+    )
+    dec = harness.solve(
+        spec=spec,
+        model=_SecretSettledTimeoutModel(),
+        budget=ComputeBudget(max_tokens=2048, max_verifications=2, max_turns=2, max_wall_clock_s=10.0),
+    )
+    joined = "\n".join(dec.exact_obstructions)
+    assert "fw_secret_harness_test_12345678" not in joined
+    assert "[REDACTED]" in joined

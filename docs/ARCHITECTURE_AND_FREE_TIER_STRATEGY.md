@@ -50,16 +50,15 @@ Implemented in `lean/CoscientistGrader/Verifier.lean`, `lean/Main.lean`, and `sr
 
 ---
 
-## 3. Disciplined Execution Schedule to Maximize Free-Tier Value (Dec 22 – Jan 7)
+## 3. Agent-Time Execution Cadence to Maximize Free-Tier Value (Hours per Cycle, Continuous through Jan 7)
 
-Rather than chasing raw GPU utilization ("100% duty cycle" with low-information rollouts), we optimize **verified, informative training examples and paired causal improvement per hour** on the 1 active free `inkling-2-small` slot:
+Execution runs on **agent time** (minutes-to-hours per gated cycle, 24/7), never human-day calendar blocks — enabling **many full evidence-gated research iterations** before the January 7, 2027 Free Serverless Training cutoff while optimizing **verified, informative training examples and paired causal improvement per wall-clock hour** on the 1 active free `inkling-2-small` slot:
 
-| Window | Stage | Objective & Exit Criterion |
+| Cycle / Gate | Agent-Time Horizon | Objective & Mandatory Exit Criterion |
 |---|---|---|
-| **Dec 22–23** | Gate 1 + Gate 2 readiness | All offline smoke failure-path tests, grader reliability/timeout/cache fixes, and Fable/Astra adversarial verification passes green. |
-| **Dec 23–25** | Gate 2 Smoke & Gate 3 Frozen `b0` Baseline | Approved `$0` free smoke run validates `b0`, 2 SFT steps (`loss:sum`, `grad_norm`), `d1`/`s1` saves, promotion, and `:getDownloadEndpoint`. Then run `$0` in-session `b0` diagnostic baselines (Ordinary vs Persistent harness) on quarantined Apache-2.0 analysis problems (`teorth/analysis`, `mathlib4` analysis slices, ≥100 falsified `¬P` conjectures) to measure premature surrender vs knowledge vs retrieval gaps. |
-| **Dec 25–29** | Gate 4 Recovery SFT vs Standard SFT | Train curated recovery SFT (masked failed turns `weight=0`, verified recoveries `weight=1`, verified `¬P` disproofs) vs standard proof SFT on matched data/compute (`reduction="mean"`, `generation_eval=False`), evaluated in-session at `$0`. |
-| **Dec 29–Jan 3** | Gate 5 Single-Objective Post-SFT | Escalate to **one** objective only if Gate 4 clears lift + non-inferiority gates: either custom free-tier post-SFT DPO (anchored to restored SFT checkpoint inside active free run) OR token-native `sampling_steps_ahead=0` on-policy RL after explicit R3 shared-storage preflight & reward-variance filtering. |
-| **Jan 3–5** | Frozen 2×2 Factorial Evaluation | Freeze problem order, seeds, decoding, grader digest, and budgets across all 4 cells (`A`, `B`, `C`, `D`); report `D−B`, `B−A`, `(D−C)−(B−A)` with exact paired McNemar tests and safety non-regression. |
-| **Jan 5–6** | Promotion, Parity & Archival | Promote winning adapter, archive rollback DCP + manifests + provenance ledger + Release Scorecard, execute target cloud parity check. |
-| **Jan 7** | Contingency Margin | Reserved recovery buffer before Free Serverless Training window closes. |
+| **Gate 1 + Gate 2 Readiness** | ~1 hour (complete) | All 47+ tests (Gate 1 adversarial grader, offline Gate 2 failure-path mocks, governance/contract/quarantine) passing; Astra Pass 2 re-verification + Fable Pass 1 at 09:00 KST. |
+| **Gate 2 Live Free Smoke** | ~15–30 minutes | Approved `$0` free smoke validates `b0`, 2 SFT steps (`loss:sum`, `grad_norm`), `d1`/`s1` saves, promotion, `:getDownloadEndpoint`, and clean session deletion. |
+| **Gate 3 Frozen `b0` Baseline & Natural-Stall Mining** | ~1–3 hours | `$0` in-session `b0` 2×2 diagnostic rollouts (Ordinary vs Persistent harness) across quarantined Apache-2.0 analysis problems (`teorth/analysis`, `mathlib4` analysis slices, ≥100 falsified `¬P` conjectures) using 12–16 parallel local Lean 4.36.0 workers; classifies premature surrender vs knowledge vs retrieval gaps. |
+| **Gate 4 Recovery SFT vs Standard SFT Ablation** | ~2–6 hours per sweep | Train curated recovery SFT (masked failed turns `weight=0`, verified recoveries `weight=1`, verified `¬P` disproofs) vs standard proof SFT on matched data/compute (`reduction="mean"`, `generation_eval=False`), evaluated in-session at `$0`. |
+| **Gate 5 Single-Objective Post-SFT (DPO or On-Policy RL)** | ~4–12 hours per iteration | Escalate to **one** objective only after Gate 4 clears lift + non-inferiority gates: either custom free-tier post-SFT DPO (anchored to restored SFT checkpoint inside active free run) OR token-native `sampling_steps_ahead=0` on-policy RL after explicit R3 shared-storage preflight & reward-variance filtering. |
+| **Multi-Cycle Compounding & Final Parity** | Continuous cycles through Jan 7 | Repeat data-curation -> recovery SFT -> targeted RL/DPO -> frozen 2×2 factorial evaluation (`A/B/C/D`, exact McNemar CIs, safety non-regression) across multiple full generations; archive winning adapter, rollback DCP, provenance ledger, and target cloud serving parity before cutoff. |

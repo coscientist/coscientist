@@ -423,6 +423,7 @@ def execute_smoke(
             base_model=cfg.base_model,
             rank=cfg.lora_rank,
             alpha=cfg.lora_alpha,
+            train_unembed=False,  # Inkling 2 live merge loads only attention + shared-outer routed-expert LoRA.
             training_tier="free",
         )
         session_name = getattr(service, "training_session_name", None)
@@ -437,14 +438,22 @@ def execute_smoke(
             )
 
         def _probe_active() -> bool:
-            # Verify SDK still tracks this training client's run_id and session is not deleted.
+            # Reconcile local client ownership + SDK session routing + server session state when available.
             if getattr(tc, "run_id", None) != run_id:
                 return False
             if getattr(service, "training_session_name", None) != session_name:
                 return False
-            checker = getattr(service, "is_session_active", None)
-            if callable(checker):
-                return bool(checker())
+            owns_fn = getattr(service, "_owns_serverless_run", None)
+            if callable(owns_fn) and not owns_fn(run_id):
+                return False
+            get_sess = getattr(fw, "get_training_session", None)
+            if callable(get_sess):
+                sess_obj = get_sess(session_name)
+                state = str(
+                    sess_obj.get("state") if isinstance(sess_obj, dict) else getattr(sess_obj, "state", "")
+                ).upper()
+                if state and state not in ("ACTIVE", "READY", "RUNNING", "STATE_UNSPECIFIED"):
+                    return False
             return True
 
         guard = FreeSessionGuard(

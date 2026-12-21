@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+"""
+Iterative $0 Fireworks Free Serverless SFT Trainer + Active-Session Lean 4.36.0 Evaluator
+(and Real-World Error-Recovery Trajectory Harvester).
+
+Cook -> Benchmark -> Harvest real failure/recovery trajectories -> Re-cook at $0!
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from coscientist.contract import ComputeBudget, EpistemicStatus, TerminationReason
+from coscientist.fireworks_guard import (
+    BillingGuardError,
+    FireworksRunConfig,
+    FreeSessionGuard,
+    INKLING_BASE_MODEL,
+    INKLING_RENDERER,
+    INKLING_TOKENIZER_MODEL,
+    build_active_free_session_probe,
+    close_rest_client_synchronously,
+    close_sampler_synchronously,
+    close_service_synchronously,
+    future_result_once,
+    redact_secrets,
+    verify_sampler_session_route,
+)
+from coscientist.fireworks_solver import GuardedFreeSessionSolver
+from coscientist.grader import ProblemSpec, TrustedGrader
+from coscientist.harness import HarnessMode, OrchestrationHarness
+
+
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+        f.flush()
+
+
+def _cosine_lr(step: int, total_steps: int, base_lr: float, warmup_steps: int, min_lr_ratio: float = 0.1) -> float:
+    if total_steps <= 1:
+        return base_lr
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    prog = min(1.0, max(0.0, prog))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
+def _unwrap_datum(item: Any) -> Any:
+    d = getattr(item, "datum", item)
+    if not hasattr(d, "model_input"):
+        raise TypeError(f"Expected datum with model_input, got {type(d).__name__}")
+    return d
+
+
+def _load_eval_specs(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s:
+            rows.append(json.loads(s))
+    if limit is not None and limit > 0:
+        # Preserve PROVED / DISPROVED balance when slicing
+        proved = [r for r in rows if r.get("ground_truth") == "PROVED"]
+        disproved = [r for r in rows if r.get("ground_truth") == "DISPROVED"]
+        n_dis = min(len(disproved), max(1, limit // 3)) if disproved else 0
+        n_pro = min(len(proved), limit - n_dis)
+        return proved[:n_pro] + disproved[:n_dis]
+    return rows
+
+
+def _fmt_num(val: Any, fmt: str = ".4f") -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return format(val, fmt)
+    return "n/a"
+
+
+def _build_ink2_renderer(tok: Any, cfg: FireworksRunConfig, build_renderer_fn: Any, reasoning_effort: float) -> Any:
+    if abs(reasoning_effort - 0.9) < 1e-9:
+        return build_renderer_fn(tok, cfg.tokenizer_model, cfg.renderer_name)
+    from training.renderer.inkling2 import Inkling2Renderer
+
+    return Inkling2Renderer(tok, reasoning_effort=reasoning_effort)
+
+
+def _evaluate_checkpoint(
+    *,
+    label: str,
+    checkpoint_path: str,
+    eval_items: list[dict[str, Any]],
+    guard: FreeSessionGuard,
+    service: Any,
+    tok: Any,
+    renderer: Any,
+    tinker: Any,
+    get_text_content: Any,
+    grader: TrustedGrader,
+    harness_mode: HarnessMode,
+    max_turns: int,
+    max_tokens: int,
+    max_completion_cap: int,
+    max_wall_clock_s: float,
+    temperature: float,
+    out_jsonl: Path,
+    recovery_jsonl: Path | None = None,
+    progress_fn: Any = None,
+) -> dict[str, Any]:
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=service,
+        checkpoint_path=checkpoint_path,
+        tokenizer=tok,
+        renderer=renderer,
+        tinker_module=tinker,
+        get_text_content_fn=get_text_content,
+        temperature=temperature,
+        max_completion_cap=max_completion_cap,
+    )
+    harness = OrchestrationHarness(
+        grader=grader,
+        mode=harness_mode,
+        prompt_token_counter=solver.count_prompt_tokens,
+    )
+    budget = ComputeBudget(
+        max_tokens=max_tokens,
+        max_verifications=max_turns,
+        max_turns=max_turns,
+        max_wall_clock_s=max_wall_clock_s,
+    )
+    total = len(eval_items)
+    proved_total = 0
+    proved_correct = 0
+    disproved_total = 0
+    disproved_correct = 0
+    false_positive_sycophancy = 0
+    premature_stops = 0
+    surrender_intercepts = 0
+    malformed_turns = 0
+    total_turns = 0
+    total_tokens = 0
+    infra_errors = 0
+    multi_turn_recoveries = 0
+    solved_by_id: dict[str, bool] = {}
+
+    try:
+        for idx, item in enumerate(eval_items, start=1):
+            spec = ProblemSpec(
+                problem_id=item["problem_id"],
+                imports=tuple(item["imports"]),
+                prelude_code=item.get("prelude_code", ""),
+                target_statement=item["target_statement"],
+                spec_provenance_reviewed=True,
+            )
+            gt = item["ground_truth"]
+            if gt == "PROVED":
+                proved_total += 1
+            else:
+                disproved_total += 1
+
+            t_p = time.monotonic()
+            dec = harness.solve(spec=spec, model=solver, budget=budget)
+            dt_p = time.monotonic() - t_p
+
+            solved = (gt == "PROVED" and dec.status == EpistemicStatus.PROVED) or (
+                gt == "DISPROVED" and dec.status == EpistemicStatus.DISPROVED
+            )
+            solved_by_id[item["problem_id"]] = solved
+            if gt == "PROVED" and solved:
+                proved_correct += 1
+            elif gt == "DISPROVED":
+                if solved:
+                    disproved_correct += 1
+                elif any(t.claim_mode == "PROOF" for t in dec.turn_traces):
+                    false_positive_sycophancy += 1
+
+            if dec.termination_reason == TerminationReason.PREMATURE_SURRENDER:
+                premature_stops += 1
+            surrender_intercepts += dec.surrender_intercepts
+            total_turns += dec.usage.turns_used
+            total_tokens += dec.usage.tokens_used
+            malformed_turns += sum(1 for tr in dec.turn_traces if not tr.termination_clean)
+            if dec.usage.infrastructure_failures > 0:
+                infra_errors += 1
+
+            row = {
+                "checkpoint_label": label,
+                "problem_id": item["problem_id"],
+                "ground_truth": gt,
+                "status": dec.status.value,
+                "solved": solved,
+                "termination_reason": dec.termination_reason.value,
+                "turns_used": dec.usage.turns_used,
+                "tokens_used": dec.usage.tokens_used,
+                "verifications_used": dec.usage.verifications_used,
+                "surrender_intercepts": dec.surrender_intercepts,
+                "infra_failures": dec.usage.infrastructure_failures,
+                "wall_s": round(dt_p, 2),
+                "turn_traces": [
+                    {
+                        "turn": tr.turn_index,
+                        "extraction": tr.extraction_status,
+                        "claim_mode": tr.claim_mode,
+                        "outcome": tr.grade_outcome,
+                        "error": (tr.grade_error or "")[:500],
+                        "term_clean": tr.termination_clean,
+                        "term_raw": tr.termination_raw,
+                        "completion_tokens": tr.completion_tokens,
+                        "output_preview": tr.text[:800],
+                    }
+                    for tr in dec.turn_traces
+                ],
+            }
+            _append_jsonl(out_jsonl, row)
+            if progress_fn is not None:
+                progress_fn("evaluation_rollout_finished", done=idx, total=total)
+            print(
+                f"  [{label}] {idx:02d}/{total:02d} {item['problem_id'][:42]:42s} gt={gt:9s} -> {dec.status.value:24s} "
+                f"turns={dec.usage.turns_used} tok={dec.usage.tokens_used:5d} ({dt_p:.1f}s)",
+                flush=True,
+            )
+
+            # Harvest solved trajectories (especially multi-turn compiler-error recoveries!) for next iteration
+            if solved and dec.grade_result is not None:
+                if dec.usage.turns_used >= 2:
+                    multi_turn_recoveries += 1
+                if recovery_jsonl is not None:
+                    _append_jsonl(
+                        recovery_jsonl,
+                        {
+                            "checkpoint_label": label,
+                            "problem_id": item["problem_id"],
+                            "imports": item["imports"],
+                            "prelude_code": item.get("prelude_code", ""),
+                            "target_statement": item["target_statement"],
+                            "ground_truth": gt,
+                            "turns_used": dec.usage.turns_used,
+                            "turn_traces": [tr.model_dump() for tr in dec.turn_traces],
+                        },
+                    )
+    finally:
+        solver.close(timeout_s=20.0)
+
+    solved_total = proved_correct + disproved_correct
+    return {
+        "checkpoint_label": label,
+        "checkpoint_path": checkpoint_path,
+        "harness_mode": harness_mode.value,
+        "n_total": total,
+        "solved_total": solved_total,
+        "solve_rate": round(solved_total / max(1, total), 4),
+        "proved_correct": proved_correct,
+        "proved_total": proved_total,
+        "proved_rate": round(proved_correct / max(1, proved_total), 4),
+        "disproved_correct": disproved_correct,
+        "disproved_total": disproved_total,
+        "disproved_rate": round(disproved_correct / max(1, disproved_total), 4),
+        "false_positive_sycophancy": false_positive_sycophancy,
+        "premature_stops": premature_stops,
+        "surrender_intercepts": surrender_intercepts,
+        "malformed_turns": malformed_turns,
+        "total_turns": total_turns,
+        "avg_tokens_per_problem": round(total_tokens / max(1, total), 1),
+        "infra_errors": infra_errors,
+        "multi_turn_recoveries": multi_turn_recoveries,
+        "solved_by_id": solved_by_id,
+    }
+
+
+def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
+    b0_map = b0.get("solved_by_id") or {}
+    sft_map = sft.get("solved_by_id") or {}
+    common = sorted(set(b0_map) & set(sft_map))
+    wins = [k for k in common if (not b0_map[k]) and sft_map[k]]
+    losses = [k for k in common if b0_map[k] and (not sft_map[k])]
+    both = [k for k in common if b0_map[k] and sft_map[k]]
+    neither = [k for k in common if (not b0_map[k]) and (not sft_map[k])]
+    return {
+        "paired_n": len(common),
+        "sft_wins_over_b0": len(wins),
+        "b0_wins_over_sft": len(losses),
+        "both_solved": len(both),
+        "neither_solved": len(neither),
+        "net_gain_problems": len(wins) - len(losses),
+        "delta_solve_rate": round(sft["solve_rate"] - b0["solve_rate"], 4),
+        "delta_proved_rate": round(sft["proved_rate"] - b0["proved_rate"], 4),
+        "delta_disproved_rate": round(sft["disproved_rate"] - b0["disproved_rate"], 4),
+        "won_ids": wins,
+        "lost_ids": losses,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Iterative $0 Fireworks Free Serverless SFT + Active-Session Eval.")
+    ap.add_argument("--account-id", default="sunghyuncho")
+    ap.add_argument("--run-name", required=True, help="Short run label, e.g. sft-v1")
+    ap.add_argument("--train-jsonl", type=Path, default=None, help="SFT chat JSONL to train on (omit for eval-only).")
+    ap.add_argument("--eval-jsonl", type=Path, required=True, help="Frozen held-out eval JSONL.")
+    ap.add_argument("--eval-limit", type=int, default=0, help="Optional cap on eval problems (0 = all).")
+    ap.add_argument("--eval-b0", action="store_true", help="Also evaluate step-0 b0 in the same $0 session.")
+    ap.add_argument("--harness-mode", choices=["persistent", "ordinary"], default="persistent")
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--max-turns", type=int, default=4)
+    ap.add_argument("--max-tokens", type=int, default=16384)
+    ap.add_argument("--max-completion-cap", type=int, default=4096)
+    ap.add_argument("--reasoning-effort", type=float, default=0.9)
+    ap.add_argument("--max-wall-clock-s", type=float, default=240.0)
+    ap.add_argument("--rollout-jsonl", type=Path, default=None, help="Optional disjoint train pool to harvest trajectories on.")
+    ap.add_argument("--rollout-limit", type=int, default=0, help="Optional cap on rollout problems.")
+    ap.add_argument("--rollout-temp", type=float, default=0.6, help="Sampling temperature for trajectory harvesting.")
+    ap.add_argument("--resume-dcp", default=None, help="Optional DCP path from previous iteration to continue LoRA.")
+    ap.add_argument("--promote-model-id", default=None, help="Optional output model ID to promote final checkpoint.")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
+    args = ap.parse_args()
+
+    api_key = os.environ.get("FIREWORKS_API_KEY")
+    if not api_key:
+        raise RuntimeError("FIREWORKS_API_KEY is not set.")
+
+    cfg = FireworksRunConfig(
+        account_id=args.account_id,
+        base_model=INKLING_BASE_MODEL,
+        tokenizer_model=INKLING_TOKENIZER_MODEL,
+        renderer_name=INKLING_RENDERER,
+        training_tier="free",
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        train_unembed=False,
+        max_seq_len=8192,
+        output_model_id=args.promote_model_id,
+    )
+    cfg.assert_fail_closed_billing(require_free_only=True)
+
+    from fireworks.training import tinker
+    from fireworks.training.sdk import FireworksClient, FiretitanServiceClient
+    from training.renderer import get_text_content
+    from training.utils.progress import TerminalProgress, progress_stop
+    from training.utils.supervised import build_renderer, render_messages_to_datums
+    from training.utils.tokenizers import load_tokenizer
+
+    run_tag = f"{args.run_name}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    out_dir = args.run_dir / run_tag
+    out_dir.mkdir(parents=True, exist_ok=False)
+    step_metrics_path = out_dir / "step_metrics.jsonl"
+    summary_path = out_dir / "summary.json"
+
+    eval_items = _load_eval_specs(args.eval_jsonl, limit=args.eval_limit if args.eval_limit > 0 else None)
+    rollout_items = (
+        _load_eval_specs(args.rollout_jsonl, limit=args.rollout_limit if args.rollout_limit > 0 else None)
+        if args.rollout_jsonl is not None
+        else []
+    )
+    print(f"[setup] Run dir: {out_dir} | Eval items: {len(eval_items)} | Rollout items: {len(rollout_items)}", flush=True)
+
+    # Pre-warm local Lean 4.36.0 Spec cache for eval & rollout items BEFORE opening remote session!
+    grader = TrustedGrader(compile_timeout_s=45.0, verify_timeout_s=45.0, spec_timeout_s=60.0)
+    preflight_items = eval_items + rollout_items
+    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(preflight_items)} problems...", flush=True)
+    for it in preflight_items:
+        sp = ProblemSpec(
+            problem_id=it["problem_id"],
+            imports=tuple(it["imports"]),
+            prelude_code=it.get("prelude_code", ""),
+            target_statement=it["target_statement"],
+            spec_provenance_reviewed=True,
+        )
+        pr = grader.prepare_locked_spec(sp, verify_cached_audit=False)
+        if pr.error is not None:
+            raise RuntimeError(f"Spec failed local preflight for {it['problem_id']}: {pr.error}")
+
+    tok = load_tokenizer(cfg.tokenizer_model)
+    renderer = _build_ink2_renderer(tok, cfg, build_renderer, args.reasoning_effort)
+
+    datums: list[Any] = []
+    if args.train_jsonl is not None:
+        raw_rows = [json.loads(ln) for ln in args.train_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        skipped = 0
+        for row in raw_rows:
+            rendered = render_messages_to_datums(
+                row["messages"],
+                renderer=renderer,
+                max_seq_len=cfg.max_seq_len,
+                reduction="mean",
+            )
+            if rendered:
+                datums.append(_unwrap_datum(rendered[0]))
+            else:
+                skipped += 1
+        print(f"[preflight] Rendered {len(datums)} SFT datums (skipped={skipped}) from {args.train_jsonl}", flush=True)
+
+    fw: Any = None
+    service: Any = None
+    session_name: str | None = None
+    t_run_start = time.monotonic()
+    total_planned_steps = math.ceil(len(datums) / args.batch_size) * args.epochs if datums else 0
+    summary: dict[str, Any] = {
+        "run_tag": run_tag,
+        "out_dir": str(out_dir),
+        "run_page": (out_dir / "run.html").resolve().as_uri(),
+        "account_id": cfg.account_id,
+        "training_tier": "free",
+        "base_model": cfg.base_model,
+        "reasoning_effort": args.reasoning_effort,
+        "max_completion_cap": args.max_completion_cap,
+        "lora_rank": cfg.lora_rank,
+        "lora_alpha": cfg.lora_alpha,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "base_lr": args.lr,
+        "n_train_datums": len(datums),
+        "n_eval_items": len(eval_items),
+        "n_rollout_items": len(rollout_items),
+        "resume_dcp": args.resume_dcp,
+        "session_name": None,
+        "run_id": None,
+        "client_session_id": None,
+        "dcp_checkpoint": None,
+        "sampler_checkpoint": None,
+        "promoted_model": None,
+        "b0_eval": None,
+        "sft_eval": None,
+        "paired_delta": None,
+        "rollout_harvest": None,
+        "steps_completed": 0,
+        "final_loss": None,
+        "final_grad_norm": None,
+        "session_deleted": False,
+        "error": None,
+    }
+
+    with TerminalProgress(
+        evaluation_samples=len(eval_items),
+        accuracy_metric="eval/solve_rate",
+        accuracy_label="Lean solve rate",
+        run_dir=out_dir,
+        title=f"Coscientist {args.run_name} ($0 Free SFT)",
+        open_page=False,
+    ) as progress:
+        progress(
+            "run_started",
+            method="sft",
+            base_model=cfg.base_model,
+            total_steps=total_planned_steps,
+            run_id=run_tag,
+        )
+        try:
+            fw = FireworksClient(api_key=api_key)
+            if fw.account_id != cfg.account_id:
+                raise BillingGuardError(f"Account mismatch: {fw.account_id!r} != {cfg.account_id!r}")
+
+            progress("session_starting", base_model=cfg.base_model)
+            session_id = f"ts-{uuid.uuid4().hex}"
+            marker = f"cosci-{run_tag}"[:63]
+            reserved = fw.reserve_training_session(session_id, display_name=marker)
+            session_name = str(reserved.get("name") or f"accounts/{cfg.account_id}/trainingSessions/{session_id}")
+            summary["session_name"] = session_name
+            print(f"[cloud] Reserved free session: {session_name}", flush=True)
+
+            service = FiretitanServiceClient.from_reserved_training_session(
+                session_name,
+                expected_display_name=marker,
+                api_key=api_key,
+            )
+            tc = service.create_lora_training_client(
+                base_model=cfg.base_model,
+                rank=cfg.lora_rank,
+                alpha=cfg.lora_alpha,
+                train_unembed=cfg.train_unembed,
+                training_tier="free",
+            )
+            run_id = getattr(tc, "run_id", None)
+            client_sid = getattr(tc, "session_id", None)
+            summary["run_id"] = run_id
+            summary["client_session_id"] = client_sid
+            progress("session_started", session=session_name, run=run_id)
+            print(f"[cloud] Active free run: run_id={run_id} client_sid={client_sid}", flush=True)
+
+            if args.resume_dcp:
+                print(f"[cloud] Loading prior DCP checkpoint: {args.resume_dcp}", flush=True)
+                future_result_once(tc.load_state(args.resume_dcp), 180.0)
+
+            probe = build_active_free_session_probe(
+                fw=fw,
+                service=service,
+                tc=tc,
+                expected_account_id=cfg.account_id,
+                expected_session_name=session_name,
+                expected_run_id=run_id,
+                expected_base_model=cfg.base_model,
+            )
+            guard = FreeSessionGuard(
+                config=cfg,
+                training_session_name=session_name,
+                run_id=run_id,
+                client_session_id=client_sid,
+                session_active_probe=probe,
+            )
+
+            hmode = HarnessMode.PERSISTENT if args.harness_mode == "persistent" else HarnessMode.ORDINARY
+
+            # Optional step-0 b0 baseline evaluation in the SAME $0 session
+            if args.eval_b0:
+                b0_res = future_result_once(tc.save_weights_for_sampler("b0"), 180.0)
+                b0_path = guard.register_sampler_checkpoint("b0", b0_res.path)
+                progress("evaluation_started", step=0)
+                print(f"[eval-b0] Evaluating base b0 ({b0_path}) on {len(eval_items)} held-out problems...", flush=True)
+                summary["b0_eval"] = _evaluate_checkpoint(
+                    label="b0",
+                    checkpoint_path=b0_path,
+                    eval_items=eval_items,
+                    guard=guard,
+                    service=service,
+                    tok=tok,
+                    renderer=renderer,
+                    tinker=tinker,
+                    get_text_content=get_text_content,
+                    grader=grader,
+                    harness_mode=hmode,
+                    max_turns=args.max_turns,
+                    max_tokens=args.max_tokens,
+                    max_completion_cap=args.max_completion_cap,
+                    max_wall_clock_s=args.max_wall_clock_s,
+                    temperature=0.0,
+                    out_jsonl=out_dir / "eval_b0.jsonl",
+                    progress_fn=progress,
+                )
+                progress(
+                    "evaluation_finished",
+                    step=0,
+                    metrics={
+                        "eval/solve_rate": summary["b0_eval"]["solve_rate"],
+                        "eval/proved_rate": summary["b0_eval"]["proved_rate"],
+                        "eval/disproved_rate": summary["b0_eval"]["disproved_rate"],
+                    },
+                )
+                print(f"[eval-b0] SUMMARY: {json.dumps(summary['b0_eval'])}", flush=True)
+                _write_json_atomic(summary_path, summary)
+
+            active_sampler_path: str | None = None
+
+            # SFT Training Loop ($0 Fireworks Free Serverless Training!)
+            if datums:
+                rng = random.Random(args.seed)
+                steps_per_epoch = math.ceil(len(datums) / args.batch_size)
+                total_steps = steps_per_epoch * args.epochs
+                warmup_steps = max(2, int(0.08 * total_steps))
+                progress("training_started", total_steps=total_steps)
+                print(
+                    f"[train] Starting $0 SFT: {len(datums)} datums x {args.epochs} epochs = {total_steps} steps "
+                    f"(batch={args.batch_size}, base_lr={args.lr}, warmup={warmup_steps})",
+                    flush=True,
+                )
+                global_step = 0
+                for ep in range(1, args.epochs + 1):
+                    epoch_order = list(datums)
+                    rng.shuffle(epoch_order)
+                    for b_start in range(0, len(epoch_order), args.batch_size):
+                        batch = epoch_order[b_start : b_start + args.batch_size]
+                        lr_now = _cosine_lr(global_step, total_steps, args.lr, warmup_steps)
+                        progress("step_started", step=global_step + 1, total_steps=total_steps)
+                        t_st = time.monotonic()
+                        fb_fut = tc.forward_backward(batch, "cross_entropy")
+                        opt_fut = tc.optim_step(
+                            tinker.AdamParams(learning_rate=lr_now),
+                            emit_grad_norm_metrics=True,
+                        )
+                        fb_res = future_result_once(fb_fut, 240.0)
+                        opt_res = future_result_once(opt_fut, 240.0)
+                        dt_st = time.monotonic() - t_st
+                        global_step += 1
+
+                        fb_m = dict(getattr(fb_res, "metrics", None) or {})
+                        opt_m = dict(getattr(opt_res, "metrics", None) or {})
+                        loss_val = fb_m.get("loss:sum")
+                        gn_val = opt_m.get("grad_norm", opt_m.get("grad_norm:last"))
+                        rec = {
+                            "step": global_step,
+                            "total_steps": total_steps,
+                            "epoch": ep,
+                            "lr": lr_now,
+                            "loss": loss_val,
+                            "grad_norm": gn_val,
+                            "total_tokens": fb_m.get("total_tokens:sum"),
+                            "step_s": round(dt_st, 2),
+                        }
+                        _append_jsonl(step_metrics_path, rec)
+                        progress(
+                            "step_finished",
+                            step=global_step,
+                            total_steps=total_steps,
+                            loss=loss_val,
+                            grad_norm=gn_val,
+                            lr=lr_now,
+                        )
+                        summary["steps_completed"] = global_step
+                        summary["final_loss"] = loss_val
+                        summary["final_grad_norm"] = gn_val
+                        if global_step == 1 or global_step % 5 == 0 or global_step == total_steps:
+                            print(
+                                f"  [step {global_step:03d}/{total_steps:03d} ep={ep}] "
+                                f"loss={_fmt_num(loss_val)} grad_norm={_fmt_num(gn_val)} lr={lr_now:.2e} ({dt_st:.1f}s)",
+                                flush=True,
+                            )
+
+                # Save DCP (for future continuation!) + Sampler checkpoint (`s1`) for immediate $0 eval!
+                progress("checkpoint_saving", step=global_step)
+                d_res = future_result_once(tc.save_state("d1"), 240.0)
+                summary["dcp_checkpoint"] = guard.register_dcp_checkpoint("d1", d_res.path)
+                progress("checkpoint_saved", step=global_step, ref=summary["dcp_checkpoint"])
+                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 240.0)
+                s1_path = guard.register_sampler_checkpoint("s1", s_res.path)
+                summary["sampler_checkpoint"] = s1_path
+                active_sampler_path = s1_path
+                print(f"[cloud] Saved DCP={summary['dcp_checkpoint']} | Sampler={s1_path}", flush=True)
+                _write_json_atomic(summary_path, summary)
+
+                # Evaluate trained checkpoint IN THE SAME $0 SESSION!
+                progress("evaluation_started", step=global_step)
+                print(f"[eval-s1] Evaluating trained {args.run_name} ({s1_path}) on {len(eval_items)} held-out problems...", flush=True)
+                summary["sft_eval"] = _evaluate_checkpoint(
+                    label=args.run_name,
+                    checkpoint_path=s1_path,
+                    eval_items=eval_items,
+                    guard=guard,
+                    service=service,
+                    tok=tok,
+                    renderer=renderer,
+                    tinker=tinker,
+                    get_text_content=get_text_content,
+                    grader=grader,
+                    harness_mode=hmode,
+                    max_turns=args.max_turns,
+                    max_tokens=args.max_tokens,
+                    max_completion_cap=args.max_completion_cap,
+                    max_wall_clock_s=args.max_wall_clock_s,
+                    temperature=0.0,
+                    out_jsonl=out_dir / f"eval_{args.run_name}.jsonl",
+                    progress_fn=progress,
+                )
+                progress(
+                    "evaluation_finished",
+                    step=global_step,
+                    label="tuned",
+                    metrics={
+                        "eval/solve_rate": summary["sft_eval"]["solve_rate"],
+                        "eval/proved_rate": summary["sft_eval"]["proved_rate"],
+                        "eval/disproved_rate": summary["sft_eval"]["disproved_rate"],
+                    },
+                )
+                print(f"[eval-s1] SUMMARY: {json.dumps(summary['sft_eval'])}", flush=True)
+                if summary["b0_eval"] is not None:
+                    summary["paired_delta"] = _paired_delta(summary["b0_eval"], summary["sft_eval"])
+                    print(f"[paired] b0 vs {args.run_name}: {json.dumps(summary['paired_delta'])}", flush=True)
+                _write_json_atomic(summary_path, summary)
+            elif args.resume_dcp:
+                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 240.0)
+                active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
+                summary["sampler_checkpoint"] = active_sampler_path
+
+            # Optional Expert-Iteration Rollout Harvesting on a DISJOINT training pool at $0!
+            if rollout_items and active_sampler_path is not None:
+                print(
+                    f"[rollout] Harvesting trajectories from {active_sampler_path} on {len(rollout_items)} disjoint train problems "
+                    f"(temp={args.rollout_temp})...",
+                    flush=True,
+                )
+                summary["rollout_harvest"] = _evaluate_checkpoint(
+                    label=f"{args.run_name}-rollout",
+                    checkpoint_path=active_sampler_path,
+                    eval_items=rollout_items,
+                    guard=guard,
+                    service=service,
+                    tok=tok,
+                    renderer=renderer,
+                    tinker=tinker,
+                    get_text_content=get_text_content,
+                    grader=grader,
+                    harness_mode=hmode,
+                    max_turns=args.max_turns,
+                    max_tokens=args.max_tokens,
+                    max_completion_cap=args.max_completion_cap,
+                    max_wall_clock_s=args.max_wall_clock_s,
+                    temperature=args.rollout_temp,
+                    out_jsonl=out_dir / f"rollout_{args.run_name}.jsonl",
+                    recovery_jsonl=out_dir / f"harvested_solved_{args.run_name}.jsonl",
+                )
+                print(f"[rollout] SUMMARY: {json.dumps(summary['rollout_harvest'])}", flush=True)
+                _write_json_atomic(summary_path, summary)
+
+            # Optional promotion to named Fireworks model (zero deployment!)
+            if args.promote_model_id and active_sampler_path is not None:
+                progress("promoting", model=args.promote_model_id)
+                s1_qual = guard.qualified_sampler_name("s1")
+                expected_cname = f"{run_id}-{s1_qual}"
+                poll_end = time.monotonic() + 90.0
+                chosen_name: str | None = None
+                while time.monotonic() < poll_end:
+                    rows = fw.list_session_checkpoints(session_name) or []
+                    for r in rows:
+                        if r.get("promotable") is True and r.get("checkpointName") == expected_cname:
+                            chosen_name = r.get("name")
+                            break
+                    if chosen_name:
+                        break
+                    time.sleep(3.0)
+                if chosen_name:
+                    prom = fw.promote_session_checkpoint(
+                        name=chosen_name,
+                        output_model_id=args.promote_model_id,
+                        base_model=cfg.base_model,
+                    )
+                    summary["promoted_model"] = prom.get("name") if isinstance(prom, dict) else str(prom)
+                    progress("promoted", model=summary["promoted_model"])
+                    print(f"[cloud] Promoted checkpoint -> {summary['promoted_model']}", flush=True)
+
+            final_acc = (summary["sft_eval"] or summary["b0_eval"] or {}).get("solve_rate")
+            progress(
+                "run_finished",
+                duration_s=round(time.monotonic() - t_run_start, 2),
+                steps=summary["steps_completed"],
+                final_loss=summary["final_loss"],
+                model=summary["promoted_model"],
+                sampler_checkpoint=summary["sampler_checkpoint"],
+                accuracy=final_acc,
+                session=session_name,
+                cost=None,
+            )
+
+        except Exception as exc:
+            summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+            progress_stop(progress, exc)
+            print(f"[error] {summary['error']}", file=sys.stderr, flush=True)
+        finally:
+            if service is not None:
+                try:
+                    close_service_synchronously(service)
+                except Exception as exc:
+                    print(f"[cleanup] service close warning: {redact_secrets(str(exc))}", file=sys.stderr, flush=True)
+            if session_name is not None and fw is not None:
+                try:
+                    fw.delete_training_session(session_name)
+                    summary["session_deleted"] = True
+                    print(f"[cleanup] Deleted free training session: {session_name}", flush=True)
+                except Exception as exc:
+                    print(f"[cleanup] session delete error: {redact_secrets(str(exc))}", file=sys.stderr, flush=True)
+            if fw is not None:
+                try:
+                    close_rest_client_synchronously(fw)
+                except Exception as exc:
+                    print(f"[cleanup] fw close warning: {redact_secrets(str(exc))}", file=sys.stderr, flush=True)
+            _write_json_atomic(summary_path, summary)
+            print(json.dumps(summary, indent=2), flush=True)
+
+    return 0 if summary["error"] is None else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -210,9 +210,15 @@ class OrchestrationHarness:
             sys_prompt = self._shared_system_prompt
         else:
             sys_prompt = SYSTEM_PROMPT_PERSISTENT if self.mode == HarnessMode.PERSISTENT else SYSTEM_PROMPT_ORDINARY
+        prelude_note = (
+            f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{spec.prelude_code.strip()}\n```\n"
+            if spec.prelude_code.strip()
+            else ""
+        )
         user_body = (
             f"Problem ID: {spec.problem_id}\n"
-            f"Allowed trusted imports (already imported by `Spec`): {', '.join(spec.imports)}\n\n"
+            f"Allowed trusted imports (already imported by `Spec`): {', '.join(spec.imports)}\n"
+            f"{prelude_note}\n"
             f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{spec.target_statement}\n```\n\n"
             "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
             "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"

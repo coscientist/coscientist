@@ -1,1 +1,12 @@
 .env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+lean/.lake/
+*.olean
+*.ilean
+*.trace
+runs/
+fireworks-training-runs/
+.DS_Store

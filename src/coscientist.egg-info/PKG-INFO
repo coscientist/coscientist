@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: coscientist
+Version: 0.1.0
+Summary: Relentless, unsycophantic, cloud-based formal mathematical analysis prover on Inkling 2 Small (Lean 4)
+Requires-Python: <3.13,>=3.12
+Requires-Dist: fireworks-ai[training]>=1.2.47
+Requires-Dist: fireworks-training-cookbook
+Requires-Dist: httpx>=0.29.0
+Requires-Dist: pydantic>=2.12.0
+Requires-Dist: pyyaml>=6.0.0
+Provides-Extra: dev
+Requires-Dist: pytest>=9.0.0; extra == "dev"

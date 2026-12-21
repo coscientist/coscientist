@@ -1,0 +1,8 @@
+fireworks-ai[training]>=1.2.47
+fireworks-training-cookbook
+httpx>=0.29.0
+pydantic>=2.12.0
+pyyaml>=6.0.0
+
+[dev]
+pytest>=9.0.0

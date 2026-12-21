@@ -16,6 +16,7 @@ from coscientist.fireworks_guard import (
     is_sdk_future_done,
     sampler_has_pending_work,
     unwrap_sdk_futures,
+    verify_sampler_session_route,
     wait_sdk_future_settled,
 )
 from coscientist.harness import ModelTurnOutput
@@ -60,6 +61,7 @@ class GuardedFreeSessionSolver:
         self.max_completion_cap = max_completion_cap
         self._sampler: Any = None
         self._closed_samplers: list[Any] = []
+        self._late_close_errors: list[str] = []
         self._closed: bool = False
         self._lock = threading.RLock()
         self._idle_cond = threading.Condition(self._lock)
@@ -67,23 +69,120 @@ class GuardedFreeSessionSolver:
         self._active_workers: set[concurrent.futures.Future[Any]] = set()
         self._active_sdk_futures: dict[int, Any] = {}
 
-    def _ensure_sampler(self) -> Any:
+    def _ensure_sampler(self, *, deadline_s: float | None = None) -> Any:
         with self._lock:
             if self._closed:
                 raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver is closed.")
             if self._sampler is not None:
+                verify_sampler_session_route(
+                    self._sampler,
+                    session_name=self.guard.training_session_name,
+                    model_path=self.checkpoint_path,
+                )
                 return self._sampler
-        # Run admission check outside lock; bind under lock.
+
+        # Run admission check AND sampler creation OUTSIDE `_lock` so `close()` never blocks (Astra Pass 7 H4)!
+        if deadline_s is not None and time.monotonic() >= deadline_s:
+            raise TimeoutError("Wall-clock deadline already expired before sampler initialization.")
         self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+        if deadline_s is not None and time.monotonic() >= deadline_s:
+            raise TimeoutError("Wall-clock deadline expired during admission check before creating sampler.")
+
+        def _create() -> Any:
+            with self._lock:
+                if self._closed:
+                    raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed before create_sampling_client.")
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                raise TimeoutError("Wall-clock deadline expired before create_sampling_client.")
+            return self.service.create_sampling_client(
+                model_path=self.checkpoint_path,
+                tokenizer=self.tokenizer,
+            )
+
+        timeout_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
+        if timeout_s <= 0:
+            raise TimeoutError("Wall-clock deadline expired before create_sampling_client.")
+
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        f = ex.submit(_create)
+        with self._lock:
+            self._active_workers.add(f)
+
+        def _on_create_done(done_f: concurrent.futures.Future[Any]) -> None:
+            # Keep `done_f` in `_active_workers` until any orphaned late sampler is ALSO synchronously closed!
+            try:
+                if not done_f.cancelled():
+                    try:
+                        created_late = done_f.result()
+                    except Exception:
+                        created_late = None
+                    if created_late is not None:
+                        with self._lock:
+                            should_close = self._closed and created_late is not self._sampler
+                            if should_close and created_late not in self._closed_samplers:
+                                self._closed_samplers.append(created_late)
+                        if should_close:
+                            try:
+                                close_sampler_synchronously(created_late, join_timeout_s=5.0)
+                            except Exception as exc:
+                                with self._lock:
+                                    self._late_close_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                with self._lock:
+                    self._active_workers.discard(done_f)
+                    self._idle_cond.notify_all()
+
+        f.add_done_callback(_on_create_done)
+        try:
+            created = f.result(timeout=timeout_s)
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(f"create_sampling_client exceeded deadline ({timeout_s:.3f}s).") from exc
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+        # Verify actual SDK route bound to active free session (NEVER standalone trainingSamplers — Astra Pass 7 C2)!
+        try:
+            verify_sampler_session_route(
+                created,
+                session_name=self.guard.training_session_name,
+                model_path=self.checkpoint_path,
+            )
+        except Exception:
+            with self._lock:
+                if created not in self._closed_samplers:
+                    self._closed_samplers.append(created)
+            try:
+                close_sampler_synchronously(created, join_timeout_s=5.0)
+            except Exception as exc:
+                with self._lock:
+                    self._late_close_errors.append(f"{type(exc).__name__}: {exc}")
+            raise
+
+        to_close_outside_lock: Any = None
+        closed_during_init = False
         with self._lock:
             if self._closed:
-                raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver is closed.")
-            if self._sampler is None:
-                self._sampler = self.service.create_sampling_client(
-                    model_path=self.checkpoint_path,
-                    tokenizer=self.tokenizer,
-                )
-            return self._sampler
+                closed_during_init = True
+                if created not in self._closed_samplers:
+                    self._closed_samplers.append(created)
+                to_close_outside_lock = created
+            elif self._sampler is None:
+                self._sampler = created
+            elif created is not self._sampler:
+                if created not in self._closed_samplers:
+                    self._closed_samplers.append(created)
+                to_close_outside_lock = created
+            chosen = self._sampler
+
+        if to_close_outside_lock is not None:
+            try:
+                close_sampler_synchronously(to_close_outside_lock, join_timeout_s=5.0)
+            except Exception as exc:
+                with self._lock:
+                    self._late_close_errors.append(f"{type(exc).__name__}: {exc}")
+        if closed_during_init:
+            raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed during sampler initialization.")
+        return chosen
 
     def count_prompt_tokens(self, messages: list[dict[str, str]]) -> int:
         prompt = self.renderer.build_generation_prompt(messages)
@@ -147,7 +246,7 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline already expired before sampling.")
 
-            sampler = self._ensure_sampler()
+            sampler = self._ensure_sampler(deadline_s=deadline_s)
 
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired after sampler initialization.")
@@ -190,6 +289,11 @@ class GuardedFreeSessionSolver:
 
                     # Fresh admission check OUTSIDE `_lock` so close() is never blocked by slow probes (Astra Pass 6 H4)!
                     self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+                    verify_sampler_session_route(
+                        sampler,
+                        session_name=self.guard.training_session_name,
+                        model_path=self.checkpoint_path,
+                    )
 
                     # Re-check closed state AND deadline right before calling sampler.sample()!
                     with self._lock:
@@ -331,5 +435,10 @@ class GuardedFreeSessionSolver:
 
         if close_err is not None:
             raise close_err
-        if sampler is not None and sampler_has_pending_work(sampler):
+        with self._lock:
+            late_errs = list(self._late_close_errors)
+            all_samplers = [s for s in ([sampler] + list(self._closed_samplers)) if s is not None]
+        if late_errs:
+            raise RuntimeError(f"Orphaned sampling client close failed: {'; '.join(late_errs)}")
+        if any(sampler_has_pending_work(s) for s in all_samplers):
             raise RuntimeError("Sampling client still reports pending work after synchronous close(drain_timeout_s=0).")

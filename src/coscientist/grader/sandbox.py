@@ -360,3 +360,61 @@ def run_sandboxed_checker(
         repo_root=repo_root,
         require_os_sandbox=require_os_sandbox,
     )
+
+
+def run_sandboxed_spec_audit(
+    *,
+    checker_bin: Path,
+    lean_bin: Path,
+    spec_module: str,
+    spec_olean: Path,
+    expected_const: str,
+    trusted_lean_path: str,
+    spec_dir: Path,
+    repo_root: Path,
+    elan_dir: Path,
+    timeout_s: float = 60.0,
+    require_os_sandbox: bool = True,
+) -> SandboxResult:
+    """
+    Run `coscientist-checker --spec-only` inside a read-only OS sandbox to kernel-replay
+    and axiom-audit `Spec.olean` during `prepare_locked_spec` preflight (closes Astra Pass 7 H5).
+    """
+    cmd = [
+        str(checker_bin),
+        "--spec-only",
+        "--spec-module",
+        spec_module,
+        "--spec-olean",
+        str(spec_olean),
+        "--expected-const",
+        expected_const,
+    ]
+    clean_env = {
+        "PATH": f"{lean_bin.parent}:/usr/bin:/bin",
+        "LEAN_PATH": trusted_lean_path,
+        "TMPDIR": str(spec_dir),
+        "HOME": str(spec_dir),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    lean_project_lake = (repo_root / "lean" / ".lake").resolve()
+    lean_toolchain_root = lean_bin.resolve().parent.parent
+    read_allow = [
+        elan_dir.resolve(),
+        lean_toolchain_root,
+        lean_project_lake,
+        spec_dir.resolve(),
+    ]
+    return _run_isolated_process(
+        cmd=cmd,
+        cwd=spec_dir,
+        env=clean_env,
+        timeout_s=timeout_s,
+        cpu_limit_s=max(10, int(timeout_s) + 15),
+        max_fsize_bytes=64 * 1024 * 1024,
+        writable_dir=None,
+        read_allow_paths=read_allow,
+        repo_root=repo_root,
+        require_os_sandbox=require_os_sandbox,
+    )

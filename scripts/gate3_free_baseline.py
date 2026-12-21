@@ -263,6 +263,7 @@ def execute_gate3_baseline(
     service: Any = None
     solver: GuardedFreeSessionSolver | None = None
     guard: FreeSessionGuard | None = None
+    session_id: str | None = None
     session_name: str | None = None
     marker: str | None = None
     reservation_attempted = False
@@ -525,29 +526,42 @@ def execute_gate3_baseline(
                 pass
 
         late_service_close_failed = False
+        late_services_closed: set[int] = set()
         for lbl, inf_fut in in_flight_remote:
-            if not inf_fut.done():
-                rem_td = max(0.01, teardown_deadline - time.monotonic())
+            rem_td = max(0.01, teardown_deadline - time.monotonic())
+            try:
+                inf_res = inf_fut.result(timeout=0.0 if inf_fut.done() else rem_td)
+            except concurrent.futures.TimeoutError:
+                unsafe_to_delete = True
+                summary["pending_work_before_delete"] = True
+                cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
+                continue
+            except Exception:
+                continue
+
+            if (
+                lbl == "open_reserved_training_session"
+                and inf_res is not None
+                and inf_res is not service
+                and id(inf_res) not in late_services_closed
+            ):
+                late_services_closed.add(id(inf_res))
+                close_late_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
                 try:
-                    inf_res = inf_fut.result(timeout=rem_td)
-                    if lbl == "open_reserved_training_session" and inf_res is not None and inf_res is not service:
-                        try:
-                            _run_with_deadline(
-                                lambda s=inf_res: s.close(),
-                                max(0.05, teardown_deadline - time.monotonic()),
-                                "close_late_service",
-                            )
-                        except Exception as exc:
-                            late_service_close_failed = True
-                            cleanup_errors.append(
-                                f"late_service.close: {type(exc).__name__}: {redact_secrets(str(exc))}"
-                            )
-                except concurrent.futures.TimeoutError:
-                    unsafe_to_delete = True
-                    summary["pending_work_before_delete"] = True
-                    cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
-                except Exception:
-                    pass
+                    _run_with_deadline(
+                        lambda s=inf_res: s.close(),
+                        max(0.05, teardown_deadline - time.monotonic()),
+                        "close_late_service",
+                        future_sink=close_late_sink,
+                    )
+                except Exception as exc:
+                    late_service_close_failed = True
+                    if isinstance(exc, TimeoutError) or (close_late_sink and not close_late_sink[0][1].done()):
+                        unsafe_to_delete = True
+                        summary["pending_work_before_delete"] = True
+                    cleanup_errors.append(
+                        f"late_service.close: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                    )
 
         for lbl, sf in active_sdk_futures:
             rem_td = max(0.0, teardown_deadline - time.monotonic())
@@ -556,91 +570,52 @@ def execute_gate3_baseline(
                 summary["pending_work_before_delete"] = True
                 cleanup_errors.append(f"SDK future '{lbl}' did not settle before cleanup timeout.")
 
-        # LIVE reservation identity re-check RIGHT BEFORE deletion (closes Astra CRITICAL C1 Pass 6)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra CRITICAL C1 Pass 6 & Pass 7)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        if service is not None and session_name is not None and live_service_sname != session_name:
+        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
+        if service is not None and session_name is not None and (
+            live_service_sname != session_name
+            or (live_service_sid is not None and session_id is not None and live_service_sid != session_id)
+        ):
             service_session_verified = False
             summary["session_identity_drift"] = True
             drift_msg = (
                 f"Session identity drifted before teardown: reserved {session_name!r}, "
-                f"service currently reports {live_service_sname!r}; refusing to delete foreign session."
+                f"service currently reports name={live_service_sname!r}, id={live_service_sid!r}."
             )
             cleanup_errors.append(drift_msg)
             if summary["error"] is None:
                 summary["error"] = f"BillingGuardError: {drift_msg}"
 
-        if service is not None and service_session_verified:
-            # Always bind REST fallback strictly to our own reserved `session_name`!
-            target_sname = session_name
-            if unsafe_to_delete:
-                summary["session_deleted"] = False
-                cleanup_errors.append(
-                    "Refusing to delete training session while solver shutdown or remote training operations remain active."
-                )
-            else:
-                svc_del_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
-                try:
-                    _run_with_deadline(
-                        lambda: service.delete_training_session(),
-                        cleanup_timeout_s,
-                        "delete_training_session",
-                        future_sink=svc_del_sink,
-                    )
-                    summary["session_deleted"] = True
-                except Exception as svc_exc:
-                    svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
-                    if svc_del_sink and not svc_del_sink[0][1].done():
-                        summary["pending_work_before_delete"] = True
-                        summary["session_deleted"] = False
-                        cleanup_errors.append(
-                            f"delete_training_session timed out with active worker ({svc_err}); skipping concurrent REST fallback."
-                        )
-                    else:
-                        del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
-                        if target_sname and callable(del_rest):
-                            try:
-                                _run_with_deadline(
-                                    lambda: del_rest(target_sname),
-                                    cleanup_timeout_s,
-                                    "delete_training_session_rest_fallback",
-                                )
-                                summary["session_deleted"] = True
-                                summary["session_delete_fallback_used"] = True
-                            except Exception as rest_exc:
-                                summary["session_deleted"] = False
-                                cleanup_errors.append(
-                                    f"delete_training_session: service={svc_err}; rest_fallback={type(rest_exc).__name__}: {redact_secrets(str(rest_exc))}"
-                                )
-                        else:
-                            summary["session_deleted"] = False
-                            cleanup_errors.append(f"delete_training_session: {svc_err}")
-
+        if service is not None:
+            close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
             try:
-                _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service")
+                _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service", future_sink=close_svc_sink)
                 summary["service_closed"] = not late_service_close_failed
             except Exception as exc:
+                if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
+                    unsafe_to_delete = True
+                    summary["pending_work_before_delete"] = True
                 summary["service_closed"] = False
                 cleanup_errors.append(f"service.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
         else:
-            if service is not None:
-                try:
-                    _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service")
-                    summary["service_closed"] = not late_service_close_failed
-                except Exception as exc:
-                    summary["service_closed"] = False
-                    cleanup_errors.append(f"service.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
-            else:
-                summary["service_closed"] = not late_service_close_failed
+            summary["service_closed"] = not late_service_close_failed
 
-            if not reservation_attempted:
-                summary["session_deleted"] = True
-            elif unsafe_to_delete or not reserve_settled:
-                summary["session_deleted"] = False
-                cleanup_errors.append("Refusing to delete reserved session while remote operations remain active.")
-            elif session_name and fw is not None:
+        # IMMUTABLE DELETION TARGETING (closes Astra Pass 7 CRITICAL C1!):
+        # Always delete the immutable `session_name` directly via `fw.delete_training_session(session_name)`,
+        # NEVER via `service.delete_training_session()` which re-reads mutable holder state at dispatch time!
+        if not reservation_attempted:
+            summary["session_deleted"] = True
+        elif unsafe_to_delete or not reserve_settled:
+            summary["session_deleted"] = False
+            cleanup_errors.append(
+                "Refusing to delete training session while solver shutdown or remote training operations remain active."
+            )
+        elif session_name and fw is not None:
+            del_rest = getattr(fw, "delete_training_session", None)
+            can_delete_reserved = service_session_verified
+            if not can_delete_reserved:
                 get_sess = getattr(fw, "get_training_session", None)
-                del_rest = getattr(fw, "delete_training_session", None)
-                can_delete = False
                 if callable(get_sess):
                     try:
                         existing = _run_with_deadline(
@@ -651,19 +626,30 @@ def execute_gate3_baseline(
                         if existing is None:
                             summary["session_deleted"] = True
                         elif isinstance(existing, dict) and (existing.get("displayName") or existing.get("display_name")) == marker:
-                            can_delete = True
+                            can_delete_reserved = True
                         else:
                             cleanup_errors.append("Refusing to delete unconfirmed session whose displayName does not match marker.")
                     except Exception as exc:
                         cleanup_errors.append(f"ownership_check: {type(exc).__name__}: {redact_secrets(str(exc))}")
                 else:
                     cleanup_errors.append("Cannot verify session ownership without get_training_session.")
-                if can_delete and callable(del_rest):
-                    try:
-                        _run_with_deadline(lambda: del_rest(session_name), cleanup_timeout_s, "delete_reserved_session")
-                        summary["session_deleted"] = True
-                    except Exception as exc:
-                        cleanup_errors.append(f"delete_reserved_session: {type(exc).__name__}: {redact_secrets(str(exc))}")
+            if can_delete_reserved and callable(del_rest):
+                rest_del_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+                try:
+                    _run_with_deadline(
+                        lambda: del_rest(session_name),
+                        cleanup_timeout_s,
+                        "delete_reserved_session_immutable",
+                        future_sink=rest_del_sink,
+                    )
+                    summary["session_deleted"] = True
+                except Exception as exc:
+                    if rest_del_sink and not rest_del_sink[0][1].done():
+                        summary["pending_work_before_delete"] = True
+                    summary["session_deleted"] = False
+                    cleanup_errors.append(
+                        f"delete_reserved_session: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                    )
 
         if fw is not None:
             close_fw = getattr(fw, "close", None)

@@ -345,3 +345,99 @@ def test_pass6_h4_delayed_stop_sequences_blocks_post_deadline_sampling() -> None
         solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 0.04)
     assert samples["n"] == 0
     solver.close()
+
+
+def test_pass7_c2_h4_standalone_route_rejected_and_slow_sampler_init_bounded() -> None:
+    """Astra Pass 7 C2 & H4: standalone `trainingSamplers` route rejected; slow `create_sampling_client` bounded by deadline and non-blocking to close()!"""
+    import threading
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    sname = "accounts/sunghyuncho/trainingSessions/ts-route"
+
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name=sname,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    # (a) C2: Sampler whose deployment_sampler.model points to standalone `/trainingSamplers/` MUST be rejected!
+    samples = {"n": 0}
+    closed_standalone = {"flag": False}
+
+    class _StandaloneSampler:
+        def __init__(self):
+            self.deployment_sampler = SimpleNamespace(
+                model=f"accounts/sunghyuncho/trainingSamplers/checkpoints/{b0}"
+            )
+
+        def sample(self, **kw):
+            samples["n"] += 1
+            raise AssertionError("Standalone sampler must never sample!")
+
+        def close(self):
+            closed_standalone["flag"] = True
+
+    class _StandaloneSvc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _StandaloneSampler()
+
+    class _SimpleRenderer:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    solver_sa = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_StandaloneSvc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_SimpleRenderer(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    with pytest.raises(BillingGuardError, match="standalone route"):
+        solver_sa.generate([{"role": "user", "content": "hi"}], remaining_tokens=16)
+    assert samples["n"] == 0
+    assert closed_standalone["flag"] is True
+    solver_sa.close()
+
+    # (b) H4: Slow `create_sampling_client` exceeds deadline -> TimeoutError promptly (and closes late sampler)!
+    release_init = threading.Event()
+    late_closed = {"flag": False}
+
+    class _LateSampler:
+        def close(self):
+            late_closed["flag"] = True
+
+    class _SlowInitSvc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            release_init.wait(timeout=2.0)
+            return _LateSampler()
+
+    solver_slow = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_SlowInitSvc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_SimpleRenderer(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match="create_sampling_client"):
+        solver_slow.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=t0 + 0.05)
+    assert time.monotonic() - t0 < 0.25
+    release_init.set()
+    solver_slow.close(timeout_s=2.0)
+    assert late_closed["flag"] is True

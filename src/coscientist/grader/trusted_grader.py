@@ -15,20 +15,34 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from coscientist.grader.models import ClaimMode, GradeOutcome, GradeResult, ProblemSpec
-from coscientist.grader.sandbox import SandboxUnavailableError, run_sandboxed_checker, run_sandboxed_lean_compile
+from coscientist.grader.sandbox import (
+    SandboxUnavailableError,
+    run_sandboxed_checker,
+    run_sandboxed_lean_compile,
+    run_sandboxed_spec_audit,
+)
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v3_replay_spec_and_candidate"
+_POLICY_VERSION = "v4_spec_audit_and_replay"
 _SOURCE_SORRY_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_.'])(?:_root_\.)?(?:sorry|admit)"
     r"|(?<![A-Za-z0-9_'])(?:sorryAx|ofReduceBool|trustCompiler)"
     r")(?![A-Za-z0-9_'])"
 )
+# Raw unmasked check (completely immune to ANY string/interpolation lexical edge case — Astra Pass 7 H2!):
+# No legitimate Lean mathematical proof or Spec ever needs `warn.sorry`, `debug.skipKernelTC`, `sorryAx`,
+# `Lean.ofReduceBool`, or `Lean.trustCompiler` anywhere in source text.
+_RAW_FORBIDDEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])(?:warn\.sorry|debug\.skipKernelTC|sorryAx|ofReduceBool|trustCompiler)(?![A-Za-z0-9_'])"
+)
 _WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+(?:warn\.sorry|debug\.skipKernelTC)\b")
 _SPEC_META_CMD_RE = re.compile(
-    r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC|axiom|unsafe|partial)(?![A-Za-z0-9_'])"
+    r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC|axiom|unsafe|partial|native_decide)(?![A-Za-z0-9_'])"
+)
+_RESERVED_SPEC_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement)(?![A-Za-z0-9_'])"
 )
 
 
@@ -80,18 +94,25 @@ def _has_balanced_expression_delimiters(expr: str) -> bool:
 
 def _check_source_sorry_hygiene(source: str, *, label: str, is_spec: bool = False) -> str | None:
     """
-    Source-level hygiene gate complementing kernel replay (closes Astra H6 & C4 defense-in-depth):
-    Strips comments, strings, AND char literals (so `'"'` cannot confuse the scanner),
-    and rejects `sorry`, `admit`, `sorryAx`, `warn.sorry`, `debug.skipKernelTC`, and
-    metaprogramming commands inside Spec.
+    Two-layer source hygiene gate complementing kernel replay (closes Astra H6, C4 & Pass 7 H2):
+    1. Raw-source check forbids `warn.sorry`, `debug.skipKernelTC`, `sorryAx`, `ofReduceBool`,
+       `trustCompiler` regardless of any string/interpolation syntax (so `warn.sorry` can NEVER
+       be silenced and Lean itself always flags anonymous `sorry`/`admit` examples!).
+    2. Lexical-masked check strips comments/strings/interpolations/raw-strings/guillemets and
+       rejects `sorry`, `admit`, `warn.sorry`, `debug.skipKernelTC`, and Spec meta/axiom commands.
     """
+    if _RAW_FORBIDDEN_RE.search(source):
+        return (
+            f"{label} source hygiene violation: forbidden raw token "
+            "(`warn.sorry`/`debug.skipKernelTC`/`sorryAx`/`ofReduceBool`/`trustCompiler`) detected."
+        )
     cleaned = strip_lean_comments_and_strings(source)
     if _WARN_SORRY_DISABLE_RE.search(cleaned):
         return f"{label} source hygiene violation: modifying `warn.sorry` or `debug.skipKernelTC` is disallowed."
     if _SOURCE_SORRY_RE.search(cleaned):
         return f"{label} source hygiene violation: forbidden `sorry`/`admit`/`sorryAx`/compiler-trust token detected."
     if is_spec and _SPEC_META_CMD_RE.search(cleaned):
-        return f"{label} integrity violation: metaprogramming/command execution (`run_cmd`/`#eval`/`elab`/`debug.skipKernelTC`) is disallowed in Spec."
+        return f"{label} integrity violation: forbidden Spec construct (`run_cmd`/`#eval`/`elab`/`axiom`/`unsafe`/`partial`/`native_decide`) detected."
     return None
 
 
@@ -215,7 +236,7 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v3"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v4"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -296,6 +317,28 @@ class TrustedGrader:
                 sandbox_backend=self._default_sandbox_backend,
                 error="Unreviewed Spec.prelude_code rejected under require_reviewed_prelude=True.",
             )
+
+        # Reject reserved Spec symbol references in prelude/target/witness so WitnessStatement and
+        # TargetStatement are provably elaborated in identical name-resolution scopes (closes Astra Pass 7 H1!).
+        for field_label, field_val in (
+            ("prelude_code", spec.prelude_code),
+            ("target_statement", spec.target_statement),
+            ("witness_statement", spec.witness_statement or ""),
+        ):
+            if field_val and _RESERVED_SPEC_IDENT_RE.search(strip_lean_comments_and_strings(field_val)):
+                return PreparedSpec(
+                    spec_dir=self.spec_cache_dir,
+                    spec_olean=self.spec_cache_dir / "missing.olean",
+                    spec_sha256=spec_sha,
+                    spec_olean_sha256="",
+                    cache_hit=False,
+                    duration_s=time.monotonic() - t0,
+                    sandbox_backend=self._default_sandbox_backend,
+                    error=(
+                        f"Spec integrity violation: {field_label} may not declare or reference reserved "
+                        "Spec symbols (`TargetStatement`, `NegatedTargetStatement`, `WitnessStatement`)."
+                    ),
+                )
 
         if not _has_balanced_expression_delimiters(spec.target_statement):
             return PreparedSpec(
@@ -500,6 +543,104 @@ class TrustedGrader:
                             duration_s=time.monotonic() - t0,
                             sandbox_backend=sb.sandbox_backend,
                             error="Locked Spec.lean emitted `declaration uses 'sorry'` warning.",
+                        )
+
+                    # Kernel-replay and axiom-audit Spec.olean ONCE before caching (closes Astra Pass 7 H5)!
+                    rem_audit_s = lock_deadline - time.monotonic()
+                    if rem_audit_s <= 0:
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=sb.sandbox_backend,
+                            error=f"Spec deadline ({effective_timeout:.3f}s) exhausted before Spec kernel audit.",
+                            timed_out=True,
+                            infrastructure_failure=True,
+                        )
+                    try:
+                        audit_sb = run_sandboxed_spec_audit(
+                            checker_bin=self.checker_bin,
+                            lean_bin=self._lean_bin,
+                            spec_module=spec_module,
+                            spec_olean=tmp_olean,
+                            expected_const=f"{spec_module}.TargetStatement",
+                            trusted_lean_path=self._base_lean_path,
+                            spec_dir=build_dir,
+                            repo_root=self.repo_root,
+                            elan_dir=self._elan_dir,
+                            timeout_s=rem_audit_s,
+                            require_os_sandbox=self.require_os_sandbox,
+                        )
+                    except SandboxUnavailableError as exc:
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend="unavailable",
+                            error=str(exc),
+                            infrastructure_failure=True,
+                        )
+                    if audit_sb.timed_out:
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=audit_sb.sandbox_backend,
+                            error=f"Locked Spec kernel audit timed out after {rem_audit_s:.3f}s.",
+                            timed_out=True,
+                            infrastructure_failure=True,
+                        )
+                    audit_payload: dict | None = None
+                    if audit_sb.stdout.strip():
+                        try:
+                            parsed_audit = json.loads(audit_sb.stdout.strip())
+                            if isinstance(parsed_audit, dict) and isinstance(parsed_audit.get("ok"), bool):
+                                audit_payload = parsed_audit
+                        except json.JSONDecodeError:
+                            audit_payload = None
+                    if (
+                        _is_sandbox_startup_error(audit_sb.returncode, audit_sb.stderr, audit_sb.sandbox_backend)
+                        or audit_payload is None
+                    ):
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=audit_sb.sandbox_backend,
+                            error=(
+                                f"Locked Spec kernel audit infrastructure failure (rc={audit_sb.returncode}): "
+                                f"{(audit_sb.stderr or audit_sb.stdout).strip()[:1000]}"
+                            ),
+                            infrastructure_failure=True,
+                        )
+                    audit_ok = (
+                        audit_sb.returncode == 0
+                        and audit_payload.get("ok") is True
+                        and type(audit_payload.get("spec_replayed_constants")) is int
+                        and audit_payload["spec_replayed_constants"] >= 1
+                    )
+                    if not audit_ok:
+                        return PreparedSpec(
+                            spec_dir=entry_dir,
+                            spec_olean=spec_olean,
+                            spec_sha256=spec_sha,
+                            spec_olean_sha256="",
+                            cache_hit=False,
+                            duration_s=time.monotonic() - t0,
+                            sandbox_backend=audit_sb.sandbox_backend,
+                            error=audit_payload.get("error") or "Locked Spec failed kernel replay / axiom audit.",
                         )
 
                     olean_sha = _sha256_file(tmp_olean)

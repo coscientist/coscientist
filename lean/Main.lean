@@ -1,46 +1,80 @@
 import CoscientistGrader.Verifier
 
-open CoscientistGrader
+open Lean CoscientistGrader
+
+private def parseName (s : String) : Name :=
+  s.splitOn "." |>.foldl Name.mkStr Name.anonymous
 
 private def parseArgs (args : List String) : Except String VerifyConfig := do
-  let rec go (m? so? c? s? e? k? : Option String) :
-      List String →
-        Except String (Option String × Option String × Option String × Option String × Option String × Option String)
-    | [] => pure (m?, so?, c?, s?, e?, k?)
-    | "--spec-module" :: v :: rest => go (some v) so? c? s? e? k? rest
-    | "--spec-olean" :: v :: rest => go m? (some v) c? s? e? k? rest
-    | "--candidate-olean" :: v :: rest => go m? so? (some v) s? e? k? rest
-    | "--submission-const" :: v :: rest => go m? so? c? (some v) e? k? rest
-    | "--expected-const" :: v :: rest => go m? so? c? s? (some v) k? rest
-    | "--claim-kind" :: v :: rest => go m? so? c? s? e? (some v) rest
-    | flag :: _ => throw s!"Unknown or incomplete argument: {flag}"
-  let (m?, so?, c?, s?, e?, k?) ← go none none none none none none args
-  let some m := m? | throw "Missing --spec-module"
-  let some so := so? | throw "Missing --spec-olean"
-  let some c := c? | throw "Missing --candidate-olean"
-  let some s := s? | throw "Missing --submission-const"
-  let some e := e? | throw "Missing --expected-const"
-  let claimKind ←
-    match k?.getD "direct" with
-    | "direct" => pure ClaimKind.direct
-    | "canonical_negation" => pure ClaimKind.canonicalNegation
-    | other => throw s!"Invalid --claim-kind '{other}' (expected 'direct' or 'canonical_negation')"
-  pure {
-    specModule := ← parseLeanName m
-    specOlean := System.FilePath.mk so
-    candidateOlean := System.FilePath.mk c
-    submissionConst := ← parseLeanName s
-    expectedConst := ← parseLeanName e
+  let mut specModule : Option Name := none
+  let mut specOlean : Option System.FilePath := none
+  let mut candidateOlean : Option System.FilePath := none
+  let mut submissionConst : Option Name := none
+  let mut expectedConst : Option Name := none
+  let mut claimKind : ClaimKind := .direct
+  let mut specOnly : Bool := false
+
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--spec-only" :: tl =>
+      specOnly := true
+      rest := tl
+    | "--spec-module" :: v :: tl =>
+      specModule := some (parseName v)
+      rest := tl
+    | "--spec-olean" :: v :: tl =>
+      specOlean := some ⟨v⟩
+      rest := tl
+    | "--candidate-olean" :: v :: tl =>
+      candidateOlean := some ⟨v⟩
+      rest := tl
+    | "--submission-const" :: v :: tl =>
+      submissionConst := some (parseName v)
+      rest := tl
+    | "--expected-const" :: v :: tl =>
+      expectedConst := some (parseName v)
+      rest := tl
+    | "--claim-kind" :: "direct" :: tl =>
+      claimKind := .direct
+      rest := tl
+    | "--claim-kind" :: "canonical_negation" :: tl =>
+      claimKind := .canonicalNegation
+      rest := tl
+    | "--claim-kind" :: bad :: _ =>
+      throw s!"Unknown --claim-kind '{bad}' (expected 'direct' or 'canonical_negation')"
+    | unknown :: _ =>
+      throw s!"Unknown or incomplete argument: {unknown}"
+    | [] =>
+      break
+
+  let some sm := specModule | throw "Missing required --spec-module"
+  let some so := specOlean | throw "Missing required --spec-olean"
+  let some ec := expectedConst | throw "Missing required --expected-const"
+  if specOnly then
+    return {
+      specModule := sm
+      specOlean := so
+      expectedConst := ec
+      claimKind := claimKind
+      specOnly := true
+    }
+  let some co := candidateOlean | throw "Missing required --candidate-olean"
+  let some sc := submissionConst | throw "Missing required --submission-const"
+  return {
+    specModule := sm
+    specOlean := so
+    candidateOlean := co
+    submissionConst := sc
+    expectedConst := ec
     claimKind := claimKind
+    specOnly := false
   }
 
 def main (args : List String) : IO UInt32 := do
   match parseArgs args with
   | .error msg =>
-    let errJson := Lean.Json.mkObj [
-      ("ok", Lean.Json.bool false),
-      ("error", Lean.Json.str msg)
-    ]
+    let errJson := Json.mkObj [("ok", Json.bool false), ("error", Json.str msg)]
     IO.println errJson.compress
     return 2
   | .ok cfg =>

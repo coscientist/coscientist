@@ -34,10 +34,11 @@ inductive ClaimKind where
 structure VerifyConfig where
   specModule : Name
   specOlean : System.FilePath
-  candidateOlean : System.FilePath
-  submissionConst : Name
+  candidateOlean : System.FilePath := ""
+  submissionConst : Name := Name.anonymous
   expectedConst : Name
   claimKind : ClaimKind := .direct
+  specOnly : Bool := false
   deriving Repr
 
 structure VerifyReport where
@@ -232,6 +233,73 @@ private def collectAndValidateConstants
 
   pure (newConstants, nameSet)
 
+private partial def stripMData : Expr → Expr
+  | .mdata _ e => stripMData e
+  | e => e
+
+private partial def exprAlphaEq (a b : Expr) : Bool :=
+  match stripMData a, stripMData b with
+  | .bvar i, .bvar j => i == j
+  | .fvar i, .fvar j => i == j
+  | .mvar i, .mvar j => i == j
+  | .sort u, .sort v => u == v
+  | .const c1 ls1, .const c2 ls2 => c1 == c2 && ls1 == ls2
+  | .app f1 x1, .app f2 x2 => exprAlphaEq f1 f2 && exprAlphaEq x1 x2
+  | .lam _ t1 b1 _, .lam _ t2 b2 _ => exprAlphaEq t1 t2 && exprAlphaEq b1 b2
+  | .forallE _ t1 b1 _, .forallE _ t2 b2 _ => exprAlphaEq t1 t2 && exprAlphaEq b1 b2
+  | .letE _ t1 v1 b1 _, .letE _ t2 v2 b2 _ =>
+    exprAlphaEq t1 t2 && exprAlphaEq v1 v2 && exprAlphaEq b1 b2
+  | .lit l1, .lit l2 => l1 == l2
+  | .proj s1 i1 e1, .proj s2 i2 e2 => s1 == s2 && i1 == i2 && exprAlphaEq e1 e2
+  | _, _ => false
+
+private partial def peelWitnessHyps (tExpr wExpr : Expr) : Except String Unit := do
+  let t := stripMData tExpr
+  let w := stripMData wExpr
+  match t with
+  | .forallE _ hT restT _ =>
+    if restT.hasLooseBVar 0 then
+      throw "Spec integrity violation: WitnessStatement hypothesis aligns with dependent binder in TargetStatement"
+    if exprAlphaEq w hT then
+      return ()
+    match w with
+    | .app (.app (.const ``And []) hW) restW =>
+      if !exprAlphaEq hW hT then
+        throw "Spec integrity violation: WitnessStatement conjunct does not match TargetStatement hypothesis in kernel"
+      peelWitnessHyps (restT.lowerLooseBVars 1 1) restW
+    | _ =>
+      throw "Spec integrity violation: WitnessStatement hypothesis does not match TargetStatement in kernel"
+  | _ =>
+    throw "Spec integrity violation: TargetStatement lacks matching implication hypothesis for WitnessStatement"
+
+private partial def peelWitnessBinders (tExpr wExpr : Expr) (count : Nat) : Except String Unit := do
+  match stripMData wExpr with
+  | .app (.app (.const ``Exists [_]) tyW) lamW =>
+    match stripMData lamW, stripMData tExpr with
+    | .lam _ tyLam bodyW _, .forallE _ tyT bodyT _ =>
+      if !exprAlphaEq tyW tyT || !exprAlphaEq tyLam tyT then
+        throw "Spec integrity violation: WitnessStatement binder type does not match TargetStatement in kernel"
+      peelWitnessBinders bodyT bodyW (count + 1)
+    | _, _ =>
+      throw "Spec integrity violation: WitnessStatement existential binder does not align with TargetStatement universal binder"
+  | _ =>
+    if count == 0 then
+      throw "Spec integrity violation: WitnessStatement must bind at least one existential matching TargetStatement"
+    peelWitnessHyps tExpr wExpr
+
+private def verifyWitnessBindsTarget (specKernelEnv : Kernel.Environment) (specModule : Name) : Except String Unit := do
+  let targetName := Name.str specModule "TargetStatement"
+  let witName := Name.str specModule "WitnessStatement"
+  let some (.defnInfo targetInfo) := specKernelEnv.find? targetName
+    | throw s!"Spec integrity violation: '{targetName}' missing or not a definition"
+  let some (.defnInfo witInfo) := specKernelEnv.find? witName
+    | throw s!"Spec integrity violation: '{witName}' missing or not a definition"
+  if !witInfo.levelParams.isEmpty then
+    throw s!"Locked Spec WitnessStatement '{witName}' must not have universe parameters"
+  if witInfo.type != Expr.sort Level.zero then
+    throw s!"Locked Spec WitnessStatement '{witName}' must have type Prop"
+  peelWitnessBinders targetInfo.value witInfo.value 0
+
 private def mkFail (cfg : VerifyConfig) (msg : String)
     (imports : Array Name := #[]) (replayed : Nat := 0) (specReplayed : Nat := 0) : VerifyReport :=
   {
@@ -337,6 +405,40 @@ def verifyCandidate (cfg : VerifyConfig) : IO VerifyReport := do
         | _ =>
           return ← fail s!"Spec integrity violation: '{negName}' missing or not a definition" #[] 0 specConstants.size
         pure canonicalNot
+
+    -- 5a. Whenever Spec defines `WitnessStatement`, enforce in the kernel that it has the
+    --     EXACT SAME binder types and hypothesis propositions as `TargetStatement` (closes Astra Pass 7 H1)!
+    let witName := Name.str cfg.specModule "WitnessStatement"
+    if specNameSet.contains witName then
+      match verifyWitnessBindsTarget specKernelEnv cfg.specModule with
+      | .ok () => pure ()
+      | .error err => return ← fail err #[] 0 specConstants.size
+
+    -- 5b. If `--spec-only` audit mode was requested (used by `prepare_locked_spec` preflight!),
+    --     also validate `NegatedTargetStatement`, then succeed!
+    if cfg.specOnly then
+      let negName := Name.str cfg.specModule "NegatedTargetStatement"
+      if (cleanBaseKernel.find? `Not).isNone then
+        return ← fail "Core constant `Not` missing from clean trusted base environment" #[] 0 specConstants.size
+      let canonicalNot := Expr.app (Expr.const `Not []) (Expr.const cfg.expectedConst [])
+      match specKernelEnv.find? negName with
+      | some (.defnInfo negInfo) =>
+        if negInfo.value != canonicalNot then
+          return ← fail s!"Spec integrity violation: '{negName}' does not equal canonical `_root_.Not {cfg.expectedConst}`" #[] 0 specConstants.size
+      | _ =>
+        return ← fail s!"Spec integrity violation: '{negName}' missing or not a definition" #[] 0 specConstants.size
+
+      let sortedSpecAxioms := specAudit.axioms.toList.toArray.qsort (fun a b => a.toString < b.toString)
+      return {
+        ok := true
+        submissionConst := cfg.expectedConst
+        expectedConst := cfg.expectedConst
+        axioms := sortedSpecAxioms
+        replayedConstants := 0
+        specReplayedConstants := specConstants.size
+        candidateImports := #[]
+        error := none
+      }
 
     -- 6. Read Candidate.olean purely as raw inert data.
     let (modData, _candRegion) ← Lean.readModuleData cfg.candidateOlean

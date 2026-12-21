@@ -14,7 +14,10 @@ if TYPE_CHECKING:
 _FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
     r"\b(?:notation|infix|infixl|infixr|prefix|postfix|macro|macro_rules|syntax|syntax_cat|"
     r"declare_syntax_cat|elab|elab_rules|run_cmd|scoped|local|attribute|set_option|open|"
-    r"universe|axiom|unsafe|partial|implemented_by)\b"
+    r"universe|axiom|unsafe|partial|implemented_by|native_decide)\b"
+)
+_RESERVED_SPEC_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement)(?![A-Za-z0-9_'])"
 )
 _LEAN_BINDER_IDENT_RE = re.compile(r"^(?:_|[^\W\d_][\w']*)$", re.UNICODE)
 
@@ -122,28 +125,33 @@ def _scan_lean_code_mask(src: str, start: int, stop_on_rbrace: bool = False) -> 
                 i = k
                 continue
 
-        # 5. ANY interpolated string `<ident>!"..."` (`s!`, `m!`, `f!`, or custom interpolator! — Astra Pass 6 H2)
-        if ch == "!" and i + 1 < n and src[i + 1] == '"':
-            _emit_masked_span(i, i + 2)
-            i += 2
-            while i < n:
-                c = src[i]
-                if c == "\\" and i + 1 < n:
-                    _emit_masked_span(i, i + 2)
-                    i += 2
-                elif c == "{":
-                    out.append(" ")
-                    inner_chars, next_i = _scan_lean_code_mask(src, i + 1, stop_on_rbrace=True)
-                    out.extend(inner_chars)
-                    i = next_i
-                elif c == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    out.append("\n" if c == "\n" else " ")
-                    i += 1
-            continue
+        # 5. ANY interpolated string `<ident>!<ws>*"..."` (`s!"..."`, `s! "..."`, `f!"..."`, `m!"..."`)
+        #    MUST be preceded by an identifier char so boolean negation `!"{"` stays a normal string (Astra Pass 7 H2)!
+        if ch == "!" and i > 0 and _is_ident_char(src[i - 1]):
+            j = i + 1
+            while j < n and src[j] in (" ", "\t"):
+                j += 1
+            if j < n and src[j] == '"':
+                _emit_masked_span(i, j + 1)
+                i = j + 1
+                while i < n:
+                    c = src[i]
+                    if c == "\\" and i + 1 < n:
+                        _emit_masked_span(i, i + 2)
+                        i += 2
+                    elif c == "{":
+                        out.append(" ")
+                        inner_chars, next_i = _scan_lean_code_mask(src, i + 1, stop_on_rbrace=True)
+                        out.extend(inner_chars)
+                        i = next_i
+                    elif c == '"':
+                        out.append(" ")
+                        i += 1
+                        break
+                    else:
+                        out.append("\n" if c == "\n" else " ")
+                        i += 1
+                continue
 
         # 6. Single-quoted char literal (`'"'`, `'\''`, `'a'`) not preceded by identifier char
         if ch == "'" and (i == 0 or not _is_ident_char(src[i - 1])):
@@ -292,10 +300,16 @@ class StructuredAnalysisProblem(BaseModel):
     @field_validator("prelude_code")
     @classmethod
     def _reject_notation_override_in_synthetic_prelude(cls, v: str) -> str:
-        if v.strip() and _FORBIDDEN_SYNTH_PRELUDE_RE.search(strip_lean_comments_and_strings(v)):
-            raise ValueError(
-                "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/macro_rules/syntax/elab/options."
-            )
+        if v.strip():
+            cleaned = strip_lean_comments_and_strings(v)
+            if _FORBIDDEN_SYNTH_PRELUDE_RE.search(cleaned):
+                raise ValueError(
+                    "StructuredAnalysisProblem.prelude_code may not declare custom notation/infix/prefix/macro/macro_rules/syntax/elab/options."
+                )
+            if _RESERVED_SPEC_SYMBOL_RE.search(cleaned):
+                raise ValueError(
+                    "StructuredAnalysisProblem.prelude_code may not declare or reference reserved Spec symbols."
+                )
         return v
 
     @field_validator("binders")
@@ -304,6 +318,8 @@ class StructuredAnalysisProblem(BaseModel):
         validated: list[str] = []
         for b in v:
             _parse_explicit_typed_binder(b)
+            if _RESERVED_SPEC_SYMBOL_RE.search(strip_lean_comments_and_strings(b)):
+                raise ValueError(f"StructuredAnalysisProblem binder {b!r} may not reference reserved Spec symbols.")
             validated.append(b.strip())
         return tuple(validated)
 
@@ -315,6 +331,8 @@ class StructuredAnalysisProblem(BaseModel):
             hs = h.strip()
             if not hs or not _has_balanced_delimiters(hs):
                 raise ValueError(f"Malformed hypothesis {h!r}: must be non-empty with balanced delimiters.")
+            if _RESERVED_SPEC_SYMBOL_RE.search(strip_lean_comments_and_strings(hs)):
+                raise ValueError(f"StructuredAnalysisProblem hypothesis {h!r} may not reference reserved Spec symbols.")
             validated.append(hs)
         return tuple(validated)
 
@@ -324,6 +342,8 @@ class StructuredAnalysisProblem(BaseModel):
         cs = v.strip()
         if not cs or not _has_balanced_delimiters(cs):
             raise ValueError(f"Malformed conclusion {v!r}: must be non-empty with balanced delimiters.")
+        if _RESERVED_SPEC_SYMBOL_RE.search(strip_lean_comments_and_strings(cs)):
+            raise ValueError(f"StructuredAnalysisProblem conclusion {v!r} may not reference reserved Spec symbols.")
         return cs
 
     def to_problem_spec(self) -> ProblemSpec:
@@ -384,15 +404,28 @@ def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
         j = end_inner
         while j < n and text[j].isspace():
             j += 1
-        # Optional type ascription `: <Type>` inside the parens (e.g. `((0) : ℝ)`)
+        # Optional type ascription `: <Type>` inside the parens (including parenthesized types like `(0 : (ℝ))` — Astra Pass 7 M4!)
         if j < n and text[j] == ":" and not text.startswith(":=", j):
             k = j + 1
             while k < n and text[k].isspace():
                 k += 1
             ty_start = k
-            while k < n and (text[k].isalnum() or text[k] in "_.ℝℚℤℕℂ"):
-                k += 1
-            if k == ty_start:
+            ty_paren_depth = 0
+            while k < n:
+                ch_t = text[k]
+                if ch_t == "(":
+                    ty_paren_depth += 1
+                    k += 1
+                elif ch_t == ")":
+                    if ty_paren_depth == 0:
+                        break
+                    ty_paren_depth -= 1
+                    k += 1
+                elif ch_t.isalnum() or ch_t in "_.ℝℚℤℕℂ" or ch_t.isspace():
+                    k += 1
+                else:
+                    return False, pos
+            if ty_paren_depth != 0 or text[ty_start:k].strip() == "":
                 return False, pos
             j = k
             while j < n and text[j].isspace():

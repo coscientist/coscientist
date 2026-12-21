@@ -874,3 +874,111 @@ def test_pass6_h1_h2_h5_m2_m4_regressions(grader: TrustedGrader, simple_true_spe
     wide_spaces = " " * 70
     r_wide_inv = screen_mathlib_junk_values(f"∀ x y : ℝ, 0 < y → x = ({wide_spaces}0 : ℝ)⁻¹")
     assert r_wide_inv.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_wide_inv.findings)
+
+
+def test_pass7_h1_h2_h5_m4_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, tmp_path: Path) -> None:
+    """
+    Astra Pass 7 Gate 1 regressions:
+      - H1: Prelude/binder declaring or referencing `NegatedTargetStatement` rejected in both StructuredAnalysisProblem and prepare_locked_spec!
+      - H2: Boolean negation `!"{".isEmpty` AND whitespace-separated `s! "..."` CANNOT hide `warn.sorry` or `_root_.sorryAx`!
+      - H5: `native_decide` Spec prelude rejected during `prepare_locked_spec` (kernel `--spec-only` audit), and `failure_phase="spec_verify"` validates cleanly!
+      - M4: Parenthesized type ascriptions `x / (0 : (ℝ))` and `(0 : (ℝ))⁻¹` caught as `MATHLIB_LITERAL_DIV_ZERO`!
+    """
+    from coscientist.grader.models import GradeResult
+
+    # H1: Reserved Spec symbol `NegatedTargetStatement` forbidden in prelude/binders!
+    with pytest.raises(ValidationError, match="reserved Spec symbols"):
+        StructuredAnalysisProblem(
+            problem_id="pass7_h1_neg_shadow",
+            imports=("Init",),
+            prelude_code="def _root_.NegatedTargetStatement : Prop := True",
+            binders=("(x : ¬NegatedTargetStatement)",),
+            hypotheses=("True",),
+            conclusion="False",
+        )
+    raw_shadow_spec = ProblemSpec(
+        problem_id="pass7_h1_raw_shadow",
+        imports=("Init",),
+        prelude_code="def NegatedTargetStatement : Prop := True",
+        target_statement="True",
+    )
+    prep_shadow = grader.prepare_locked_spec(raw_shadow_spec)
+    assert prep_shadow.error is not None and "reserved Spec symbols" in prep_shadow.error
+
+    # H1 (kernel-level): Even raw disconnected ProblemSpec(witness_statement="True") AND binder-type
+    # divergence via `_` hole are mechanically rejected by `Verifier.lean`'s `verifyWitnessBindsTarget`!
+    raw_disconnected = ProblemSpec(
+        problem_id="pass7_h1_kernel_raw_witness",
+        imports=("Init",),
+        target_statement="∀ n : Nat, n < 0 → False",
+        witness_statement="True",
+    )
+    prep_raw_disconn = grader.prepare_locked_spec(raw_disconnected)
+    assert prep_raw_disconn.error is not None and "WitnessStatement" in prep_raw_disconn.error
+
+    # Kernel-level positive controls: multi-binder + multi-hyp AND single-conjunction hypothesis pass cleanly!
+    valid_multi = StructuredAnalysisProblem(
+        problem_id="pass7_h1_kernel_multi_ok",
+        imports=("Init",),
+        binders=("(x : Nat)", "(y : Nat)"),
+        hypotheses=("x = 0", "y = 0"),
+        conclusion="x + y = 0",
+    )
+    ok_multi, msg_multi = verify_non_vacuity(
+        grader,
+        valid_multi,
+        "import Spec\nnamespace Submission\ntheorem witness : Spec.WitnessStatement := ⟨0, 0, rfl, rfl⟩\nend Submission\n",
+    )
+    assert ok_multi is True, msg_multi
+
+    valid_conj_hyp = StructuredAnalysisProblem(
+        problem_id="pass7_h1_kernel_conj_hyp_ok",
+        imports=("Init",),
+        binders=("(x : Nat)",),
+        hypotheses=("x = 0 ∧ x + 0 = 0",),
+        conclusion="x = 0",
+    )
+    ok_conj, msg_conj = verify_non_vacuity(
+        grader,
+        valid_conj_hyp,
+        "import Spec\nnamespace Submission\ntheorem witness : Spec.WitnessStatement := ⟨0, rfl, rfl⟩\nend Submission\n",
+    )
+    assert ok_conj is True, msg_conj
+
+    # H2: Boolean negation `!"{".isEmpty` AND whitespace-separated `s! "..."` CANNOT defeat source hygiene!
+    for lex_cand in (
+        'import Spec\ndef p := !"{".isEmpty\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+        'import Spec\ndef q := s! "hello { "\\"" } world"\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+    ):
+        r_lex = grader.grade(spec=simple_true_spec, candidate_code=lex_cand)
+        assert r_lex.verified is False and r_lex.outcome == GradeOutcome.REJECTED
+
+    # H5: `native_decide` Spec prelude rejected during `prepare_locked_spec` AND `failure_phase="spec_verify"` is valid!
+    nd_spec = ProblemSpec(
+        problem_id="pass7_h5_native_decide_spec",
+        imports=("Init",),
+        prelude_code="theorem spec_nd : 1 + 1 = 2 := by native_decide",
+        target_statement="True",
+    )
+    prep_nd = grader.prepare_locked_spec(nd_spec)
+    assert prep_nd.error is not None
+    # Verify GradeResult accepts failure_phase="spec_verify" without ValidationError!
+    gr = GradeResult(
+        problem_id="p",
+        mode=ClaimMode.PROOF,
+        outcome=GradeOutcome.SPEC_ERROR,
+        verified=False,
+        failure_phase="spec_verify",
+        toolchain_version="leanprover/lean4:v4.36.0",
+        spec_sha256="a" * 64,
+        candidate_sha256="b" * 64,
+    )
+    assert gr.failure_phase == "spec_verify"
+
+    # M4: Parenthesized type ascriptions `(0 : (ℝ))` caught as MATHLIB_LITERAL_DIV_ZERO!
+    for expr in (
+        "∀ x y : ℝ, 0 < y → x / (0 : (ℝ)) = 0",
+        "∀ x y : ℝ, 0 < y → x = (0 : (ℝ))⁻¹",
+    ):
+        rep = screen_mathlib_junk_values(expr)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings)

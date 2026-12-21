@@ -111,7 +111,7 @@ class GradeResult(BaseModel):
     outcome: GradeOutcome
     verified: bool
     infrastructure_failure: bool = False
-    failure_phase: Literal["spec_compile", "candidate_compile", "kernel_verify", "sandbox"] | None = None
+    failure_phase: Literal["spec_compile", "spec_verify", "candidate_compile", "kernel_verify", "sandbox"] | None = None
     toolchain_version: str
     lean_binary_version: str = ""
     checker_binary_sha256: str = ""

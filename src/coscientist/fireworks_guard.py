@@ -268,7 +268,64 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     for pfut in pending_copy:
         cancel_sdk_future(pfut)
 
-    # Observe SDK-suppressed close/shutdown errors logged at DEBUG level during `close(drain_timeout_s=0.0)`.
+    # Observe SDK-suppressed transport-close/shutdown exceptions DIRECTLY (100% independent of `logging.disable` — Astra Pass 7 H3!)
+    # AND keep the logging handler as secondary observation.
+    observed_transport_errors: list[str] = []
+
+    def _record_obs(exc: Exception) -> None:
+        detail = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+        if detail not in observed_transport_errors:
+            observed_transport_errors.append(detail)
+
+    orig_shutdown = getattr(sampler, "_shutdown", None)
+    patched_shutdown = False
+    if callable(orig_shutdown):
+        async def _observed_shutdown(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await orig_shutdown(*args, **kwargs)
+            except Exception as exc:
+                _record_obs(exc)
+                raise
+
+        try:
+            setattr(sampler, "_shutdown", _observed_shutdown)
+            patched_shutdown = True
+        except Exception:
+            patched_shutdown = False
+
+    orig_aclose = getattr(sampler, "_aclose_sampler", None)
+    patched_aclose = False
+    if callable(orig_aclose):
+        async def _observed_aclose(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await orig_aclose(*args, **kwargs)
+            except Exception as exc:
+                _record_obs(exc)
+                raise
+
+        try:
+            setattr(sampler, "_aclose_sampler", _observed_aclose)
+            patched_aclose = True
+        except Exception:
+            patched_aclose = False
+
+    ds = getattr(sampler, "deployment_sampler", None)
+    orig_ds_close = getattr(ds, "close", None) if ds is not None else None
+    patched_ds_close = False
+    if callable(orig_ds_close):
+        def _observed_ds_close(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_ds_close(*args, **kwargs)
+            except Exception as exc:
+                _record_obs(exc)
+                raise
+
+        try:
+            setattr(ds, "close", _observed_ds_close)
+            patched_ds_close = True
+        except Exception:
+            patched_ds_close = False
+
     sdk_logger = logging.getLogger("fireworks.training.sdk.client")
     capture_handler = _SdkCloseErrorHandler()
     prev_level = sdk_logger.level
@@ -298,6 +355,21 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     finally:
         sdk_logger.removeHandler(capture_handler)
         sdk_logger.setLevel(prev_level)
+        if patched_shutdown:
+            try:
+                setattr(sampler, "_shutdown", orig_shutdown)
+            except Exception:
+                pass
+        if patched_aclose:
+            try:
+                setattr(sampler, "_aclose_sampler", orig_aclose)
+            except Exception:
+                pass
+        if patched_ds_close and ds is not None:
+            try:
+                setattr(ds, "close", orig_ds_close)
+            except Exception:
+                pass
 
     # Re-capture any thread/loop created during close as well.
     all_threads, all_loops = _record_sampler_internals(sampler)
@@ -308,7 +380,9 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
             rem = max(0.01, deadline - _time.monotonic())
             th.join(timeout=rem)
 
-    suppressed_errs = list(capture_handler.messages)
+    suppressed_errs = list(observed_transport_errors) + [
+        m for m in capture_handler.messages if not any(oe in m for oe in observed_transport_errors)
+    ]
     if suppressed_errs:
         with _CAPTURED_SAMPLER_LOCK:
             _CAPTURED_SAMPLER_ERRORS.setdefault(sid, []).extend(suppressed_errs)
@@ -516,6 +590,36 @@ def _matches_run_identity(raw: Any, expected_run_id: str, *, account_id: str) ->
     return s.startswith(f"accounts/{account_id}/") and s.endswith(f"/{expected_run_id}")
 
 
+def verify_sampler_session_route(sampler: Any, *, session_name: str, model_path: str) -> None:
+    """
+    Verify that a created sampling client actually routes through our active free training
+    session (`accounts/<acct>/trainingSessions/<ts>/checkpoints/<model_path>`) and NEVER
+    through the paid standalone `trainingSamplers` route (closes Astra Pass 7 C2!).
+    """
+    if sampler is None:
+        raise BillingGuardError("BLOCKED: Cannot verify route on None sampler.")
+    has_ds_attr = hasattr(sampler, "deployment_sampler")
+    has_model_attr = hasattr(sampler, "model")
+    ds = getattr(sampler, "deployment_sampler", None)
+    routed_model = getattr(ds, "model", None) if ds is not None else getattr(sampler, "model", None)
+    if routed_model is None:
+        if has_ds_attr or has_model_attr:
+            raise BillingGuardError(
+                f"BLOCKED: Sampler exposes routing attributes but resolved model route is None (expected {session_name}/checkpoints/{model_path})."
+            )
+        return
+    routed_str = str(routed_model)
+    if "/trainingSamplers/" in routed_str:
+        raise BillingGuardError(
+            f"BLOCKED: Sampler bound to paid standalone route {routed_str!r} instead of active free session {session_name!r}."
+        )
+    expected_route = f"{session_name}/checkpoints/{model_path}"
+    if routed_str != expected_route:
+        raise BillingGuardError(
+            f"BLOCKED: Sampler route mismatch: expected active free session route {expected_route!r}, got {routed_str!r}."
+        )
+
+
 def build_active_free_session_probe(
     *,
     cfg: FireworksRunConfig,
@@ -529,7 +633,8 @@ def build_active_free_session_probe(
 ) -> Callable[[], bool]:
     """
     Shared, strictly fail-closed active-free-session admission probe used by BOTH
-    Gate 2 and Gate 3 (closes Astra CRITICAL C1 completely, including Pass 4 dual-alias & cross-account checks).
+    Gate 2 and Gate 3 (closes Astra CRITICAL C1 & Pass 7 C2: validates local ownership,
+    free_tier, and session identity BOTH before AND immediately after remote lookups!).
     """
 
     def _call(fn: Callable[[], Any], label: str) -> Any:
@@ -537,24 +642,24 @@ def build_active_free_session_probe(
             return run_bounded(fn, label)
         return fn()
 
-    def _probe() -> bool:
+    def _check_local_invariants() -> bool:
         cfg.assert_fail_closed_billing(require_free_only=True)
-
         if getattr(tc, "run_id", None) != run_id:
             return False
         if getattr(tc, "session_id", None) != client_session_id:
             return False
         if getattr(service, "training_session_name", None) != session_name:
             return False
-
-        # Affirmative SDK ownership check (missing method fails CLOSED!).
         owns_fn = getattr(service, "_owns_serverless_run", None)
         if not callable(owns_fn) or owns_fn(run_id) is not True:
             return False
-
-        # Affirmative SDK free-tier check (missing queue logger or non-True flag fails CLOSED!).
         q_logger = getattr(tc, "_queue_state_logger", None)
         if q_logger is None or getattr(q_logger, "free_tier", None) is not True:
+            return False
+        return True
+
+    def _probe() -> bool:
+        if not _check_local_invariants():
             return False
 
         # Live control-plane session lookup (missing method or None/404 fails CLOSED!).
@@ -599,6 +704,10 @@ def build_active_free_session_probe(
             for model_val in _collect_populated(run_obj, ("baseModel", "base_model")):
                 if model_val != cfg.base_model:
                     return False
+
+        # Revalidate local SDK ownership, free_tier, and session identity AFTER remote lookups (closes Astra Pass 7 C2)!
+        if not _check_local_invariants():
+            return False
 
         return True
 
@@ -710,26 +819,16 @@ class FreeSessionGuard:
 
     def assert_free_sampling_allowed(self, model_path: str) -> None:
         """
-        Synchronized fail-closed admission check executed immediately before EVERY
+        Fail-closed admission check executed immediately before EVERY
         `create_sampling_client` AND EVERY `sampler.sample(...)` call.
+        Runs `session_active_probe()` OUTSIDE `_lock` so `mark_session_closed()` is never
+        blocked by slow network probes (closes Astra Pass 7 H4).
         """
         with self._lock:
             self.config.assert_fail_closed_billing(require_free_only=True)
             if not self._session_active:
                 raise BillingGuardError(
                     "BLOCKED: Free training session is closed locally. Sampling now would incur paid sampler rates."
-                )
-            try:
-                is_live = bool(self.session_active_probe())
-            except Exception as exc:
-                raise BillingGuardError(
-                    f"BLOCKED: Unable to reconcile active free training run status "
-                    f"({type(exc).__name__}: {redact_secrets(str(exc))}); refusing sampling fail-closed."
-                ) from None
-            if not is_live:
-                self._session_active = False
-                raise BillingGuardError(
-                    "BLOCKED: Active free run liveness probe returned False; refusing sampling to prevent paid fallback."
                 )
             if model_path.startswith("accounts/fireworks/models/"):
                 raise BillingGuardError(
@@ -748,6 +847,26 @@ class FreeSessionGuard:
             if model_path not in self._owned_sampler_checkpoints:
                 raise BillingGuardError(
                     f"BLOCKED: Checkpoint {model_path!r} is not an owned sampler checkpoint of active free run {self.run_id!r}."
+                )
+
+        # Execute live control-plane reconciliation OUTSIDE `_lock`!
+        try:
+            is_live = bool(self.session_active_probe())
+        except Exception as exc:
+            raise BillingGuardError(
+                f"BLOCKED: Unable to reconcile active free training run status "
+                f"({type(exc).__name__}: {redact_secrets(str(exc))}); refusing sampling fail-closed."
+            ) from None
+
+        with self._lock:
+            if not self._session_active:
+                raise BillingGuardError(
+                    "BLOCKED: Free training session closed concurrently during liveness check."
+                )
+            if not is_live:
+                self._session_active = False
+                raise BillingGuardError(
+                    "BLOCKED: Active free run liveness probe returned False; refusing sampling to prevent paid fallback."
                 )
 
     def mark_session_closed(self) -> None:

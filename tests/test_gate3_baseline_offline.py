@@ -292,13 +292,12 @@ def test_gate3_persists_token_trajectories_malformed_classification_and_cleanup_
     assert r_inf["total_infra_failures"] >= 2
     assert r_inf["gate_passed"] is False
 
-    # (d) Service delete failure triggers REST fallback!
+    # (d) Reserved session deletes via immutable `fw.delete_training_session(session_name)` cleanly even if service delete fails!
     sdk_fb, ev_fb = _make_gate3_sdk_double(service_delete_fails=True)
     r_fb = gate3_free_baseline.execute_gate3_baseline(
         cfg, tmp_path / "fb", "Approved", max_turns=2, grader=grader, cases=[case], sdk_factory=sdk_fb
     )
     assert r_fb["session_deleted"] is True
-    assert r_fb["session_delete_fallback_used"] is True
     assert len(ev_fb["deleted_sessions"]) == 1
 
     # (e) Simultaneous delete + close failures fail gate (never silently exit 0)!
@@ -396,18 +395,22 @@ def test_pass4_gate3_one_token_budget_dual_tier_and_real_sdk_cleanup_race(tmp_pa
     real_sampler._sample_async_impl = real_sampler.deployment_sampler.sample_async
 
     orig_svc = sdk_race["FiretitanServiceClient"]
+    orig_fw_race = sdk_race["FireworksClient"]
 
     class _RealRaceSvc(orig_svc):  # type: ignore[valid-type,misc]
         def create_sampling_client(self, *, model_path, tokenizer):
+            real_sampler.deployment_sampler.model = f"{self.training_session_name}/checkpoints/{model_path}"
             return real_sampler
 
-        def delete_training_session(self):
+    class _RealRaceFW(orig_fw_race):  # type: ignore[valid-type,misc]
+        def delete_training_session(self, name: str):
             with real_sampler._pending_lock:
                 state["pending_at_delete"] = sum(1 for f in real_sampler._pending if not f.done())
             state["deleted"] = True
-            return super().delete_training_session()
+            return super().delete_training_session(name)
 
     sdk_race["FiretitanServiceClient"] = _RealRaceSvc
+    sdk_race["FireworksClient"] = _RealRaceFW
 
     r_race = gate3_free_baseline.execute_gate3_baseline(
         cfg,
@@ -711,22 +714,22 @@ def test_pass6_gate3_c1_h3_m2_l1_regressions(tmp_path: Path, monkeypatch: pytest
         release_t.set()
         alive_t.join(timeout=1.0)
 
-    # (c) M2: Blocked `service.delete_training_session()` MUST NOT run concurrent REST fallback!
+    # (c) M2: Blocked immutable delete fails cleanly without spawning concurrent delete!
     sdk_m2, ev_m2 = _make_gate3_sdk_double()
-    orig_svc2 = sdk_m2["FiretitanServiceClient"]
+    orig_fw2 = sdk_m2["FireworksClient"]
     release_del = threading.Event()
 
-    class _BlockedDelG3Svc(orig_svc2):  # type: ignore[valid-type,misc]
-        def delete_training_session(self):
+    class _BlockedDelG3FW(orig_fw2):  # type: ignore[valid-type,misc]
+        def delete_training_session(self, name: str):
             release_del.wait(timeout=5.0)
 
-    sdk_m2["FiretitanServiceClient"] = _BlockedDelG3Svc
+    sdk_m2["FireworksClient"] = _BlockedDelG3FW
     try:
         r_m2 = gate3_free_baseline.execute_gate3_baseline(
             cfg, tmp_path / "m2", "Approved", max_turns=1, cleanup_timeout_s=0.12, grader=grader, cases=[case1], sdk_factory=sdk_m2
         )
         assert r_m2["session_deleted"] is False
-        assert r_m2["session_delete_fallback_used"] is False
+        assert r_m2["pending_work_before_delete"] is True
         assert ev_m2["deleted_sessions"] == []
         assert r_m2["gate_passed"] is False
     finally:
@@ -761,3 +764,47 @@ def test_pass6_gate3_c1_h3_m2_l1_regressions(tmp_path: Path, monkeypatch: pytest
     assert len(jsonl_lines) == 2
     assert r_l1["completed_problems"] == 2
     assert r_l1["gate_passed"] is False
+
+
+def test_pass7_gate3_h5_native_decide_preflight_and_c1_immutable_delete(tmp_path: Path) -> None:
+    """Astra Pass 7 Gate 3: `native_decide` Spec rejected in preflight BEFORE reserving; immutable delete ignores service holder mutation!"""
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p7")
+    case1 = _make_gate3_case()
+
+    # (a) H5: Spec with `native_decide` rejected in preflight with ZERO reserved sessions!
+    nd_case = AnalysisBenchmarkCase(
+        spec=ProblemSpec(
+            problem_id="g3_nd_spec",
+            imports=("Init",),
+            prelude_code="theorem nd : 1 + 1 = 2 := by native_decide",
+            target_statement="True",
+        ),
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    sdk_nd, ev_nd = _make_gate3_sdk_double(response_text="prose only")
+    with pytest.raises(ValueError, match="Preflight rejected invalid/uncompilable Spec"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "nd_pre", "Approved", max_turns=1, grader=grader, cases=[nd_case], sdk_factory=sdk_nd
+        )
+    assert ev_nd["reserved_sessions"] == []
+
+    # (b) C1: Even if `service.delete_training_session()` would delete `ts-foreign`, Gate 3 deletes ONLY immutable `session_name`!
+    sdk_c1, ev_c1 = _make_gate3_sdk_double()
+    orig_svc = sdk_c1["FiretitanServiceClient"]
+
+    class _PoisonSvcDelete(orig_svc):  # type: ignore[valid-type,misc]
+        def delete_training_session(self):
+            raise AssertionError("Gate 3 must delete via immutable fw.delete_training_session(session_name), never service.delete_training_session()!")
+
+    sdk_c1["FiretitanServiceClient"] = _PoisonSvcDelete
+    r_c1 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "c1_imm", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_c1
+    )
+    assert r_c1["gate_passed"] is True
+    assert len(ev_c1["deleted_sessions"]) == 1
+    assert ev_c1["deleted_sessions"][0] == r_c1["training_session_name"]

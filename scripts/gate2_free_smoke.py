@@ -41,6 +41,7 @@ from coscientist.fireworks_guard import (
     redact_secrets,
     sampler_has_pending_work,
     validate_checkpoint_name,
+    verify_sampler_session_route,
     wait_sdk_future_settled,
 )
 
@@ -872,7 +873,7 @@ def execute_smoke(
         summary["b0_path"] = b0_path
         _safe_append_journal(journal_path, "checkpoint_saved", {"kind": "sampler", "name": "b0", "path": b0_path}, journal_errors)
 
-        # Fresh admission check BEFORE create_sampling_client AND BEFORE sample() (Astra C1 & Pass 5 H6).
+        # Fresh admission check BEFORE create_sampling_client AND BEFORE sample() (Astra C1 & Pass 7 C2).
         guard.assert_free_sampling_allowed(b0_path)
         sampler_b0 = _run_with_deadline(
             lambda: service.create_sampling_client(model_path=b0_path, tokenizer=tok),
@@ -881,6 +882,7 @@ def execute_smoke(
             future_sink=in_flight_remote,
         )
         created_samplers.append(sampler_b0)
+        verify_sampler_session_route(sampler_b0, session_name=session_name, model_path=b0_path)
         _check_deadline_after("create_sampler_b0")
         b0_closed = False
         b0_sample_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
@@ -905,6 +907,10 @@ def execute_smoke(
             )
             _check_deadline_after("build_sampling_params_b0")
 
+            def _pre_b0() -> None:
+                guard.assert_free_sampling_allowed(b0_path)
+                verify_sampler_session_route(sampler_b0, session_name=session_name, model_path=b0_path)
+
             b0_out = _submit_and_wait_bounded(
                 lambda: sampler_b0.sample(
                     prompt=probe_prompt,
@@ -917,7 +923,7 @@ def execute_smoke(
                 sdk_future_sink=active_sdk_futures,
                 submit_lock=sample_lock,
                 abort_check=lambda: b0_closed or teardown_started,
-                pre_submit_check=lambda: guard.assert_free_sampling_allowed(b0_path),
+                pre_submit_check=_pre_b0,
             )
             _check_deadline_after("sample_b0")
             msg_b0, term_b0 = _run_with_deadline(
@@ -1027,6 +1033,7 @@ def execute_smoke(
             future_sink=in_flight_remote,
         )
         created_samplers.append(sampler_s1)
+        verify_sampler_session_route(sampler_s1, session_name=session_name, model_path=s1_path)
         _check_deadline_after("create_sampler_s1")
         s1_closed = False
         s1_sample_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
@@ -1050,6 +1057,10 @@ def execute_smoke(
             )
             _check_deadline_after("build_sampling_params_s1")
 
+            def _pre_s1() -> None:
+                guard.assert_free_sampling_allowed(s1_path)
+                verify_sampler_session_route(sampler_s1, session_name=session_name, model_path=s1_path)
+
             s1_out = _submit_and_wait_bounded(
                 lambda: sampler_s1.sample(
                     prompt=probe_prompt,
@@ -1062,7 +1073,7 @@ def execute_smoke(
                 sdk_future_sink=active_sdk_futures,
                 submit_lock=sample_lock,
                 abort_check=lambda: s1_closed or teardown_started,
-                pre_submit_check=lambda: guard.assert_free_sampling_allowed(s1_path),
+                pre_submit_check=_pre_s1,
             )
             _check_deadline_after("sample_s1")
             msg_s1, term_s1 = _run_with_deadline(
@@ -1109,6 +1120,7 @@ def execute_smoke(
                     lambda: fw.list_training_session_checkpoints(session_name) or [],
                     min(30.0, rem_poll),
                     "list_training_session_checkpoints",
+                    future_sink=in_flight_remote,
                 )
                 _check_deadline_after("list_training_session_checkpoints")
                 chosen = _select_exact_promotion_row(
@@ -1156,6 +1168,7 @@ def execute_smoke(
                     ),
                     _remaining(35.0),
                     "probe_download_endpoint",
+                    future_sink=in_flight_remote,
                 )
                 _check_deadline_after("probe_download_endpoint")
                 valid_url_count = 0
@@ -1224,36 +1237,49 @@ def execute_smoke(
             except Exception:
                 pass
 
+        # Settle EVERY remote future — AND inspect ALREADY-completed late `from_reserved` / `create_sampler`
+        # futures so completed late handles never stay unclosed (closes Astra Pass 7 M1)!
+        late_services_closed: set[int] = set()
         for _lbl, inf_fut in in_flight_remote:
-            if not inf_fut.done():
-                rem_td = max(0.01, teardown_deadline - time.monotonic())
+            rem_td = max(0.01, teardown_deadline - time.monotonic())
+            try:
+                inf_res = inf_fut.result(timeout=0.0 if inf_fut.done() else rem_td)
+            except concurrent.futures.TimeoutError:
+                summary["pending_work_before_delete"] = True
+                continue
+            except Exception:
+                continue
+
+            if _lbl.startswith("create_sampler_") and inf_res is not None and inf_res not in created_samplers:
+                created_samplers.append(inf_res)
                 try:
-                    inf_res = inf_fut.result(timeout=rem_td)
-                    if _lbl.startswith("create_sampler_") and inf_res is not None and inf_res not in created_samplers:
-                        created_samplers.append(inf_res)
-                        try:
-                            close_sampler_synchronously(inf_res, join_timeout_s=max(0.05, teardown_deadline - time.monotonic()))
-                        except Exception as exc:
-                            sampler_close_errors.append(
-                                f"late_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}"
-                            )
-                    elif _lbl == "open_reserved_training_session" and inf_res is not None and inf_res is not service:
-                        # Close late-returning service from timed-out `from_reserved` (closes Astra Pass 6 M1)!
-                        try:
-                            _run_with_deadline(
-                                lambda s=inf_res: s.close(),
-                                max(0.05, teardown_deadline - time.monotonic()),
-                                "close_late_service",
-                            )
-                        except Exception as exc:
-                            summary["service_close_error"] = (
-                                f"late service close failed: {type(exc).__name__}: {redact_secrets(str(exc))}"
-                            )
-                            summary["service_closed"] = False
-                except concurrent.futures.TimeoutError:
-                    summary["pending_work_before_delete"] = True
-                except Exception:
-                    pass
+                    close_sampler_synchronously(inf_res, join_timeout_s=max(0.05, teardown_deadline - time.monotonic()))
+                except Exception as exc:
+                    sampler_close_errors.append(
+                        f"late_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                    )
+            elif (
+                _lbl == "open_reserved_training_session"
+                and inf_res is not None
+                and inf_res is not service
+                and id(inf_res) not in late_services_closed
+            ):
+                late_services_closed.add(id(inf_res))
+                close_late_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+                try:
+                    _run_with_deadline(
+                        lambda s=inf_res: s.close(),
+                        max(0.05, teardown_deadline - time.monotonic()),
+                        "close_late_service",
+                        future_sink=close_late_sink,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError) or (close_late_sink and not close_late_sink[0][1].done()):
+                        summary["pending_work_before_delete"] = True
+                    summary["service_close_error"] = (
+                        f"late service close failed: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                    )
+                    summary["service_closed"] = False
 
         for _lbl, sf in active_sdk_futures:
             rem_td = max(0.0, teardown_deadline - time.monotonic())
@@ -1265,14 +1291,19 @@ def execute_smoke(
 
         unsafe_to_delete = (not reserve_settled) or bool(summary["pending_work_before_delete"])
 
-        # LIVE reservation identity re-check RIGHT BEFORE deletion (closes Astra CRITICAL C1 Pass 6)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra C1 Pass 6 & Pass 7)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        if service is not None and used_reserved_flow and live_service_sname != reserved_session_name:
+        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
+        expected_sid = summary.get("reserved_session_id")
+        if service is not None and used_reserved_flow and (
+            live_service_sname != reserved_session_name
+            or (live_service_sid is not None and expected_sid is not None and live_service_sid != expected_sid)
+        ):
             service_session_verified = False
             summary["session_identity_drift"] = True
             drift_msg = (
                 f"Session identity drifted before teardown: reserved {reserved_session_name!r}, "
-                f"service currently reports {live_service_sname!r}; refusing to delete foreign session."
+                f"service currently reports name={live_service_sname!r}, id={live_service_sid!r}."
             )
             if summary["error"] is None:
                 summary["error"] = f"BillingGuardError: {drift_msg}"
@@ -1287,9 +1318,28 @@ def execute_smoke(
                 return min(cleanup_timeout_s, rem)
             return cleanup_timeout_s
 
-        if service is not None and service_session_verified:
-            # Always bind REST fallback strictly to our own reserved_session_name when reserved!
-            target_sname = reserved_session_name if used_reserved_flow else live_service_sname
+        # IMMUTABLE DELETION TARGETING (closes Astra Pass 7 CRITICAL C1!):
+        # For reserved sessions, ALWAYS delete the immutable `reserved_session_name` directly
+        # via `fw.delete_training_session(reserved_session_name)` — NEVER via `service.delete_training_session()`
+        # which re-reads mutable holder state at dispatch time (eliminating TOCTOU foreign-session deletion)!
+        if used_reserved_flow:
+            if service is not None:
+                close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+                try:
+                    ct = _close_timeout()
+                    _run_with_deadline(lambda: service.close(), ct, "close_service", future_sink=close_svc_sink)
+                    if summary.get("service_close_error") is None:
+                        summary["service_closed"] = True
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
+                        summary["deadline_exceeded"] = True
+                        summary["pending_work_before_delete"] = True
+                        unsafe_to_delete = True
+                    summary["service_closed"] = False
+                    summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+            elif summary.get("service_close_error") is None:
+                summary["service_closed"] = True
+
             if unsafe_to_delete:
                 summary["session_deleted"] = False
                 summary["session_delete_error"] = (
@@ -1301,6 +1351,78 @@ def execute_smoke(
                     "session_delete_blocked_pending_work",
                     {"error": summary["session_delete_error"]},
                     journal_errors,
+                )
+            elif reserved_session_name and fw is not None:
+                del_rest = getattr(fw, "delete_training_session", None)
+                can_delete_reserved = service_session_verified
+                if not can_delete_reserved:
+                    # Verify ownership marker via REST before deleting an unverified reservation.
+                    get_sess = getattr(fw, "get_training_session", None)
+                    if callable(get_sess):
+                        try:
+                            existing = _run_with_deadline(
+                                lambda: get_sess(reserved_session_name),
+                                cleanup_timeout_s,
+                                "verify_reserved_session_owner",
+                            )
+                            if existing is None:
+                                summary["session_deleted"] = True
+                            elif isinstance(existing, dict):
+                                disp = existing.get("displayName") or existing.get("display_name")
+                                if ownership_marker and disp == ownership_marker:
+                                    can_delete_reserved = True
+                                else:
+                                    summary["session_deleted"] = False
+                                    summary["session_delete_error"] = (
+                                        f"Refusing to delete unconfirmed session {reserved_session_name!r}: "
+                                        f"displayName={disp!r} != expected {ownership_marker!r}."
+                                    )
+                            else:
+                                summary["session_deleted"] = False
+                                summary["session_delete_error"] = "Unexpected session metadata during ownership check."
+                        except Exception as exc:
+                            summary["session_deleted"] = False
+                            summary["session_delete_error"] = (
+                                f"Ownership check failed before delete: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                            )
+                    else:
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = "Cannot verify session ownership without get_training_session."
+
+                if can_delete_reserved and callable(del_rest):
+                    rest_del_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
+                    try:
+                        _run_with_deadline(
+                            lambda: del_rest(reserved_session_name),
+                            cleanup_timeout_s,
+                            "delete_reserved_session_immutable",
+                            future_sink=rest_del_sink,
+                        )
+                        summary["session_deleted"] = True
+                        _safe_append_journal(
+                            journal_path,
+                            "session_deleted",
+                            {"ok": True, "via": "immutable_rest", "session": reserved_session_name},
+                            journal_errors,
+                        )
+                    except Exception as exc:
+                        if rest_del_sink and not rest_del_sink[0][1].done():
+                            summary["pending_work_before_delete"] = True
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                        _safe_append_journal(
+                            journal_path,
+                            "session_delete_failed",
+                            {"error": summary["session_delete_error"]},
+                            journal_errors,
+                        )
+        elif service is not None and service_session_verified:
+            # Unreserved fallback flow (when SDK lacks `reserve_training_session`)
+            if unsafe_to_delete:
+                summary["session_deleted"] = False
+                summary["session_delete_error"] = (
+                    summary.get("session_delete_error")
+                    or "Refusing to delete training session while SDK sampler threads or remote futures remain active."
                 )
             else:
                 svc_del_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
@@ -1315,59 +1437,13 @@ def execute_smoke(
                     _safe_append_journal(journal_path, "session_deleted", {"ok": True, "via": "service"}, journal_errors)
                 except Exception as svc_exc:
                     svc_err = f"{type(svc_exc).__name__}: {redact_secrets(str(svc_exc))}"
-                    svc_still_running = bool(svc_del_sink and not svc_del_sink[0][1].done())
-                    if svc_still_running:
-                        # Do NOT start concurrent REST delete while service delete worker is still active (Astra Pass 6 M2)!
+                    if svc_del_sink and not svc_del_sink[0][1].done():
                         summary["pending_work_before_delete"] = True
                         summary["session_deleted"] = False
-                        summary["session_delete_error"] = (
-                            f"service delete timed out and worker is still active ({svc_err}); skipping concurrent REST fallback."
-                        )
-                        _safe_append_journal(
-                            journal_path,
-                            "session_delete_failed",
-                            {"error": summary["session_delete_error"]},
-                            journal_errors,
-                        )
+                        summary["session_delete_error"] = f"service delete timed out with active worker ({svc_err})"
                     else:
-                        del_rest = getattr(fw, "delete_training_session", None) if fw is not None else None
-                        if target_sname and callable(del_rest):
-                            try:
-                                _run_with_deadline(
-                                    lambda: del_rest(target_sname),
-                                    cleanup_timeout_s,
-                                    "delete_training_session_rest_fallback",
-                                )
-                                summary["session_deleted"] = True
-                                summary["session_delete_fallback_used"] = True
-                                summary["session_delete_error"] = f"service delete failed ({svc_err}); REST fallback succeeded"
-                                _safe_append_journal(
-                                    journal_path,
-                                    "session_deleted",
-                                    {"ok": True, "via": "rest_fallback", "service_error": svc_err},
-                                    journal_errors,
-                                )
-                            except Exception as rest_exc:
-                                summary["session_deleted"] = False
-                                summary["session_delete_error"] = (
-                                    f"service delete failed ({svc_err}); REST fallback failed "
-                                    f"({type(rest_exc).__name__}: {redact_secrets(str(rest_exc))})"
-                                )
-                                _safe_append_journal(
-                                    journal_path,
-                                    "session_delete_failed",
-                                    {"error": summary["session_delete_error"]},
-                                    journal_errors,
-                                )
-                        else:
-                            summary["session_deleted"] = False
-                            summary["session_delete_error"] = svc_err
-                            _safe_append_journal(
-                                journal_path,
-                                "session_delete_failed",
-                                {"error": svc_err},
-                                journal_errors,
-                            )
+                        summary["session_deleted"] = False
+                        summary["session_delete_error"] = svc_err
 
             try:
                 ct = _close_timeout()
@@ -1380,78 +1456,10 @@ def execute_smoke(
                 summary["service_closed"] = False
                 summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         else:
-            if service is not None:
-                try:
-                    ct = _close_timeout()
-                    _run_with_deadline(lambda: service.close(), ct, "close_service")
-                    if summary.get("service_close_error") is None:
-                        summary["service_closed"] = True
-                except Exception as exc:
-                    summary["service_closed"] = False
-                    summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-            elif summary.get("service_close_error") is None:
-                summary["service_closed"] = True
-
             if not reservation_attempted:
                 summary["session_deleted"] = True
-            elif unsafe_to_delete:
-                summary["session_deleted"] = False
-                summary["session_delete_error"] = (
-                    summary.get("session_delete_error")
-                    or "Refusing to delete reserved session while remote operations remain live."
-                )
-            elif reserved_session_name and fw is not None:
-                get_sess = getattr(fw, "get_training_session", None)
-                del_rest = getattr(fw, "delete_training_session", None)
-                can_delete = False
-                if callable(get_sess):
-                    try:
-                        existing = _run_with_deadline(
-                            lambda: get_sess(reserved_session_name),
-                            cleanup_timeout_s,
-                            "verify_reserved_session_owner",
-                        )
-                        if existing is None:
-                            summary["session_deleted"] = True
-                        elif isinstance(existing, dict):
-                            disp = existing.get("displayName") or existing.get("display_name")
-                            if ownership_marker and disp == ownership_marker:
-                                can_delete = True
-                            else:
-                                summary["session_deleted"] = False
-                                summary["session_delete_error"] = (
-                                    f"Refusing to delete unconfirmed session {reserved_session_name!r}: "
-                                    f"displayName={disp!r} != expected {ownership_marker!r}."
-                                )
-                        else:
-                            summary["session_deleted"] = False
-                            summary["session_delete_error"] = "Unexpected session metadata during ownership check."
-                    except Exception as exc:
-                        summary["session_deleted"] = False
-                        summary["session_delete_error"] = (
-                            f"Ownership check failed before delete: {type(exc).__name__}: {redact_secrets(str(exc))}"
-                        )
-                else:
-                    summary["session_deleted"] = False
-                    summary["session_delete_error"] = "Cannot verify session ownership without get_training_session."
-
-                if can_delete and callable(del_rest):
-                    try:
-                        _run_with_deadline(
-                            lambda: del_rest(reserved_session_name),
-                            cleanup_timeout_s,
-                            "delete_reserved_session",
-                        )
-                        summary["session_deleted"] = True
-                        _safe_append_journal(
-                            journal_path,
-                            "session_deleted",
-                            {"ok": True, "via": "rest_ownership_verified"},
-                            journal_errors,
-                        )
-                    except Exception as exc:
-                        summary["session_deleted"] = False
-                        summary["session_delete_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+            if summary.get("service_close_error") is None:
+                summary["service_closed"] = True
 
         if fw is not None:
             close_fw = getattr(fw, "close", None)

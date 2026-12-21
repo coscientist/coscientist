@@ -78,19 +78,19 @@ def normalize_lean_statement(statement: str) -> str:
     """
     cleaned = strip_lean_comments_and_strings(statement)
     text = re.sub(r"\s+", " ", cleaned).strip()
-    # Normalize operator, binder, and punctuation spacing BEFORE quantifier binder matching.
+    # Normalize operator, binder, semicolon, and punctuation spacing in a single multi-char-first pass (Astra Pass 7 H6).
     text = re.sub(r"\)\s*\(", ") (", text)
     text = re.sub(r"\(\s+", "(", text)
     text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s*,\s*", ", ", text)
-    for op in ("=>", "→", "↔", "≤", "≥", "≠", "=", "<", ">", "+", "*", "/", "^"):
-        text = re.sub(rf"\s*{re.escape(op)}\s*", f" {op} ", text)
-    # Restore compound ASCII operators that might have been split by single-char normalization.
-    text = re.sub(r"=\s*>", "=>", text)
-    text = re.sub(r":\s*=", ":=", text)
-    text = re.sub(r"<\s*=", "<=", text)
-    text = re.sub(r">\s*=", ">=", text)
-    text = re.sub(r"!\s*=", "!=", text)
+    text = re.sub(r"\s*;\s*", "; ", text)
+    text = re.sub(
+        r"\s*(:=|!=|<=|>=|=>|<->|->|→|↔|≤|≥|≠|=|<|>|\+|\*|/|\^)\s*",
+        r" \1 ",
+        text,
+    )
+    # Normalize binary subtraction `x-0` / `(a)-(b)` without disturbing unary `-x`.
+    text = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[])", " - ", text)
     text = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", text)
     text = re.sub(r"\s+", " ", text).strip()
 

@@ -534,6 +534,13 @@ def test_pass5_h7_h8_m5_quarantine_comma_spec_error_and_nan_logprob(tmp_path: Pa
     assert rep.valid_pairs == 0 and rep.invalid_pairs == 1
 
 
+def test_pass7_h6_quarantine_let_neq_and_subtraction_spacing() -> None:
+    """Astra Pass 7 H6: `let n:=0; n=n`, `(x)!=0`, and `x-0=x` collide with spaced equivalents!"""
+    assert statement_fingerprint("let n:=0; n=n") == statement_fingerprint("let n := 0; n = n")
+    assert statement_fingerprint("∀ x : Nat, (x)!=0") == statement_fingerprint("∀ x : Nat, (x) != 0")
+    assert statement_fingerprint("∀ x : ℝ, x-0=x") == statement_fingerprint("∀ x : ℝ, x - 0 = x")
+
+
 def test_pass6_h6_m3_l2_quarantine_spacing_overrun_factorial_and_bool_logprob(tmp_path: Path) -> None:
     """Astra Pass 6 regressions: H6 arithmetic/binder/lambda spacing, M3 overrun factorial exclusion, L2 bool logprob."""
     from coscientist.contract import TurnTrace
@@ -570,3 +577,10 @@ def test_pass6_h6_m3_l2_quarantine_spacing_overrun_factorial_and_bool_logprob(tm
         prompt_token_counter=lambda msgs: 4,
     )
     assert rep.valid_pairs == 0 and rep.invalid_pairs == 1
+
+
+def test_pass7_h6_quarantine_let_neq_and_subtraction_spacing() -> None:
+    """Astra Pass 7 H6: `let n:=0; n=n`, `(x)!=0`, and `x-0=x` collide with spaced equivalents!"""
+    assert statement_fingerprint("let n:=0; n=n") == statement_fingerprint("let n := 0; n = n")
+    assert statement_fingerprint("∀ x : Nat, (x)!=0") == statement_fingerprint("∀ x : Nat, (x) != 0")
+    assert statement_fingerprint("∀ x : ℝ, x-0=x") == statement_fingerprint("∀ x : ℝ, x - 0 = x")

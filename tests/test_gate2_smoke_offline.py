@@ -463,11 +463,10 @@ def test_pass3_h2_reservation_race_ownership_fallback_and_mandatory_persistence(
     assert r_foreign["session_deleted"] is False
     assert r_foreign["evaluation"]["gate_passed"] is False
 
-    # (c) service.delete_training_session() failure triggers REST fallback!
+    # (c) Reserved session ALWAYS deletes via immutable `fw.delete_training_session(reserved_session_name)` even if service delete fails!
     sdk_fb, ev_fb = _make_sdk_faithful_double(service_delete_fails_only=True)
     r_fb = gate2_free_smoke.execute_smoke(cfg, tmp_path / "fallback", "Approved", sdk_factory=sdk_fb)
     assert r_fb["session_deleted"] is True
-    assert r_fb["session_delete_fallback_used"] is True
     assert len(ev_fb["deleted_sessions"]) == 1
 
     # (d) Pre-reservation journal failure aborts BEFORE reserving remote session!
@@ -657,18 +656,22 @@ def test_pass4_real_sdk_sampling_client_cleanup_zero_pending_at_delete(tmp_path:
     state["sampler"] = real_sampler
 
     orig_svc = sdk["FiretitanServiceClient"]
+    orig_fw_race = sdk["FireworksClient"]
 
     class _RealSamplerSvc(orig_svc):  # type: ignore[valid-type,misc]
         def create_sampling_client(self, *, model_path, tokenizer):
+            real_sampler.deployment_sampler.model = f"{self.training_session_name}/checkpoints/{model_path}"
             return real_sampler
 
-        def delete_training_session(self):
+    class _RealSamplerFW(orig_fw_race):  # type: ignore[valid-type,misc]
+        def delete_training_session(self, name: str):
             with real_sampler._pending_lock:
                 state["pending_at_delete"] = sum(1 for f in real_sampler._pending if not f.done())
             state["deleted"] = True
-            return super().delete_training_session()
+            return super().delete_training_session(name)
 
     sdk["FiretitanServiceClient"] = _RealSamplerSvc
+    sdk["FireworksClient"] = _RealSamplerFW
 
     res = gate2_free_smoke.execute_smoke(
         cfg,
@@ -947,7 +950,9 @@ def test_pass6_gate2_c1_h3_h4_m1_m2_l3_regressions(tmp_path: Path) -> None:
 
     class _RealFailCloseSvc(orig_svc_h3b):  # type: ignore[valid-type,misc]
         def create_sampling_client(self, *, model_path, tokenizer):
-            return _make_real_failing_close_sampler()
+            rs = _make_real_failing_close_sampler()
+            rs.deployment_sampler.model = f"{self.training_session_name}/checkpoints/{model_path}"
+            return rs
 
     sdk_h3b["FiretitanServiceClient"] = _RealFailCloseSvc
     r_h3b = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h3b", "Approved", sdk_factory=sdk_h3b)
@@ -973,22 +978,22 @@ def test_pass6_gate2_c1_h3_h4_m1_m2_l3_regressions(tmp_path: Path) -> None:
     assert "sample" not in ev_h4["call_trace"]
     assert r_h4["evaluation"]["gate_passed"] is False
 
-    # (e) M2: Blocked `service.delete_training_session()` MUST NOT run concurrent REST fallback!
+    # (e) M2: Blocked immutable delete exceeding cleanup_timeout_s fails cleanly without spawning concurrent delete!
     sdk_m2, ev_m2 = _make_sdk_faithful_double()
-    orig_svc_m2 = sdk_m2["FiretitanServiceClient"]
+    orig_fw_m2 = sdk_m2["FireworksClient"]
     release_del = threading.Event()
 
-    class _BlockedDelSvc(orig_svc_m2):  # type: ignore[valid-type,misc]
-        def delete_training_session(self):
+    class _BlockedDelFW(orig_fw_m2):  # type: ignore[valid-type,misc]
+        def delete_training_session(self, name: str):
             release_del.wait(timeout=5.0)
 
-    sdk_m2["FiretitanServiceClient"] = _BlockedDelSvc
+    sdk_m2["FireworksClient"] = _BlockedDelFW
     try:
         r_m2 = gate2_free_smoke.execute_smoke(
             cfg, tmp_path / "m2_del", "Approved", cleanup_timeout_s=0.12, sdk_factory=sdk_m2
         )
         assert r_m2["session_deleted"] is False
-        assert r_m2["session_delete_fallback_used"] is False
+        assert r_m2["pending_work_before_delete"] is True
         assert ev_m2["deleted_sessions"] == []
         assert r_m2["evaluation"]["gate_passed"] is False
     finally:
@@ -1006,3 +1011,130 @@ def test_pass6_gate2_c1_h3_h4_m1_m2_l3_regressions(tmp_path: Path) -> None:
                 run_id=rid,
                 qualified_name=qual,
             )
+
+
+def test_pass7_gate2_c1_c2_h3_m1_and_tracked_listing(tmp_path: Path) -> None:
+    """
+    Astra Pass 7 Gate 2 regressions:
+      - C1: Immutable deletion targets ONLY our reserved session (never `service.delete_training_session()` TOCTOU!).
+      - C2: Losing ownership or flipping `free_tier=False` DURING `get_training_session()` blocks sampling; standalone route rejected!
+      - H3: With `logging.disable(logging.CRITICAL)`, real SDK `aclose()` error STILL fails gate!
+      - M1: Already-completed late `from_reserved` service is closed during teardown!
+      - Untracked listing: Blocked `list_training_session_checkpoints` blocks deletion!
+    """
+    import logging
+    import threading
+    from fireworks.training.sdk.client import FiretitanSamplingClient
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) C2: Flipping `free_tier=False` DURING `get_training_session()` blocks sampling!
+    sdk_c2, ev_c2 = _make_sdk_faithful_double()
+    orig_fw_c2 = sdk_c2["FireworksClient"]
+    orig_svc_c2 = sdk_c2["FiretitanServiceClient"]
+    tc_ref: list[object] = []
+
+    class _CaptureTCSvc(orig_svc_c2):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc_ref.append(tc)
+            return tc
+
+    class _MidFlipFW(orig_fw_c2):  # type: ignore[valid-type,misc]
+        def get_training_session(self, name: str):
+            res = super().get_training_session(name)
+            if tc_ref:
+                tc_ref[0]._queue_state_logger.free_tier = False  # type: ignore[attr-defined]
+            return res
+
+    sdk_c2["FiretitanServiceClient"] = _CaptureTCSvc
+    sdk_c2["FireworksClient"] = _MidFlipFW
+    r_c2 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c2_midflip", "Approved", sdk_factory=sdk_c2)
+    assert "sample" not in ev_c2["call_trace"]
+    assert r_c2["evaluation"]["gate_passed"] is False
+
+    # (b) H3: Under `logging.disable(logging.CRITICAL)`, real SDK `aclose()` exception MUST STILL fail gate!
+    sdk_h3, _ = _make_sdk_faithful_double()
+
+    class _FailingAclose:
+        async def sample_async(self, *a, **kw):
+            return SimpleNamespace(sequences=[SimpleNamespace(tokens=[1, 2, 200006])])
+
+        async def aclose(self):
+            raise RuntimeError("aclose boom under disabled logging")
+
+        def close(self):
+            pass
+
+    def _mk_rs():
+        rs = FiretitanSamplingClient.__new__(FiretitanSamplingClient)
+        rs._closed = False
+        rs._pending_lock = threading.Lock()
+        rs._pending = set()
+        rs._loop = None
+        rs._loop_thread = None
+        rs._drain_thread = None
+        rs._loop_lock = threading.Lock()
+        rs.deployment_sampler = _FailingAclose()
+        rs._check_topk_prompt_logprobs_supported = lambda *a, **kw: None
+        rs._aclose_sampler = rs.deployment_sampler.aclose
+        rs._sample_async_impl = rs.deployment_sampler.sample_async
+        return rs
+
+    orig_svc_h3 = sdk_h3["FiretitanServiceClient"]
+
+    class _FailCloseSvc(orig_svc_h3):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            rs = _mk_rs()
+            rs.deployment_sampler.model = f"{self.training_session_name}/checkpoints/{model_path}"
+            return rs
+
+    sdk_h3["FiretitanServiceClient"] = _FailCloseSvc
+    logging.disable(logging.CRITICAL)
+    try:
+        r_h3 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h3_nolog", "Approved", sdk_factory=sdk_h3)
+    finally:
+        logging.disable(logging.NOTSET)
+    assert len(r_h3["sampler_close_errors"]) >= 1
+    assert r_h3["evaluation"]["gate_passed"] is False
+
+    # (c) M1: Late `from_reserved` completing BEFORE teardown MUST still be closed!
+    sdk_m1, _ = _make_sdk_faithful_double()
+    orig_svc_m1 = sdk_m1["FiretitanServiceClient"]
+    late_closed = {"flag": False}
+
+    class _LateFromReservedSvc(orig_svc_m1):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            time.sleep(0.06)
+            inst = cls(session_name=name)
+            inst.close = lambda: late_closed.__setitem__("flag", True)
+            return inst
+
+    sdk_m1["FiretitanServiceClient"] = _LateFromReservedSvc
+    r_m1 = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "m1_late", "Approved", run_timeout_s=0.04, op_timeout_s=0.04, cleanup_timeout_s=2.0, sdk_factory=sdk_m1
+    )
+    assert late_closed["flag"] is True
+    assert r_m1["evaluation"]["gate_passed"] is False
+
+    # (d) Tracked checkpoint listing: blocked `list_training_session_checkpoints` blocks deletion!
+    sdk_list, ev_list = _make_sdk_faithful_double()
+    orig_fw_list = sdk_list["FireworksClient"]
+    release_list = threading.Event()
+
+    class _BlockedListFW(orig_fw_list):  # type: ignore[valid-type,misc]
+        def list_training_session_checkpoints(self, sname: str):
+            release_list.wait(timeout=5.0)
+            return []
+
+    sdk_list["FireworksClient"] = _BlockedListFW
+    try:
+        r_list = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "blocked_list", "Approved", promote_poll_s=0.08, cleanup_timeout_s=0.12, sdk_factory=sdk_list
+        )
+        assert r_list["pending_work_before_delete"] is True
+        assert r_list["session_deleted"] is False
+        assert ev_list["deleted_sessions"] == []
+    finally:
+        release_list.set()

@@ -289,3 +289,59 @@ def test_pass5_solver_retains_pending_future_blocks_post_probe_expiry_and_reject
         solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16)
 
     solver.close()
+
+
+def test_pass6_h4_delayed_stop_sequences_blocks_post_deadline_sampling() -> None:
+    """Astra Pass 6 H4: delayed `get_stop_sequences()` exceeding deadline MUST NOT submit sample()!"""
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    samples = {"n": 0}
+
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name="accounts/sunghyuncho/trainingSessions/ts-stop",
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    class _SlowStopRenderer:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            time.sleep(0.12)
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    class _Sampler:
+        def sample(self, **kw):
+            samples["n"] += 1
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[SimpleNamespace(tokens=[1])]))
+
+        def close(self):
+            pass
+
+    class _Svc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _Sampler()
+
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_Svc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_SlowStopRenderer(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    with pytest.raises(TimeoutError):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 0.04)
+    assert samples["n"] == 0
+    solver.close()

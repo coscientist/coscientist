@@ -495,9 +495,9 @@ def test_pass5_h7_h8_m5_quarantine_comma_spec_error_and_nan_logprob(tmp_path: Pa
     assert len(q.check_candidate(cand_item)) >= 1
 
     # M5: TurnTrace rejects non-finite NaN/Inf logprobs!
-    with pytest.raises(ValidationError, match="Non-finite completion_logprob"):
+    with pytest.raises(ValidationError, match="Non-finite.*completion_logprob"):
         TurnTrace(turn_index=1, prompt_tokens=5, completion_tokens=2, completion_logprobs=(-0.1, float("nan")))
-    with pytest.raises(ValidationError, match="Non-finite completion_logprob"):
+    with pytest.raises(ValidationError, match="Non-finite.*completion_logprob"):
         TurnTrace(turn_index=1, prompt_tokens=5, completion_tokens=2, completion_logprobs=(float("-inf"),))
 
     # H7: Malformed Spec -> SPEC_ERROR terminates immediately and is excluded from run_2x2_factorial valid_pairs!
@@ -530,5 +530,43 @@ def test_pass5_h7_h8_m5_quarantine_comma_spec_error_and_nan_logprob(tmp_path: Pa
         base_model_factory=_AnyProofModel,
         adapted_model_factory=_AnyProofModel,
         budget=ComputeBudget(max_tokens=5000, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+    )
+    assert rep.valid_pairs == 0 and rep.invalid_pairs == 1
+
+
+def test_pass6_h6_m3_l2_quarantine_spacing_overrun_factorial_and_bool_logprob(tmp_path: Path) -> None:
+    """Astra Pass 6 regressions: H6 arithmetic/binder/lambda spacing, M3 overrun factorial exclusion, L2 bool logprob."""
+    from coscientist.contract import TurnTrace
+
+    # H6: Arithmetic spacing (`2*x*y ≤ x^2 + y^2`), adjacent parens `(x : ℝ)(y : ℝ)`, and `fun x=>x` collide!
+    assert statement_fingerprint("∀ x y : ℝ, 2 * x * y ≤ x ^ 2 + y ^ 2") == statement_fingerprint(
+        "∀ x y : ℝ, 2*x*y ≤ x^2 + y^2"
+    )
+    assert statement_fingerprint("∀ (x : ℝ) (y : ℝ), x + y = y + x") == statement_fingerprint(
+        "∀ (x : ℝ)(y : ℝ), x + y = y + x"
+    )
+    assert statement_fingerprint("∀ f : ℝ → ℝ, f = fun x => x") == statement_fingerprint(
+        "∀ f : ℝ → ℝ, f = fun x=>x"
+    )
+
+    # L2: Boolean `True` in TurnTrace.completion_logprobs MUST NOT coerce to 1.0!
+    with pytest.raises(ValidationError, match="boolean"):
+        TurnTrace(turn_index=1, prompt_tokens=5, completion_tokens=1, completion_logprobs=(True,))  # type: ignore[arg-type]
+
+    # M3: run_2x2_factorial MUST exclude pairs where budget_overrun=True!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "pass6_overrun_cache")
+    spec = ProblemSpec(problem_id="pass6_overrun", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+
+    class _OverrunModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            return ModelTurnOutput(text="no proof", prompt_tokens=5, completion_tokens=10)
+
+    rep = run_2x2_factorial(
+        grader=grader,
+        specs=[spec],
+        base_model_factory=_OverrunModel,
+        adapted_model_factory=_OverrunModel,
+        budget=ComputeBudget(max_tokens=8, max_verifications=2, max_turns=2, max_wall_clock_s=30.0),
+        prompt_token_counter=lambda msgs: 4,
     )
     assert rep.valid_pairs == 0 and rep.invalid_pairs == 1

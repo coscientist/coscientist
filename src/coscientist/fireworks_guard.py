@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import re
 import threading
@@ -180,22 +181,81 @@ def wait_sdk_future_settled(fut: Any, timeout_s: float) -> bool:
     return is_sdk_future_done(fut)
 
 
+_CAPTURED_SAMPLER_LOCK = threading.Lock()
+_CAPTURED_SAMPLER_THREADS: dict[int, list[threading.Thread]] = {}
+_CAPTURED_SAMPLER_LOOPS: dict[int, list[Any]] = {}
+_CAPTURED_SAMPLER_ERRORS: dict[int, list[str]] = {}
+
+
+def _record_sampler_internals(sampler: Any) -> tuple[list[threading.Thread], list[Any]]:
+    """
+    Snapshot `_loop_thread`, `_drain_thread`, and `_loop` BEFORE calling `sampler.close()`,
+    because `FiretitanSamplingClient._shutdown_loop()` clears `self._loop_thread = None`
+    and `self._loop = None` even when the thread failed to join (closes Astra Pass 6 H3!).
+    """
+    threads: list[threading.Thread] = []
+    loops: list[Any] = []
+    for attr in ("_loop_thread", "_drain_thread"):
+        th = getattr(sampler, attr, None)
+        if isinstance(th, threading.Thread):
+            threads.append(th)
+    loop = getattr(sampler, "_loop", None)
+    if loop is not None:
+        loops.append(loop)
+    sid = id(sampler)
+    with _CAPTURED_SAMPLER_LOCK:
+        cur_t = _CAPTURED_SAMPLER_THREADS.setdefault(sid, [])
+        for th in threads:
+            if th not in cur_t:
+                cur_t.append(th)
+        cur_l = _CAPTURED_SAMPLER_LOOPS.setdefault(sid, [])
+        for lp in loops:
+            if lp not in cur_l:
+                cur_l.append(lp)
+        return list(cur_t), list(cur_l)
+
+
+class _SdkCloseErrorHandler(logging.Handler):
+    """Scoped handler observing transport-close/loop-shutdown errors logged & suppressed by FiretitanSamplingClient."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if (
+            "Failed to close FiretitanSamplingClient cleanly" in msg
+            or "Skipped closing FiretitanSamplingClient loop" in msg
+            or (record.exc_info and "close" in msg.lower())
+        ):
+            detail = msg
+            if record.exc_info and record.exc_info[1] is not None:
+                detail += f" ({type(record.exc_info[1]).__name__}: {redact_secrets(str(record.exc_info[1]))})"
+            self.messages.append(detail)
+
+
 def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) -> None:
     """
     Synchronously abort pending requests and close a `FiretitanSamplingClient` (or test double)
-    BEFORE deleting the owning training session (closes Astra Pass 4 & Pass 5 H3).
+    BEFORE deleting the owning training session (closes Astra Pass 4, Pass 5 H3 & Pass 6 H3).
 
-    Raises `RuntimeError` if pending futures or SDK loop/drain threads are STILL alive after
-    shutdown, so callers NEVER proceed to delete a session while backend work is live!
+    Independently captures `_loop_thread`, `_drain_thread`, `_loop`, and SDK-suppressed
+    transport-close errors BEFORE calling `close(drain_timeout_s=0.0)` so that even when
+    `FiretitanSamplingClient._shutdown_loop()` clears its references after a failed join or
+    swallows transport-close exceptions, incomplete shutdown is ALWAYS detected and raised!
     """
     import time as _time
 
     if sampler is None:
         return
     deadline = _time.monotonic() + max(0.05, join_timeout_s)
+    sid = id(sampler)
 
-    # Copy pending futures under `_pending_lock`, then cancel OUTSIDE the lock because
-    # `pfut.cancel()` synchronously invokes `_discard_pending`, which reacquires non-reentrant `_pending_lock`!
+    # Snapshot live thread/loop references BEFORE the SDK can null them!
+    _record_sampler_internals(sampler)
+
+    # Copy pending futures under `_pending_lock`, then cancel OUTSIDE the lock to avoid re-entrant deadlock.
     pending_lock = getattr(sampler, "_pending_lock", None)
     pending_set = getattr(sampler, "_pending", None)
     pending_copy: list[Any] = []
@@ -208,37 +268,75 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     for pfut in pending_copy:
         cancel_sdk_future(pfut)
 
-    close_fn = getattr(sampler, "close", None)
-    if callable(close_fn):
-        accepts_drain = False
-        try:
-            sig = inspect.signature(close_fn)
-            params = sig.parameters
-            accepts_drain = "drain_timeout_s" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_drain = False
-        if accepts_drain:
-            close_fn(drain_timeout_s=0.0)
-        else:
-            close_fn()
+    # Observe SDK-suppressed close/shutdown errors logged at DEBUG level during `close(drain_timeout_s=0.0)`.
+    sdk_logger = logging.getLogger("fireworks.training.sdk.client")
+    capture_handler = _SdkCloseErrorHandler()
+    prev_level = sdk_logger.level
+    sdk_logger.addHandler(capture_handler)
+    if sdk_logger.level == logging.NOTSET or sdk_logger.level > logging.DEBUG:
+        sdk_logger.setLevel(logging.DEBUG)
 
-    # Wait for any background SDK loop/drain thread to terminate before returning.
-    for attr in ("_drain_thread", "_loop_thread"):
-        th = getattr(sampler, attr, None)
-        if th is not None and getattr(th, "is_alive", lambda: False)():
+    close_exc: Exception | None = None
+    try:
+        close_fn = getattr(sampler, "close", None)
+        if callable(close_fn):
+            accepts_drain = False
+            try:
+                sig = inspect.signature(close_fn)
+                params = sig.parameters
+                accepts_drain = "drain_timeout_s" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_drain = False
+            if accepts_drain:
+                close_fn(drain_timeout_s=0.0)
+            else:
+                close_fn()
+    except Exception as exc:
+        close_exc = exc
+    finally:
+        sdk_logger.removeHandler(capture_handler)
+        sdk_logger.setLevel(prev_level)
+
+    # Re-capture any thread/loop created during close as well.
+    all_threads, all_loops = _record_sampler_internals(sampler)
+
+    # Wait for EVERY captured background thread to terminate before returning.
+    for th in all_threads:
+        if th.is_alive():
             rem = max(0.01, deadline - _time.monotonic())
             th.join(timeout=rem)
 
+    suppressed_errs = list(capture_handler.messages)
+    if suppressed_errs:
+        with _CAPTURED_SAMPLER_LOCK:
+            _CAPTURED_SAMPLER_ERRORS.setdefault(sid, []).extend(suppressed_errs)
+
+    if close_exc is not None:
+        raise close_exc
+
     if sampler_has_pending_work(sampler):
         raise RuntimeError(
-            "Sampler shutdown incomplete: pending futures or SDK background loop/drain thread still alive."
+            "Sampler shutdown incomplete: pending futures, live SDK background thread, or unclosed event loop remains."
         )
+
+    if suppressed_errs:
+        raise RuntimeError(f"SDK sampler reported suppressed shutdown error: {'; '.join(suppressed_errs)}")
+
+    # All threads dead, all loops closed, zero errors -> clean up registry entry.
+    with _CAPTURED_SAMPLER_LOCK:
+        _CAPTURED_SAMPLER_THREADS.pop(sid, None)
+        _CAPTURED_SAMPLER_LOOPS.pop(sid, None)
+        _CAPTURED_SAMPLER_ERRORS.pop(sid, None)
 
 
 def sampler_has_pending_work(sampler: Any) -> bool:
-    """Return True if a FiretitanSamplingClient still has unfinished pending futures or live drain/loop threads."""
+    """
+    Return True if a sampler still has unfinished pending futures, live background threads
+    (including threads whose SDK attributes were nulled after a failed join — Astra Pass 6 H3!),
+    or an unclosed event loop.
+    """
     if sampler is None:
         return False
     pending_lock = getattr(sampler, "_pending_lock", None)
@@ -250,9 +348,30 @@ def sampler_has_pending_work(sampler: Any) -> bool:
                     return True
         except Exception:
             return True
+
     for attr in ("_drain_thread", "_loop_thread"):
         th = getattr(sampler, attr, None)
         if th is not None and getattr(th, "is_alive", lambda: False)():
+            return True
+
+    cur_loop = getattr(sampler, "_loop", None)
+    if cur_loop is not None:
+        is_closed = getattr(cur_loop, "is_closed", None)
+        is_running = getattr(cur_loop, "is_running", None)
+        if (callable(is_running) and is_running()) or (callable(is_closed) and not is_closed()):
+            return True
+
+    sid = id(sampler)
+    with _CAPTURED_SAMPLER_LOCK:
+        captured_threads = list(_CAPTURED_SAMPLER_THREADS.get(sid, ()))
+        captured_loops = list(_CAPTURED_SAMPLER_LOOPS.get(sid, ()))
+    for th in captured_threads:
+        if th.is_alive():
+            return True
+    for lp in captured_loops:
+        is_closed = getattr(lp, "is_closed", None)
+        is_running = getattr(lp, "is_running", None)
+        if (callable(is_running) and is_running()) or (callable(is_closed) and not is_closed()):
             return True
     return False
 

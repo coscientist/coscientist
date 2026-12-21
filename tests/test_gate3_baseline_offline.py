@@ -462,7 +462,7 @@ def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
     assert r_over["invalid_problems"] == 1
     assert r_over["gate_passed"] is False
 
-    # (c) H7c: Malformed supplied Spec -> SPEC_ERROR, valid_problems=0, gate_passed=False!
+    # (c) H7c & Pass 6 H5: Malformed supplied Spec rejected in PREFLIGHT BEFORE reserving any session!
     bad_spec_case = AnalysisBenchmarkCase(
         spec=ProblemSpec(problem_id="g3_bad_spec", imports=("Init",), target_statement="UnknownSymbolNotAProp"),
         ground_truth="PROVED",
@@ -471,10 +471,30 @@ def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
         provenance=case1.provenance,
         quarantine_item=case1.quarantine_item,
     )
-    sdk_spec, _ = _make_gate3_sdk_double()
-    r_spec = gate3_free_baseline.execute_gate3_baseline(
-        cfg, tmp_path / "spec_err", "Approved", max_turns=1, grader=grader, cases=[bad_spec_case], sdk_factory=sdk_spec
+    sdk_spec, ev_spec = _make_gate3_sdk_double(response_text="No lean block here.")
+    with pytest.raises(ValueError, match="Preflight rejected invalid/uncompilable Spec"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "spec_err", "Approved", max_turns=1, grader=grader, cases=[bad_spec_case], sdk_factory=sdk_spec
+        )
+    assert ev_spec["reserved_sessions"] == []
+
+    # Also verify runtime SPEC_ERROR handling (defense-in-depth if grader returns SPEC_ERROR during solve).
+    sdk_spec_rt, _ = _make_gate3_sdk_double()
+    spec_err_grade = GradeResult(
+        problem_id=case1.spec.problem_id,
+        mode=ClaimMode.PROOF,
+        outcome=GradeOutcome.SPEC_ERROR,
+        verified=False,
+        toolchain_version="leanprover/lean4:v4.36.0",
+        checker_binary_sha256=grader.checker_binary_sha256,
+        spec_sha256="b" * 64,
+        candidate_sha256="c" * 64,
+        error="simulated runtime spec error",
     )
+    with patch.object(grader, "grade", return_value=spec_err_grade):
+        r_spec = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "spec_err_rt", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_spec_rt
+        )
     assert r_spec["spec_error_problems"] == 1
     assert r_spec["valid_problems"] == 0
     assert r_spec["gate_passed"] is False
@@ -611,3 +631,133 @@ def test_pass5_gate3_h3_h4_h5_h7_m5_regressions(tmp_path: Path) -> None:
     )
     assert r_nan["gate_passed"] is False
     assert r_nan["error"] is not None and "non-finite" in r_nan["error"].lower()
+
+
+def test_pass6_gate3_c1_h3_m2_l1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 6 Gate 3 regressions:
+      - C1: Late service session-identity drift during final sample MUST NOT delete foreign session and MUST fail gate!
+      - H3: Real SDK clearing `_loop_thread=None` while thread stays alive MUST block delete & fail gate!
+      - M2: Blocked `service.delete_training_session()` MUST NOT run concurrent REST fallback!
+      - L1: `os.fsync` failure after flushing row 2 keeps `completed_problems=2` matching readable JSONL rows and fails gate!
+    """
+    import os
+    import threading
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p6")
+    case1 = _make_gate3_case()
+
+    # (a) C1: Service identity mutates to `ts-different` during final sample -> MUST NOT delete `ts-different`!
+    sdk_c1, ev_c1 = _make_gate3_sdk_double()
+    orig_svc = sdk_c1["FiretitanServiceClient"]
+    scount = {"n": 0}
+
+    class _DriftG3Svc(orig_svc):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            orig_s = s.sample
+            def _drift(**kw):
+                scount["n"] += 1
+                out = orig_s(**kw)
+                if scount["n"] == 2:
+                    self.training_session_name = "accounts/sunghyuncho/trainingSessions/ts-different"
+                return out
+            s.sample = _drift
+            return s
+
+    sdk_c1["FiretitanServiceClient"] = _DriftG3Svc
+    r_c1 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "c1", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_c1
+    )
+    assert r_c1["session_identity_drift"] is True
+    assert r_c1["gate_passed"] is False
+    assert "ts-different" not in str(ev_c1["deleted_sessions"])
+
+    # (b) H3: Sampler clearing `_loop_thread=None` while thread stays alive blocks delete & fails gate!
+    sdk_h3, ev_h3 = _make_gate3_sdk_double()
+    orig_svc3 = sdk_h3["FiretitanServiceClient"]
+    release_t = threading.Event()
+    alive_t = threading.Thread(target=lambda: release_t.wait(timeout=5.0), daemon=True)
+    alive_t.start()
+
+    class _NullingSampler:
+        def __init__(self, inner):
+            self._inner = inner
+            self._loop_thread = alive_t
+            self._pending_lock = threading.Lock()
+            self._pending = set()
+
+        def sample(self, **kw):
+            return self._inner.sample(**kw)
+
+        def close(self, drain_timeout_s=0.0):
+            self._loop_thread = None
+
+    class _NullG3Svc(orig_svc3):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _NullingSampler(super().create_sampling_client(model_path=model_path, tokenizer=tokenizer))
+
+    sdk_h3["FiretitanServiceClient"] = _NullG3Svc
+    try:
+        r_h3 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h3", "Approved", max_turns=1, cleanup_timeout_s=0.12, grader=grader, cases=[case1], sdk_factory=sdk_h3
+        )
+        assert r_h3["solver_closed"] is False
+        assert r_h3["session_deleted"] is False
+        assert ev_h3["deleted_sessions"] == []
+        assert r_h3["gate_passed"] is False
+    finally:
+        release_t.set()
+        alive_t.join(timeout=1.0)
+
+    # (c) M2: Blocked `service.delete_training_session()` MUST NOT run concurrent REST fallback!
+    sdk_m2, ev_m2 = _make_gate3_sdk_double()
+    orig_svc2 = sdk_m2["FiretitanServiceClient"]
+    release_del = threading.Event()
+
+    class _BlockedDelG3Svc(orig_svc2):  # type: ignore[valid-type,misc]
+        def delete_training_session(self):
+            release_del.wait(timeout=5.0)
+
+    sdk_m2["FiretitanServiceClient"] = _BlockedDelG3Svc
+    try:
+        r_m2 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "m2", "Approved", max_turns=1, cleanup_timeout_s=0.12, grader=grader, cases=[case1], sdk_factory=sdk_m2
+        )
+        assert r_m2["session_deleted"] is False
+        assert r_m2["session_delete_fallback_used"] is False
+        assert ev_m2["deleted_sessions"] == []
+        assert r_m2["gate_passed"] is False
+    finally:
+        release_del.set()
+
+    # (d) L1: fsync failure on row 2 still aligns completed_problems=2 with readable JSONL rows and fails gate!
+    case2 = AnalysisBenchmarkCase(
+        spec=ProblemSpec(problem_id="g3_unit_add_zero_p6_2", imports=("Init",), target_statement="∀ m : Nat, m + 0 = m"),
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    sdk_l1, _ = _make_gate3_sdk_double()
+    orig_fsync = os.fsync
+    fsync_calls = {"n": 0}
+
+    def _fail_third_fsync(fd: int):
+        # fsync 1 = session_intent.json, fsync 2 = row 1, fsync 3 = row 2!
+        fsync_calls["n"] += 1
+        if fsync_calls["n"] == 3:
+            raise OSError("simulated fsync EIO")
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_third_fsync)
+    r_l1 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "l1_fsync", "Approved", max_turns=1, grader=grader, cases=[case1, case2], sdk_factory=sdk_l1
+    )
+    monkeypatch.undo()
+    jsonl_lines = (Path(r_l1["run_dir"]) / "results.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(jsonl_lines) == 2
+    assert r_l1["completed_problems"] == 2
+    assert r_l1["gate_passed"] is False

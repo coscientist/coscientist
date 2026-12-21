@@ -19,6 +19,178 @@ _FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
 _LEAN_BINDER_IDENT_RE = re.compile(r"^(?:_|[^\W\d_][\w']*)$", re.UNICODE)
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'"
+
+
+def _scan_lean_code_mask(src: str, start: int, stop_on_rbrace: bool = False) -> tuple[list[str], int]:
+    """
+    1-to-1 length-preserving Lean 4 lexical masker (closes Astra Pass 6 H1 & H2):
+    Replaces every character inside comments/strings/char-literals/guillemet-identifiers
+    with a single space `' '` (preserving `\\n` for exact line numbers), so `len(masked) == len(src)`
+    and every character index in `masked` matches `src` identically!
+
+    Handles ALL Lean 4 lexical forms that can legally contain `"` or comment tokens:
+      - `--` line comments
+      - Nested `/- ... -/` block comments
+      - Guillemet quoted identifiers `«...»` (which may legally contain `"`)
+      - Raw string literals `r#*"..."#*` (k >= 0 `#` chars, no backslash escaping)
+      - ANY interpolated string `<ident>!"..."` (`s!`, `m!`, `f!`, or custom prefix!) with nested `{...}`
+      - Single-quoted character literals `'\\.'` / `'[^'\\]'` (preserving identifier primes `x'`)
+      - Regular double-quoted string literals `"..."`
+    """
+    out: list[str] = []
+    i = start
+    n = len(src)
+    brace_depth = 0
+
+    def _emit_masked_span(a: int, b: int) -> None:
+        for idx in range(a, b):
+            out.append("\n" if src[idx] == "\n" else " ")
+
+    while i < n:
+        ch = src[i]
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0:
+                    out.append(" ")
+                    return out, i + 1
+                brace_depth -= 1
+
+        # 1. Line comment `-- ...`
+        if src[i : i + 2] == "--":
+            j = i
+            while j < n and src[j] != "\n":
+                j += 1
+            _emit_masked_span(i, j)
+            i = j
+            continue
+
+        # 2. Nested block comment `/- ... -/`
+        if src[i : i + 2] == "/-":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if src[j : j + 2] == "/-":
+                    depth += 1
+                    j += 2
+                elif src[j : j + 2] == "-/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            _emit_masked_span(i, j)
+            i = j
+            continue
+
+        # 3. Lean 4 French-guillemet quoted identifier `«...»` (may legally contain `"`! — Astra Pass 6 H2)
+        if ch == "«":
+            j = i + 1
+            while j < n and src[j] != "»":
+                j += 1
+            if j < n and src[j] == "»":
+                j += 1
+            # Preserve guillemets as non-string identifier characters (mask internal `"`/`/`/`-` safely as `_`!)
+            for idx in range(i, j):
+                c_in = src[idx]
+                if c_in in ('"', "'", "/", "-", "{", "}"):
+                    out.append("_")
+                elif c_in == "\n":
+                    out.append("\n")
+                else:
+                    out.append(c_in)
+            i = j
+            continue
+
+        # 4. Lean 4 raw string literal: `r#*"..."#*` (k >= 0 `#` chars, not preceded by identifier char)
+        if ch == "r" and (i == 0 or not _is_ident_char(src[i - 1])):
+            j = i + 1
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - (i + 1)
+                closing_seq = '"' + ("#" * hashes)
+                k = j + 1
+                while k < n:
+                    if src.startswith(closing_seq, k):
+                        k += len(closing_seq)
+                        break
+                    k += 1
+                _emit_masked_span(i, k)
+                i = k
+                continue
+
+        # 5. ANY interpolated string `<ident>!"..."` (`s!`, `m!`, `f!`, or custom interpolator! — Astra Pass 6 H2)
+        if ch == "!" and i + 1 < n and src[i + 1] == '"':
+            _emit_masked_span(i, i + 2)
+            i += 2
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    _emit_masked_span(i, i + 2)
+                    i += 2
+                elif c == "{":
+                    out.append(" ")
+                    inner_chars, next_i = _scan_lean_code_mask(src, i + 1, stop_on_rbrace=True)
+                    out.extend(inner_chars)
+                    i = next_i
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+
+        # 6. Single-quoted char literal (`'"'`, `'\''`, `'a'`) not preceded by identifier char
+        if ch == "'" and (i == 0 or not _is_ident_char(src[i - 1])):
+            if i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
+                _emit_masked_span(i, i + 4)
+                i += 4
+                continue
+            if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
+                _emit_masked_span(i, i + 3)
+                i += 3
+                continue
+
+        # 7. Regular double-quoted string literal `"..."`
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif src[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            _emit_masked_span(i, j)
+            i = j
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return out, i
+
+
+def strip_lean_comments_and_strings(src: str) -> str:
+    """
+    1-to-1 length-preserving Lean 4 lexical stripper handling comments, raw strings,
+    ALL `<ident>!"..."` interpolated strings (`s!`, `m!`, `f!`, ...), `«...»` quoted identifiers,
+    regular strings, and char literals (closes Astra H2, H6, M5, M6, Pass 6 H1/H2).
+    """
+    chars, _ = _scan_lean_code_mask(src, 0, stop_on_rbrace=False)
+    return "".join(chars)
+
+
+def _strip_lean_comments(src: str) -> str:
+    return strip_lean_comments_and_strings(src)
+
+
 def _has_balanced_delimiters(expr: str) -> bool:
     cleaned = strip_lean_comments_and_strings(expr)
     pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
@@ -37,15 +209,17 @@ def _has_balanced_delimiters(expr: str) -> bool:
 def _parse_explicit_typed_binder(raw_binder: str) -> tuple[tuple[str, ...], str]:
     """
     Strictly validate and parse ONE single explicit parenthesized typed Lean binder
-    `(<ident1> [<ident2> ...] : <Type>)` (closes Astra Pass 4 H9 & Pass 5 M2):
-      - Rejects `{...}` and `[...]` (invalid in `∃` / `_root_.Exists` syntax).
-      - Rejects early closing `)`, top-level `,`, `:=`, or unbalanced delimiters.
-      - Returns `(variable_names, type_expr)` so `to_problem_spec()` can emit kernel-direct
-        `_root_.Exists (fun (v : T) => ...)` immune to `macro_rules` on `∃` (closes Astra Pass 5 H1!).
+    `(<ident1> [<ident2> ...] : <Type>)` while slicing the type expression directly from
+    the UNSTRIPPED original source via 1-to-1 lexical masking (closes Astra Pass 6 H1 & M2!):
+      - Rejects `{...}` and `[...]` (invalid in existential syntax).
+      - Rejects early closing `)`, top-level `,`, `:=`, repeated top-level `:`, or unbalanced delimiters.
+      - Preserves literal-bearing types (e.g. `if ["a"] = [] then Unit else Empty`) byte-for-byte
+        identically between `TargetStatement` and `WitnessStatement`!
     """
     b = raw_binder.strip()
-    cleaned = strip_lean_comments_and_strings(b).strip()
-    if len(cleaned) < 5 or not (cleaned.startswith("(") and cleaned.endswith(")")):
+    masked = strip_lean_comments_and_strings(b)
+    assert len(masked) == len(b)
+    if len(b) < 5 or not (b.startswith("(") and b.endswith(")")) or masked[0] != "(" or masked[-1] != ")":
         raise ValueError(
             f"Malformed Lean binder {raw_binder!r}: expected single explicit parenthesized typed binder '(x : T)'."
         )
@@ -53,49 +227,56 @@ def _parse_explicit_typed_binder(raw_binder: str) -> tuple[tuple[str, ...], str]
     pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
     closing = set(pairs.values())
     stack: list[str] = []
-    top_level_colon_idx: int | None = None
-    for idx, ch in enumerate(cleaned):
+    top_level_colons: list[int] = []
+    for idx, ch in enumerate(masked):
         if ch in pairs:
             stack.append(pairs[ch])
         elif ch in closing:
             if not stack or stack[-1] != ch:
                 raise ValueError(f"Malformed Lean binder {raw_binder!r}: unbalanced delimiters.")
             stack.pop()
-            if not stack and idx != len(cleaned) - 1:
+            if not stack and idx != len(masked) - 1:
                 raise ValueError(
                     f"Malformed Lean binder {raw_binder!r}: outer binder closed early before end of string."
                 )
         elif len(stack) == 1:
             if ch == ",":
                 raise ValueError(f"Malformed Lean binder {raw_binder!r}: top-level comma disallowed inside binder.")
-            if ch == ":" and cleaned[idx : idx + 2] == ":=":
+            if ch == ":" and masked[idx : idx + 2] == ":=":
                 raise ValueError(f"Malformed Lean binder {raw_binder!r}: ':=' default/let term disallowed inside binder.")
-            if ch == ":" and top_level_colon_idx is None:
-                top_level_colon_idx = idx
+            if ch == ":" and (idx == 0 or masked[idx - 1] != ":") and (idx + 1 >= len(masked) or masked[idx + 1] != ":"):
+                top_level_colons.append(idx)
 
     if stack:
         raise ValueError(f"Malformed Lean binder {raw_binder!r}: unclosed delimiter.")
-    if top_level_colon_idx is None:
-        raise ValueError(f"Malformed Lean binder {raw_binder!r}: explicit binder must include ': <Type>'.")
+    if len(top_level_colons) != 1:
+        raise ValueError(
+            f"Malformed Lean binder {raw_binder!r}: explicit binder must contain exactly one top-level ': <Type>'."
+        )
 
-    lhs = cleaned[1:top_level_colon_idx].strip()
-    rhs = cleaned[top_level_colon_idx + 1 : -1].strip()
-    if not lhs or not rhs:
+    colon_idx = top_level_colons[0]
+    lhs_raw = b[1:colon_idx].strip()
+    lhs_masked = masked[1:colon_idx].strip()
+    # Reject comments/strings hiding tokens inside binder variable names!
+    if lhs_raw != lhs_masked:
+        raise ValueError(f"Malformed Lean binder {raw_binder!r}: comments/literals disallowed in binder variable names.")
+    # Slice RHS from ORIGINAL unstripped `b` so literal-bearing types match TargetStatement identically (Astra Pass 6 H1)!
+    rhs_raw = b[colon_idx + 1 : -1].strip()
+    if not lhs_raw or not rhs_raw:
         raise ValueError(f"Malformed Lean binder {raw_binder!r}: missing binder variable name or type.")
-    names = tuple(lhs.split())
+    names = tuple(lhs_raw.split())
     if not names or not all(_LEAN_BINDER_IDENT_RE.fullmatch(nm) for nm in names):
         raise ValueError(
-            f"Malformed Lean binder {raw_binder!r}: left-hand side {lhs!r} must contain only Lean identifiers."
+            f"Malformed Lean binder {raw_binder!r}: left-hand side {lhs_raw!r} must contain only Lean identifiers."
         )
-    return names, rhs
+    return names, rhs_raw
 
 
 class StructuredAnalysisProblem(BaseModel):
     """
     Structured representation for synthetic or mutated statements so that the non-vacuity
-    `witness_statement` is mechanically derived from the EXACT SAME hypotheses as
-    `target_statement`, using core `_root_.Exists` and `_root_.And` (immune to `macro_rules` /
-    `infix` overrides on `∃` and `∧` — closes Astra Pass 5 H1 & M2!).
+    `witness_statement` is mechanically derived from the EXACT SAME typed binders and
+    hypotheses as `target_statement`, using core `_root_.Exists` and `_root_.And`.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -148,13 +329,10 @@ class StructuredAnalysisProblem(BaseModel):
     def to_problem_spec(self) -> ProblemSpec:
         binder_str = " ".join(self.binders)
         hyp_implication = " → ".join(f"({h})" for h in self.hypotheses)
-        # Right-nested `_root_.And` is structurally immune to `local infixr " ∧ "` overrides.
         conj = f"({self.hypotheses[-1]})"
         for h in reversed(self.hypotheses[:-1]):
             conj = f"(_root_.And ({h}) {conj})"
 
-        # Emit nested `_root_.Exists (fun (v : T) => ...)` directly so `macro_rules` on `∃`
-        # cannot alter existential elaboration (closes Astra Pass 5 H1!).
         flat_binders: list[tuple[str, str]] = []
         for b in self.binders:
             names, ty = _parse_explicit_typed_binder(b)
@@ -177,259 +355,100 @@ class StructuredAnalysisProblem(BaseModel):
         )
 
 
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch in "_'"
-
-
-def _scan_lean_code(src: str, start: int, stop_on_rbrace: bool = False) -> tuple[str, int]:
-    """
-    Full Lean 4 lexical stripper handling:
-      - `--` line comments
-      - Nested `/- ... -/` block comments
-      - Raw string literals `r#*"..."#*` (k >= 0 `#` chars, no backslash escaping — closes Astra Pass 5 H2!)
-      - Interpolated strings `s!"..."` and `m!"..."` with nested `{ ... }` expressions
-      - Regular double-quoted string literals `"..."`
-      - Single-quoted character literals `'\\.'` / `'[^'\\]'` (preserving identifier primes like `x'`)
-    """
-    out: list[str] = []
-    i = start
-    n = len(src)
-    brace_depth = 0
-
-    while i < n:
-        ch = src[i]
-        if stop_on_rbrace:
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                if brace_depth == 0:
-                    return "".join(out), i + 1
-                brace_depth -= 1
-
-        # 1. Line comment `-- ...`
-        if src[i : i + 2] == "--":
-            out.append(" ")
-            while i < n and src[i] != "\n":
-                i += 1
-            continue
-
-        # 2. Nested block comment `/- ... -/`
-        if src[i : i + 2] == "/-":
-            depth = 1
-            out.append(" ")
-            i += 2
-            while i < n and depth > 0:
-                if src[i : i + 2] == "/-":
-                    depth += 1
-                    i += 2
-                elif src[i : i + 2] == "-/":
-                    depth -= 1
-                    if depth == 0:
-                        out.append(" ")
-                    i += 2
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-            continue
-
-        # 3. Lean 4 raw string literal: `r#*"..."#*` (k >= 0 `#` chars, not preceded by identifier char!)
-        if ch == "r" and (i == 0 or not _is_ident_char(src[i - 1])):
-            j = i + 1
-            while j < n and src[j] == "#":
-                j += 1
-            if j < n and src[j] == '"':
-                hashes = j - (i + 1)
-                closing_seq = '"' + ("#" * hashes)
-                out.append(" ")
-                i = j + 1
-                while i < n:
-                    if src.startswith(closing_seq, i):
-                        out.append(" ")
-                        i += len(closing_seq)
-                        break
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-                continue
-
-        # 4. Interpolated string literal `s!"..."` or `m!"..."` (with nested `{ ... }` expressions!)
-        if (
-            ch in ("s", "m")
-            and i + 2 < n
-            and src[i + 1] == "!"
-            and src[i + 2] == '"'
-            and (i == 0 or not _is_ident_char(src[i - 1]))
-        ):
-            out.append(" ")
-            i += 3
-            while i < n:
-                c = src[i]
-                if c == "\\" and i + 1 < n:
-                    i += 2
-                elif c == "{":
-                    out.append(" ")
-                    inner_stripped, next_i = _scan_lean_code(src, i + 1, stop_on_rbrace=True)
-                    out.append(inner_stripped)
-                    out.append(" ")
-                    i = next_i
-                elif c == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    if c == "\n":
-                        out.append("\n")
-                    i += 1
-            continue
-
-        # 5. Single-quoted char literal (`'"'`, `'\''`, `'a'`) not preceded by identifier char
-        if ch == "'" and (i == 0 or not _is_ident_char(src[i - 1])):
-            if i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
-                out.append(" ")
-                i += 4
-                continue
-            if i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
-                out.append(" ")
-                i += 3
-                continue
-
-        # 6. Regular double-quoted string literal `"..."`
-        if ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                if src[i] == "\\" and i + 1 < n:
-                    i += 2
-                elif src[i] == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-            continue
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out), i
-
-
-def strip_lean_comments_and_strings(src: str) -> str:
-    """
-    Strip comments, raw strings (`r#*"..."#*`), interpolated strings (`s!"..."`),
-    regular strings, and char literals from Lean 4 source while preserving line numbers
-    and token boundaries (closes Astra H2, H6, M5, M6).
-    """
-    stripped, _ = _scan_lean_code(src, 0, stop_on_rbrace=False)
-    return stripped
-
-
-def _strip_lean_comments(src: str) -> str:
-    return strip_lean_comments_and_strings(src)
-
-
 def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
     """
-    Starting at `pos`, match an arbitrarily whitespace-separated parenthesized literal zero:
-    `0`, `(0)`, `( (0 : ℝ) )`, `((0 : Real))`, etc.
-    Returns `(matched, end_pos)` where `end_pos` sits right after the matching closing parens.
-    Rejects decimals (`0.5`), non-zero compound expressions (`(0 + 1)`), and identifiers (`0x`).
+    Recursive matcher for arbitrarily nested/spaced/typed literal zero expressions:
+      `0`, `(0)`, `( (0 : ℝ) )`, `((0) : ℝ)`, `((( 0 ) : ℝ))`, etc. (closes Astra Pass 5 M3 & Pass 6 M4).
+    Rejects decimals (`0.5`), compound expressions (`(0 + 1)`), and multi-digit literals (`10`, `01`).
     """
     n = len(text)
     i = pos
     while i < n and text[i].isspace():
         i += 1
-
-    open_count = 0
-    while i < n and text[i] == "(":
-        open_count += 1
-        i += 1
-        while i < n and text[i].isspace():
-            i += 1
-
-    if i >= n or text[i] != "0":
+    if i >= n:
         return False, pos
-    # Reject multi-digit numbers or identifiers like `00`, `01`, `0x1`, or decimals like `0.5`
-    if i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
-        return False, pos
-    if i + 1 < n and text[i + 1] == "." and i + 2 < n and text[i + 2].isdigit():
-        return False, pos
-    i += 1
 
-    # Optional type ascription `: <Type>` ONLY when inside at least one paren (e.g. `(0 : ℝ)`)
-    j = i
-    while j < n and text[j].isspace():
-        j += 1
-    if open_count > 0 and j < n and text[j] == ":" and not text.startswith(":=", j):
-        k = j + 1
-        while k < n and text[k].isspace():
-            k += 1
-        ty_start = k
-        while k < n and (text[k].isalnum() or text[k] in "_.ℝℚℤℕℂ"):
-            k += 1
-        if k > ty_start:
-            i = k
-
-    # Must match EXACTLY `open_count` closing parens (with arbitrary whitespace between them!)
-    closed = 0
-    while closed < open_count:
-        while i < n and text[i].isspace():
-            i += 1
-        if i >= n or text[i] != ")":
+    # Base case: bare `0`
+    if text[i] == "0":
+        if i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
             return False, pos
-        closed += 1
-        i += 1
+        if i + 1 < n and text[i + 1] == "." and i + 2 < n and text[i + 2].isdigit():
+            return False, pos
+        return True, i + 1
 
-    return True, i
+    # Recursive case: `(` <zero_expr> [ `:` <Type> ] `)`
+    if text[i] == "(":
+        ok_inner, end_inner = _match_parenthesized_zero_at(text, i + 1)
+        if not ok_inner:
+            return False, pos
+        j = end_inner
+        while j < n and text[j].isspace():
+            j += 1
+        # Optional type ascription `: <Type>` inside the parens (e.g. `((0) : ℝ)`)
+        if j < n and text[j] == ":" and not text.startswith(":=", j):
+            k = j + 1
+            while k < n and text[k].isspace():
+                k += 1
+            ty_start = k
+            while k < n and (text[k].isalnum() or text[k] in "_.ℝℚℤℕℂ"):
+                k += 1
+            if k == ty_start:
+                return False, pos
+            j = k
+            while j < n and text[j].isspace():
+                j += 1
+        if j < n and text[j] == ")":
+            return True, j + 1
+    return False, pos
 
 
 def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
     """
-    Precise literal-zero division/inverse detector (closes Astra M6 & Pass 5 M3):
-    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `y / ((0 : ℝ)) = 0`, `x / ( (0 : ℝ) )`, `0⁻¹`, `( (0 : ℝ) )⁻¹`.
+    Precise literal-zero division/inverse detector (closes Astra M6, Pass 5 M3 & Pass 6 M4):
+    - Catches `/ 0`, `(x / 0) = 0`, `x / 0 + 1 = 1`, `x / ( (0 : ℝ) )`, `x / ((0) : ℝ)`,
+      `0⁻¹`, and arbitrarily spaced `(   0   : ℝ)⁻¹` (no fixed 64-char lookback window!).
     - Does NOT falsely flag `x / (0 + 1)`, `x / (0 : ℝ) ^ 0`, `x / 0 ^ 0`, `10⁻¹`, or `x / 0.5`.
     """
     n = len(cleaned)
 
-    # 1. Literal zero followed by `⁻¹` (respecting arbitrarily spaced matching parens, rejecting `10⁻¹`).
+    # 1. Literal zero followed by `⁻¹` (unbounded balanced-paren scan backwards — no 64-char limit!)
     idx = 0
     while idx < n:
         pos = cleaned.find("⁻¹", idx)
         if pos == -1:
             break
-        # Walk backwards over whitespace and closing parens to find candidate start.
         j = pos - 1
         while j >= 0 and cleaned[j].isspace():
             j -= 1
-        close_parens = 0
-        while j >= 0 and cleaned[j] == ")":
-            close_parens += 1
-            j -= 1
-            while j >= 0 and cleaned[j].isspace():
-                j -= 1
-        # Scan backwards over optional type ascription and `0`, plus matching `(`
-        scan = j
-        # Find nearest `0` or `(` boundary up to 64 chars back and validate forward via `_match_parenthesized_zero_at`.
-        win_start = max(0, pos - 64)
-        for cand in range(win_start, pos):
-            if cand > 0 and (cleaned[cand - 1].isalnum() or cleaned[cand - 1] in "_."):
-                continue
-            ok, end_p = _match_parenthesized_zero_at(cleaned, cand)
+        cand_start: int | None = None
+        if j >= 0 and cleaned[j] == ")":
+            depth = 1
+            k = j - 1
+            while k >= 0 and depth > 0:
+                if cleaned[k] == ")":
+                    depth += 1
+                elif cleaned[k] == "(":
+                    depth -= 1
+                k -= 1
+            if depth == 0:
+                cand_start = k + 1
+        elif j >= 0 and cleaned[j] == "0":
+            if j == 0 or not (cleaned[j - 1].isalnum() or cleaned[j - 1] in "_."):
+                cand_start = j
+
+        if cand_start is not None:
+            ok, end_p = _match_parenthesized_zero_at(cleaned, cand_start)
             if ok and cleaned[end_p:pos].strip() == "":
-                return True, cleaned[:cand].count("\n") + 1
+                return True, cleaned[:cand_start].count("\n") + 1
         idx = pos + 2
 
-    # 2. Division `/` followed by literal zero (bare or arbitrarily spaced nested parens),
-    #    excluding higher-precedence `^` (e.g. `x / (0 : ℝ) ^ 0 = x / 1` — Astra Pass 5 M3!).
+    # 2. Division `/` followed by literal zero (bare or arbitrarily nested/typed parens),
+    #    excluding higher-precedence `^` (e.g. `x / (0 : ℝ) ^ 0 = x / 1`).
     for m in re.finditer(r"(?<!/)/(?![/*])", cleaned):
         ok, end_p = _match_parenthesized_zero_at(cleaned, m.end())
         if not ok:
             continue
         tail = cleaned[end_p:].lstrip()
-        # Exponentiation `^` binds tighter than `/`, so `x / 0 ^ 0` is `x / (0 ^ 0)`, NOT `x / 0`!
         if tail.startswith("^"):
             continue
         return True, cleaned[: m.start()].count("\n") + 1
@@ -516,7 +535,7 @@ _JUNK_VALUE_RULES: list[tuple[str, str, str, re.Pattern[str], re.Pattern[str], s
 def screen_mathlib_junk_values(statement: str) -> JunkValueReport:
     """
     Screen a Lean 4 mathematical analysis statement for Mathlib total-default / junk-value traps
-    (Section 5.3; closes Astra M6 & Pass 5 M3).
+    (Section 5.3; closes Astra M6, Pass 5 M3 & Pass 6 M4).
     """
     cleaned = strip_lean_comments_and_strings(statement)
     findings: list[JunkValueFinding] = []
@@ -595,7 +614,7 @@ def verify_non_vacuity(
     witness_candidate_code: str,
 ) -> tuple[bool, str]:
     """
-    Bound non-vacuity verifier (Section 5.2; closes Astra H9 & Pass 5 H1):
+    Bound non-vacuity verifier (Section 5.2; closes Astra H9, Pass 5 H1 & Pass 6 H1):
     Accepts ONLY a `StructuredAnalysisProblem` whose `witness_statement` is mechanically
     derived from the exact same typed binders and hypotheses via `_root_.Exists` and `_root_.And`.
     """

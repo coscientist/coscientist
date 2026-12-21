@@ -834,3 +834,175 @@ def test_pass5_gate2_h3_h4_h5_h6_m4_regressions(tmp_path: Path) -> None:
         )
     assert gate2_free_smoke._is_valid_signed_https_url("https://example.com:99999/adapter.safetensors") is False
     assert gate2_free_smoke._is_valid_signed_https_url("https://example.com:443/adapter.safetensors") is True
+
+
+def test_pass6_gate2_c1_h3_h4_m1_m2_l3_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 6 Gate 2 regressions:
+      - C1: Late service session-identity drift during final sample MUST NOT delete foreign session and MUST fail gate!
+      - H3: Real SDK `FiretitanSamplingClient` clearing `_loop_thread=None` while thread is alive, OR suppressing transport close exception, MUST fail gate & block delete!
+      - H4: Delayed `get_stop_sequences()` exceeding deadline MUST NOT submit sample()!
+      - M1/M2: Delayed `from_reserved` closed during teardown; blocked `service.delete_training_session()` MUST NOT spawn concurrent REST fallback!
+      - L3: Whitespace-only or numeric `checkpointName` rejected!
+    """
+    import asyncio
+    import threading
+    from fireworks.training.sdk.client import FiretitanSamplingClient
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) C1: Service identity mutates to `ts-different` during final sample -> MUST NOT delete `ts-different`!
+    sdk_c1, ev_c1 = _make_sdk_faithful_double()
+    orig_svc_c1 = sdk_c1["FiretitanServiceClient"]
+    sample_count = {"n": 0}
+
+    class _DriftingSvc(orig_svc_c1):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            orig_sample = s.sample
+
+            def _drift_sample(**kw):
+                sample_count["n"] += 1
+                res = orig_sample(**kw)
+                if sample_count["n"] == 2:
+                    self.training_session_name = "accounts/sunghyuncho/trainingSessions/ts-different"
+                return res
+
+            s.sample = _drift_sample
+            return s
+
+    sdk_c1["FiretitanServiceClient"] = _DriftingSvc
+    r_c1 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c1_drift", "Approved", sdk_factory=sdk_c1)
+    assert r_c1["session_identity_drift"] is True
+    assert r_c1["evaluation"]["gate_passed"] is False
+    assert "ts-different" not in str(ev_c1["deleted_sessions"])
+
+    # (b) H3a: Real SDK sampler whose `close(drain_timeout_s=0)` clears `_loop_thread=None` while thread stays alive!
+    sdk_h3a, ev_h3a = _make_sdk_faithful_double()
+    orig_svc_h3a = sdk_h3a["FiretitanServiceClient"]
+    release_t = threading.Event()
+    alive_t = threading.Thread(target=lambda: release_t.wait(timeout=5.0), daemon=True)
+    alive_t.start()
+
+    class _NullingCloseSampler:
+        def __init__(self, inner):
+            self._inner = inner
+            self._loop_thread = alive_t
+            self._pending_lock = threading.Lock()
+            self._pending = set()
+
+        def sample(self, **kw):
+            return self._inner.sample(**kw)
+
+        def close(self, drain_timeout_s=0.0):
+            # Mimics FiretitanSamplingClient._shutdown_loop() clearing self._loop_thread = None even when alive!
+            self._loop_thread = None
+
+    class _NullingSvc(orig_svc_h3a):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _NullingCloseSampler(super().create_sampling_client(model_path=model_path, tokenizer=tokenizer))
+
+    sdk_h3a["FiretitanServiceClient"] = _NullingSvc
+    try:
+        r_h3a = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "h3a", "Approved", cleanup_timeout_s=0.12, sdk_factory=sdk_h3a
+        )
+        assert r_h3a["pending_work_before_delete"] is True
+        assert r_h3a["session_deleted"] is False
+        assert ev_h3a["deleted_sessions"] == []
+        assert r_h3a["evaluation"]["gate_passed"] is False
+    finally:
+        release_t.set()
+        alive_t.join(timeout=1.0)
+
+    # (c) H3b: Real `FiretitanSamplingClient` suppressing transport `aclose()` error MUST fail gate!
+    sdk_h3b, _ = _make_sdk_faithful_double()
+
+    class _FailingAcloseTransport:
+        async def sample_async(self, *a, **kw):
+            return SimpleNamespace(sequences=[SimpleNamespace(tokens=[1, 2, 200006])])
+
+        async def aclose(self):
+            raise RuntimeError("transport aclose failed inside SDK")
+
+        def close(self):
+            pass
+
+    def _make_real_failing_close_sampler():
+        rs = FiretitanSamplingClient.__new__(FiretitanSamplingClient)
+        rs._closed = False
+        rs._pending_lock = threading.Lock()
+        rs._pending = set()
+        rs._loop = None
+        rs._loop_thread = None
+        rs._drain_thread = None
+        rs._loop_lock = threading.Lock()
+        rs.deployment_sampler = _FailingAcloseTransport()
+        rs._check_topk_prompt_logprobs_supported = lambda *a, **kw: None
+        rs._aclose_sampler = rs.deployment_sampler.aclose
+        rs._sample_async_impl = rs.deployment_sampler.sample_async
+        return rs
+
+    orig_svc_h3b = sdk_h3b["FiretitanServiceClient"]
+
+    class _RealFailCloseSvc(orig_svc_h3b):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _make_real_failing_close_sampler()
+
+    sdk_h3b["FiretitanServiceClient"] = _RealFailCloseSvc
+    r_h3b = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h3b", "Approved", sdk_factory=sdk_h3b)
+    assert len(r_h3b["sampler_close_errors"]) >= 1
+    assert r_h3b["evaluation"]["gate_passed"] is False
+
+    # (d) H4: Delayed `get_stop_sequences()` exceeding deadline MUST NOT call `sample()`!
+    sdk_h4, ev_h4 = _make_sdk_faithful_double()
+    orig_br = sdk_h4["build_renderer"]
+
+    def _slow_stop_br(tok, model, name):
+        r = orig_br(tok, model, name)
+        def _slow_stops():
+            time.sleep(0.12)
+            return [200006]
+        r.get_stop_sequences = _slow_stops
+        return r
+
+    sdk_h4["build_renderer"] = _slow_stop_br
+    r_h4 = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "h4_stop", "Approved", run_timeout_s=0.08, op_timeout_s=0.05, sdk_factory=sdk_h4
+    )
+    assert "sample" not in ev_h4["call_trace"]
+    assert r_h4["evaluation"]["gate_passed"] is False
+
+    # (e) M2: Blocked `service.delete_training_session()` MUST NOT run concurrent REST fallback!
+    sdk_m2, ev_m2 = _make_sdk_faithful_double()
+    orig_svc_m2 = sdk_m2["FiretitanServiceClient"]
+    release_del = threading.Event()
+
+    class _BlockedDelSvc(orig_svc_m2):  # type: ignore[valid-type,misc]
+        def delete_training_session(self):
+            release_del.wait(timeout=5.0)
+
+    sdk_m2["FiretitanServiceClient"] = _BlockedDelSvc
+    try:
+        r_m2 = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "m2_del", "Approved", cleanup_timeout_s=0.12, sdk_factory=sdk_m2
+        )
+        assert r_m2["session_deleted"] is False
+        assert r_m2["session_delete_fallback_used"] is False
+        assert ev_m2["deleted_sessions"] == []
+        assert r_m2["evaluation"]["gate_passed"] is False
+    finally:
+        release_del.set()
+
+    # (f) L3: Whitespace-only and numeric `checkpointName` rejected alongside exact `name`!
+    sname = "accounts/sunghyuncho/trainingSessions/ts-abc"
+    rid = "run-0123456789abcdef0123456789abcdef"
+    qual = "s1-1234abcd"
+    for bad_cname in ("   ", 12345):
+        with pytest.raises(RuntimeError, match="Malformed"):
+            gate2_free_smoke._select_exact_promotion_row(
+                [{"name": f"{sname}/checkpoints/{rid}-{qual}", "checkpointName": bad_cname, "promotable": True}],
+                session_name=sname,
+                run_id=rid,
+                qualified_name=qual,
+            )

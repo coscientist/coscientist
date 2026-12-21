@@ -93,14 +93,19 @@ class TurnTrace(BaseModel):
     grade_error: str | None = None
     infrastructure_failure: bool = False
 
-    @field_validator("completion_logprobs")
+    @field_validator("completion_logprobs", mode="before")
     @classmethod
-    def _validate_finite_logprobs(cls, v: tuple[float, ...] | None) -> tuple[float, ...] | None:
-        if v is not None:
-            for idx, lp in enumerate(v):
-                if isinstance(lp, bool) or not math.isfinite(float(lp)):
-                    raise ValueError(f"Non-finite completion_logprob at index {idx}: {lp!r}")
-        return v
+    def _validate_finite_logprobs(cls, v: object) -> object:
+        if v is None:
+            return None
+        if not isinstance(v, (list, tuple)):
+            raise ValueError("completion_logprobs must be a sequence of finite floats.")
+        validated: list[float] = []
+        for idx, lp in enumerate(v):
+            if isinstance(lp, bool) or not isinstance(lp, (int, float)) or not math.isfinite(float(lp)):
+                raise ValueError(f"Non-finite or boolean completion_logprob at index {idx}: {lp!r}")
+            validated.append(float(lp))
+        return tuple(validated)
 
 
 class RepairProposal(BaseModel):

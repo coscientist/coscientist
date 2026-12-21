@@ -27,7 +27,9 @@ _SOURCE_SORRY_RE = re.compile(
     r")(?![A-Za-z0-9_'])"
 )
 _WARN_SORRY_DISABLE_RE = re.compile(r"\bset_option\s+(?:warn\.sorry|debug\.skipKernelTC)\b")
-_SPEC_META_CMD_RE = re.compile(r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC)(?![A-Za-z0-9_'])")
+_SPEC_META_CMD_RE = re.compile(
+    r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC|axiom|unsafe|partial)(?![A-Za-z0-9_'])"
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -951,11 +953,17 @@ class TrustedGrader:
 
             assert payload is not None
             err_msg = payload.get("error") or f"coscientist-checker rejected candidate (rc={ver_sb.returncode})."
+            is_spec_phase_rejection = (
+                err_msg.startswith("Locked Spec")
+                or err_msg.startswith("Spec integrity violation")
+                or err_msg.startswith("Locked expected statement")
+                or "in Locked Spec:" in err_msg
+            )
             return GradeResult(
                 **base_fields,
-                outcome=GradeOutcome.REJECTED,
+                outcome=GradeOutcome.SPEC_ERROR if is_spec_phase_rejection else GradeOutcome.REJECTED,
                 verified=False,
-                failure_phase="kernel_verify",
+                failure_phase="spec_verify" if is_spec_phase_rejection else "kernel_verify",
                 sandbox_backend=ver_sb.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_olean_sha256_before=spec_olean_sha_before,

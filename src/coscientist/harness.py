@@ -814,9 +814,10 @@ def run_2x2_factorial(
             if dec.usage.infrastructure_failures > 0:
                 infra_counts[key] += dec.usage.infrastructure_failures
 
-        # Exclude any pair where an infrastructure fault, spec error, or prompt-exceeds-budget invalidated a cell (Astra H13, Pass 4 & Pass 5 H7).
+        # Exclude any pair where an infrastructure fault, spec error, budget overrun, or prompt-exceeds-budget invalidated a cell (Astra H13, Pass 4, Pass 5 H7 & Pass 6 M3).
         if any(
             dec.usage.infrastructure_failures > 0
+            or dec.usage.budget_overrun
             or dec.termination_reason in (
                 TerminationReason.INFRASTRUCTURE_FAILURE,
                 TerminationReason.PROMPT_EXCEEDS_BUDGET,

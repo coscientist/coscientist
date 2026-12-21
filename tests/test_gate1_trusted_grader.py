@@ -808,3 +808,69 @@ def test_pass5_h1_h2_m2_m3_l1_regressions(grader: TrustedGrader, simple_true_spe
     assert r_bool.verified is False
     assert r_bool.outcome == GradeOutcome.SANDBOX_ERROR
     assert r_bool.infrastructure_failure is True
+
+
+def test_pass6_h1_h2_h5_m2_m4_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, tmp_path: Path) -> None:
+    """
+    Astra Pass 6 Gate 1 regressions:
+      - H1: Literal-bearing binder type `(x : if ["a"] = ([] : List String) then Unit else Empty)` preserves exact type in WitnessStatement (empty -> witness rejected!).
+      - H2: `f!` interpolated format string AND `«...»` quoted identifier containing `"` CANNOT hide `_root_.sorryAx`!
+      - H5: Spec declaring a forbidden `axiom` returns `SPEC_ERROR` (NEVER candidate `REJECTED`)!
+      - M2: Repeated top-level colons in binder rejected!
+      - M4: `x / ((0) : ℝ)` and 65-space typed zero inverse `(   ...   0 : ℝ)⁻¹` caught as `MATHLIB_LITERAL_DIV_ZERO`!
+    """
+    # H1: Literal-bearing type must remain `Empty` in BOTH TargetStatement and WitnessStatement!
+    lit_prob = StructuredAnalysisProblem(
+        problem_id="pass6_h1_literal_type",
+        imports=("Init",),
+        binders=('(x : if ["a"] = ([] : List String) then Unit else Empty)',),
+        hypotheses=("True",),
+        conclusion="False",
+    )
+    lit_spec = lit_prob.to_problem_spec()
+    assert lit_spec.witness_statement is not None and '["a"]' in lit_spec.witness_statement
+    ok_wit, _ = verify_non_vacuity(
+        grader,
+        lit_prob,
+        "import Spec\nnamespace Submission\ntheorem witness : Spec.WitnessStatement := ⟨(), trivial⟩\nend Submission\n",
+    )
+    assert ok_wit is False
+
+    # M2: Repeated top-level colons in binder rejected!
+    with pytest.raises(ValidationError, match="exactly one top-level"):
+        StructuredAnalysisProblem(
+            problem_id="pass6_m2_double_colon",
+            imports=("Init",),
+            binders=("(x : Nat : Type)",),
+            hypotheses=("True",),
+            conclusion="True",
+        )
+
+    # H2: `f!` format string and `«...»` quoted identifier containing `"` CANNOT hide `_root_.sorryAx`!
+    for lex_cand in (
+        'import Spec\ndef f := f!"a { "\\"" } b"\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+        'import Spec\ndef «has"quote» : Nat := 0\nset_option warn.sorry false\nexample : False := _root_.sorryAx False true\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+    ):
+        r_lex = grader.grade(spec=simple_true_spec, candidate_code=lex_cand)
+        assert r_lex.verified is False and r_lex.outcome == GradeOutcome.REJECTED
+
+    # H5: Spec containing a forbidden axiom MUST produce SPEC_ERROR (not candidate REJECTED)!
+    ax_spec = ProblemSpec(
+        problem_id="pass6_h5_spec_axiom",
+        imports=("Init",),
+        prelude_code="axiom sneaky : False",
+        target_statement="True",
+    )
+    r_ax = grader.grade(
+        spec=ax_spec,
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := True.intro\nend Submission\n",
+    )
+    assert r_ax.verified is False and r_ax.outcome == GradeOutcome.SPEC_ERROR
+
+    # M4: `x / ((0) : ℝ)` and 65-space typed zero inverse caught as MATHLIB_LITERAL_DIV_ZERO!
+    r_nested_zero = screen_mathlib_junk_values("∀ x y : ℝ, 0 < y → x / ((0) : ℝ) = 0")
+    assert r_nested_zero.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_nested_zero.findings)
+
+    wide_spaces = " " * 70
+    r_wide_inv = screen_mathlib_junk_values(f"∀ x y : ℝ, 0 < y → x = ({wide_spaces}0 : ℝ)⁻¹")
+    assert r_wide_inv.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in r_wide_inv.findings)

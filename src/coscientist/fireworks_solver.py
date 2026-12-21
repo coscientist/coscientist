@@ -27,14 +27,13 @@ class GuardedFreeSessionSolver:
     Free Serverless Training session (`training_tier="free"`, $0 active-session sampling).
 
     Security, lifecycle & methodology invariants:
-      - Checks wall-clock `deadline_s` BEFORE creating any sampler, BEFORE admission probe,
-        AND AFTER admission probe right before calling `sampler.sample(...)` (Astra H11 & Pass 5 H6).
-      - Retains timed-out/pending SDK futures in `_active_sdk_futures` until they actually
-        complete (never drops tracking before cancellation — Astra Pass 5 M1).
-      - Rejects non-finite (`NaN`/`inf`) completion logprobs before returning (Astra Pass 5 M5).
-      - `close(timeout_s=...)` cancels all tracked futures, calls `close_sampler_synchronously`
-        (`drain_timeout_s=0.0`), and waits for ALL workers, SDK futures, and sampler threads to
-        finish BEFORE returning (Astra Pass 4 & Pass 5 H3).
+      - Pre-computes prompt, stop sequences, and SamplingParams BEFORE admission probe & lock
+        and re-checks `deadline_s` AFTER every step (closes Astra H11, Pass 5 H6 & Pass 6 H4).
+      - Never holds `_lock` across slow admission probes or blocking sample submissions so
+        `close()` can immediately mark closed and shut down samplers without lock contention.
+      - Retains closed sampler references in `_closed_samplers` so `has_pending_work()`
+        always observes lingering SDK threads/loops even after `_sampler` is cleared (Astra Pass 6 H3).
+      - Retains timed-out SDK futures until actually done and rejects non-finite logprobs.
     """
 
     def __init__(
@@ -60,6 +59,7 @@ class GuardedFreeSessionSolver:
         self.temperature = temperature
         self.max_completion_cap = max_completion_cap
         self._sampler: Any = None
+        self._closed_samplers: list[Any] = []
         self._closed: bool = False
         self._lock = threading.RLock()
         self._idle_cond = threading.Condition(self._lock)
@@ -71,7 +71,13 @@ class GuardedFreeSessionSolver:
         with self._lock:
             if self._closed:
                 raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver is closed.")
-            self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+            if self._sampler is not None:
+                return self._sampler
+        # Run admission check outside lock; bind under lock.
+        self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+        with self._lock:
+            if self._closed:
+                raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver is closed.")
             if self._sampler is None:
                 self._sampler = self.service.create_sampling_client(
                     model_path=self.checkpoint_path,
@@ -95,8 +101,8 @@ class GuardedFreeSessionSolver:
                 return True
             if any(not is_sdk_future_done(f) for f in self._active_sdk_futures.values()):
                 return True
-            sampler = self._sampler
-        return sampler_has_pending_work(sampler)
+            samplers = [s for s in ([self._sampler] + list(self._closed_samplers)) if s is not None]
+        return any(sampler_has_pending_work(s) for s in samplers)
 
     def cancel_in_flight(self) -> None:
         """Proactively cancel any currently pending SDK sample futures (outside lock to avoid callback deadlock)."""
@@ -137,7 +143,7 @@ class GuardedFreeSessionSolver:
             self._in_flight_generates += 1
 
         try:
-            # Enforce deadline BEFORE creating a sampler or building a prompt (Astra H11)!
+            # Enforce deadline BEFORE creating a sampler or building a prompt!
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline already expired before sampling.")
 
@@ -158,6 +164,17 @@ class GuardedFreeSessionSolver:
 
             max_tokens = max(1, min(int(remaining_tokens), self.max_completion_cap))
 
+            # Pre-compute stop sequences & SamplingParams BEFORE admission probe and check deadline (Astra Pass 6 H4)!
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                raise TimeoutError("Wall-clock deadline expired before constructing sampling params.")
+            stop_seqs = self.renderer.get_stop_sequences()
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                raise TimeoutError("Wall-clock deadline expired while fetching stop sequences.")
+            sampling_params = self._tinker.SamplingParams(
+                max_tokens=max_tokens,
+                temperature=self.temperature,
+                stop=stop_seqs,
+            )
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired before sampling submission.")
 
@@ -168,24 +185,31 @@ class GuardedFreeSessionSolver:
                     with self._lock:
                         if self._closed or self._sampler is not sampler:
                             raise BillingGuardError("BLOCKED: Solver closed before sample() submission.")
-                        if deadline_s is not None and time.monotonic() >= deadline_s:
-                            raise TimeoutError("Wall-clock deadline expired inside sampling worker.")
-                        # Fresh synchronized fail-closed billing & liveness reconciliation right before sample()!
-                        self.guard.assert_free_sampling_allowed(self.checkpoint_path)
-                        # Re-check deadline AFTER admission probe returns so a slow probe never allows post-deadline sample (Astra Pass 5 H6)!
-                        rem_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
-                        if rem_s <= 0:
-                            raise TimeoutError("Wall-clock deadline expired during admission probe before sample().")
-                        sdk_fut = sampler.sample(
-                            prompt=prompt,
-                            num_samples=1,
-                            sampling_params=self._tinker.SamplingParams(
-                                max_tokens=max_tokens,
-                                temperature=self.temperature,
-                                stop=self.renderer.get_stop_sequences(),
-                            ),
-                        )
+                    if deadline_s is not None and time.monotonic() >= deadline_s:
+                        raise TimeoutError("Wall-clock deadline expired inside sampling worker.")
+
+                    # Fresh admission check OUTSIDE `_lock` so close() is never blocked by slow probes (Astra Pass 6 H4)!
+                    self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+
+                    # Re-check closed state AND deadline right before calling sampler.sample()!
+                    with self._lock:
+                        if self._closed or self._sampler is not sampler:
+                            raise BillingGuardError("BLOCKED: Solver closed during admission probe.")
+                    rem_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
+                    if rem_s <= 0:
+                        raise TimeoutError("Wall-clock deadline expired during admission probe before sample().")
+
+                    # Submit OUTSIDE `_lock` so blocking submissions cannot block close() (Astra Pass 6 H4)!
+                    sdk_fut = sampler.sample(
+                        prompt=prompt,
+                        num_samples=1,
+                        sampling_params=sampling_params,
+                    )
+                    with self._lock:
                         fid = self._register_sdk_future(sdk_fut)
+                        if self._closed or self._sampler is not sampler:
+                            cancel_sdk_future(sdk_fut)
+                            raise BillingGuardError("BLOCKED: Solver closed concurrently with sample() submission.")
 
                     wait_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
                     return future_result_once(sdk_fut, wait_s)
@@ -194,7 +218,6 @@ class GuardedFreeSessionSolver:
                         cancel_sdk_future(sdk_fut)
                     raise
                 finally:
-                    # Only stop tracking once the SDK future is actually done (closes Astra Pass 5 M1)!
                     if sdk_fut is not None and fid is not None and is_sdk_future_done(sdk_fut):
                         with self._lock:
                             self._active_sdk_futures.pop(fid, None)
@@ -259,13 +282,15 @@ class GuardedFreeSessionSolver:
     def close(self, *, timeout_s: float = 15.0) -> None:
         """
         Synchronously close the solver and abort/drain ALL pending SDK requests, background
-        transports, and worker threads so ZERO work remains live before session deletion (Astra Pass 4 & Pass 5 H3).
+        transports, and worker threads so ZERO work remains live before session deletion (Astra Pass 6 H3/H4).
         """
         close_deadline = time.monotonic() + max(0.1, timeout_s)
         with self._lock:
             self._closed = True
             sampler = self._sampler
             self._sampler = None
+            if sampler is not None and sampler not in self._closed_samplers:
+                self._closed_samplers.append(sampler)
             sdk_futs = list(self._active_sdk_futures.values())
 
         for sdk_fut in sdk_futs:
@@ -290,7 +315,6 @@ class GuardedFreeSessionSolver:
         # Wait until EVERY in-flight generate() call, worker thread, and SDK future has exited!
         with self._idle_cond:
             while True:
-                # Prune any futures that completed while waiting.
                 for fid, sf in list(self._active_sdk_futures.items()):
                     if is_sdk_future_done(sf):
                         self._active_sdk_futures.pop(fid, None)

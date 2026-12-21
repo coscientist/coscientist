@@ -11,7 +11,7 @@ from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 # Matches Unicode Lean identifiers (including Greek letters like ε, δ, α, β — closes Astra H8).
 _IDENT_RE = re.compile(r"[^\W\d_][\w']*|\b_[\w']+", re.UNICODE)
-_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s*([^,=>]+?)(,|\s=>)")
+_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s*([^,=>]+?)\s*(,|=>)")
 
 
 def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter: list[int]) -> str:
@@ -71,19 +71,28 @@ def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter:
 
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, punctuation spacing (`,`, `→`, `↔`, `:`),
+    Canonicalize comments, whitespace, arithmetic/logical/binder punctuation spacing
+    (`,`, `:`, `→`, `↔`, `=>`, `≤`, `≥`, `≠`, `=`, `<`, `>`, `+`, `*`, `/`, `^`, `)(`),
     and bound variable names (`∀`/`∃`/`fun`, parenthesized or unparenthesized,
-    ASCII or Greek/Unicode) for statement fingerprinting (closes Astra H8 & Pass 5 H8).
+    ASCII or Greek/Unicode) for statement fingerprinting (closes Astra H8, Pass 5 H8 & Pass 6 H6).
     """
     cleaned = strip_lean_comments_and_strings(statement)
     text = re.sub(r"\s+", " ", cleaned).strip()
-    # Canonicalize punctuation/operator spacing BEFORE quantifier binder matching so
-    # `∀ f : ℝ → ℝ,Continuous f` and `∀ f : ℝ → ℝ, Continuous f` normalize identically!
-    text = re.sub(r"\s*,\s*", ", ", text)
-    text = re.sub(r"\s*→\s*", " → ", text)
-    text = re.sub(r"\s*↔\s*", " ↔ ", text)
+    # Normalize operator, binder, and punctuation spacing BEFORE quantifier binder matching.
+    text = re.sub(r"\)\s*\(", ") (", text)
     text = re.sub(r"\(\s+", "(", text)
     text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"\s*,\s*", ", ", text)
+    for op in ("=>", "→", "↔", "≤", "≥", "≠", "=", "<", ">", "+", "*", "/", "^"):
+        text = re.sub(rf"\s*{re.escape(op)}\s*", f" {op} ", text)
+    # Restore compound ASCII operators that might have been split by single-char normalization.
+    text = re.sub(r"=\s*>", "=>", text)
+    text = re.sub(r":\s*=", ":=", text)
+    text = re.sub(r"<\s*=", "<=", text)
+    text = re.sub(r">\s*=", ">=", text)
+    text = re.sub(r"!\s*=", "!=", text)
+    text = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", text)
+    text = re.sub(r"\s+", " ", text).strip()
 
     var_map: dict[str, str] = {}
     counter = [0]
@@ -91,7 +100,9 @@ def normalize_lean_statement(statement: str) -> str:
     def _sub_quant(m: re.Match[str]) -> str:
         quant, bseg, sep = m.group(1), m.group(2).strip(), m.group(3)
         new_seg = _canonicalize_binders_in_segment(bseg, var_map, counter)
-        return f"{quant} {new_seg}{sep}"
+        if sep == "=>":
+            return f"{quant} {new_seg} =>"
+        return f"{quant} {new_seg},"
 
     text = _QUANT_BINDER_RE.sub(_sub_quant, text)
     for orig, canon in sorted(var_map.items(), key=lambda kv: len(kv[0]), reverse=True):

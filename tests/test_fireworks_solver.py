@@ -618,3 +618,61 @@ def test_pass10_h105_opaque_sampler_without_route_rejected() -> None:
     assert samples["n"] == 0
     assert closed["flag"] is True
     solver.close()
+
+
+def test_pass11_l112_settled_sample_timeout_preserved() -> None:
+    """Astra Pass 11 L11.2: Immediately settled TimeoutError from sampler.sample().result() propagates verbatim!"""
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    session_name = "accounts/sunghyuncho/trainingSessions/ts-l112"
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name=session_name,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    class _ImmediateTimeoutSampler:
+        def __init__(self, route: str) -> None:
+            self.deployment_sampler = SimpleNamespace(model=route)
+
+        def sample(self, **kw):
+            def _boom(timeout=None):
+                raise TimeoutError("custom immediate sampler timeout")
+
+            return SimpleNamespace(result=_boom)
+
+        def close(self) -> None:
+            pass
+
+    class _Svc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _ImmediateTimeoutSampler(f"{session_name}/checkpoints/{model_path}")
+
+    class _R:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    solver = GuardedFreeSessionSolver(
+        guard=guard,
+        service=_Svc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_R(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    with pytest.raises(TimeoutError, match="custom immediate sampler timeout"):
+        solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 10.0)
+    solver.close()

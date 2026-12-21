@@ -1053,7 +1053,7 @@ def test_pass9_gate3_c91_h91_h92_h94_m92_m93_regressions(tmp_path: Path) -> None
         orig_bgp = r.build_generation_prompt
 
         def _slow_bgp(msgs):
-            time.sleep(0.17)
+            time.sleep(0.85)
             return orig_bgp(msgs)
 
         r.build_generation_prompt = _slow_bgp
@@ -1067,7 +1067,7 @@ def test_pass9_gate3_c91_h91_h92_h94_m92_m93_regressions(tmp_path: Path) -> None
     )
     assert ev_slow_pre["reserved_sessions"] == []
     assert r_pre["gate_passed"] is False
-    assert time.monotonic() - t0 < 0.20
+    assert time.monotonic() - t0 < 0.75
 
     # (d) H9.2: Synchronous `CancelledError` from solver sampler close caught cleanly & persisted!
     sdk_h92, ev_h92 = _make_gate3_sdk_double()
@@ -1236,3 +1236,184 @@ def test_pass10_gate3_h102_h103_l102_l104_regressions(tmp_path: Path) -> None:
     )
     assert any("g3 custom settled timeout" in e for e in r_l104["cleanup_errors"])
     assert not any("exceeded deadline" in e for e in r_l104["cleanup_errors"])
+
+
+def test_pass11_gate3_h111_m111_m113_l112_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 11 Gate 3 regressions:
+      - H11.1: Telemetry HTTP pool lazily created during `holder.close()` with failing HTTP `close()`
+               AND service with no `close()` method BOTH block deletion & fail gate!
+      - M11.1: Tampering cached `meta.json` (1-hex-char flip OR consistent fake `target_canonical_expr`
+               + `target_expr_sha256`) CANNOT bypass Gate 3 duplicate rejection!
+      - M11.3: Provable case labeled `ground_truth="DISPROVED"` yielding kernel-verified `PROVED`
+               invalidates the diagnostic pair (`ground_truth_contradiction_problems=1`, `gate_passed=False`)!
+      - L11.2: Immediately settled `TimeoutError` from sampler does NOT get misreported as deadline overrun!
+    """
+    import asyncio
+    import hashlib
+    import json
+    import os
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p11")
+    case1 = _make_gate3_case()
+
+    # (a) H11.1a: Telemetry pool lazily created during holder.close() with failing HTTP client
+    sdk_tel, ev_tel = _make_gate3_sdk_double()
+    orig_svc_tel = sdk_tel["FiretitanServiceClient"]
+
+    class _LateFailClient:
+        def is_closed(self) -> bool:
+            return False
+
+        async def close(self) -> None:
+            raise RuntimeError("g3 telemetry http aclose failed")
+
+    class _LateTelPool:
+        def __init__(self) -> None:
+            self._closed = False
+            self._clients = [_LateFailClient()]
+            self._retired_clients: list[object] = []
+
+        async def close(self) -> None:
+            self._closed = True
+            cs = [*self._clients, *self._retired_clients]
+            self._clients = []
+            self._retired_clients = []
+            await asyncio.gather(*(c.close() for c in cs), return_exceptions=True)
+
+    class _LateTelHolder:
+        def __init__(self) -> None:
+            self._closed = False
+            self._transport_closed = False
+            self._client_pools: dict[str, object] = {}
+            self._auxiliary_pools: list[object] = []
+
+        def _create_client_connection_pool(self):
+            return _LateTelPool()
+
+        def close(self) -> None:
+            self._closed = True
+            p = self._create_client_connection_pool()
+            self._client_pools["telemetry"] = p
+            self._transport_closed = True
+            asyncio.run(p.close())
+
+    class _TelSvcG3(orig_svc_tel):  # type: ignore[valid-type,misc]
+        def __init__(self, session_name: str):
+            super().__init__(session_name)
+            self.holder = _LateTelHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_tel["FiretitanServiceClient"] = _TelSvcG3
+    r_tel = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h111_g3_tel", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_tel
+    )
+    assert r_tel["service_closed"] is False
+    assert r_tel["pending_work_before_delete"] is True
+    assert r_tel["session_deleted"] is False
+    assert ev_tel["deleted_sessions"] == []
+    assert r_tel["gate_passed"] is False
+
+    # (b) H11.1b: Service exposing NO `close()` method blocks deletion & fails gate!
+    sdk_nc, ev_nc = _make_gate3_sdk_double()
+    orig_svc_nc = sdk_nc["FiretitanServiceClient"]
+
+    class _NoCloseG3Svc(orig_svc_nc):  # type: ignore[valid-type,misc]
+        close = None  # type: ignore[assignment]
+
+    sdk_nc["FiretitanServiceClient"] = _NoCloseG3Svc
+    r_nc = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h111_g3_nc", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_nc
+    )
+    assert r_nc["service_closed"] is False
+    assert r_nc["pending_work_before_delete"] is True
+    assert r_nc["session_deleted"] is False
+    assert ev_nc["deleted_sessions"] == []
+    assert r_nc["gate_passed"] is False
+
+    # (c) M11.1: Tampering cached `meta.json` (both target_canonical_expr + target_expr_sha256)
+    #     CANNOT defeat Gate 3 duplicate rejection!
+    s_dup1 = ProblemSpec(problem_id="p11_dup1", imports=("Init",), target_statement="∀ x y : Nat, x + y = y + x")
+    s_dup2 = ProblemSpec(problem_id="p11_dup2", imports=("Init",), target_statement="∀ a : Nat, ∀ b : Nat, a + b = b + a")
+    p_dup2 = grader.prepare_locked_spec(s_dup2)
+    assert p_dup2.error is None
+    meta_dup2 = p_dup2.spec_dir / "meta.json"
+    os.chmod(p_dup2.spec_dir, 0o700)
+    os.chmod(meta_dup2, 0o600)
+    mdata = json.loads(meta_dup2.read_text(encoding="utf-8"))
+    fake_expr = "(forged_distinct_expr)"
+    mdata["target_canonical_expr"] = fake_expr
+    mdata["target_expr_sha256"] = hashlib.sha256(fake_expr.encode("utf-8")).hexdigest()
+    meta_dup2.write_text(json.dumps(mdata), encoding="utf-8")
+
+    c_dup1 = AnalysisBenchmarkCase(
+        spec=s_dup1, ground_truth="PROVED", category="unit_test", reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=BenchmarkItem(
+            item_id="p11_dup1", project="p1", source_document="d1", theorem_family="f1",
+            statement=s_dup1.target_statement, dependency_closure=frozenset({"Nat.add_comm"}), dependency_extraction_complete=True,
+        ),
+    )
+    c_dup2 = AnalysisBenchmarkCase(
+        spec=s_dup2, ground_truth="PROVED", category="unit_test", reference_solution="import Spec\n",
+        provenance=case1.provenance,
+        quarantine_item=BenchmarkItem(
+            item_id="p11_dup2", project="p2", source_document="d2", theorem_family="f2",
+            statement=s_dup2.target_statement, dependency_closure=frozenset({"Nat.add_comm"}), dependency_extraction_complete=True,
+        ),
+    )
+    sdk_m111, ev_m111 = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="duplicate"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "m111_g3_tamper", "Approved", max_turns=1, grader=grader, cases=[c_dup1, c_dup2], sdk_factory=sdk_m111
+        )
+    assert ev_m111["reserved_sessions"] == []
+
+    # (d) M11.3: Provable case mislabeled `DISPROVED` returning kernel-verified `PROVED` invalidates pair!
+    mislabeled_case = AnalysisBenchmarkCase(
+        spec=case1.spec,
+        ground_truth="DISPROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=case1.quarantine_item,
+    )
+    proof_resp = (
+        "```lean\nimport Spec\nnamespace Submission\n"
+        "theorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\n"
+        "end Submission\n```"
+    )
+    sdk_m113, _ = _make_gate3_sdk_double(response_text=proof_resp)
+    r_m113 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "m113_contra", "Approved", max_turns=1, grader=grader, cases=[mislabeled_case], sdk_factory=sdk_m113
+    )
+    assert r_m113["ground_truth_contradiction_problems"] == 1
+    assert r_m113["valid_problems"] == 0
+    assert r_m113["invalid_problems"] == 1
+    assert r_m113["gate_passed"] is False
+
+    # (e) L11.2: Immediately settled TimeoutError from sampler preserves settled error (not budget_overrun)!
+    sdk_l112, _ = _make_gate3_sdk_double()
+    orig_svc_l112 = sdk_l112["FiretitanServiceClient"]
+
+    class _SettledSampleTimeoutSvc(orig_svc_l112):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+
+            def _raise_settled(**kw):
+                return SimpleNamespace(result=lambda timeout=None: (_ for _ in ()).throw(TimeoutError("g3 immediate backend timeout")))
+
+            s.sample = _raise_settled
+            return s
+
+    sdk_l112["FiretitanServiceClient"] = _SettledSampleTimeoutSvc
+    r_l112 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "l112_g3_settled", "Approved", max_turns=1, max_wall_clock_s=30.0, grader=grader, cases=[case1], sdk_factory=sdk_l112
+    )
+    assert r_l112["budget_overrun_problems"] == 0
+    assert r_l112["total_infra_failures"] >= 2
+    assert r_l112["gate_passed"] is False

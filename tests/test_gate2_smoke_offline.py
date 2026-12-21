@@ -1701,3 +1701,168 @@ def test_pass10_gate2_h101_h105_m101_l101_l103_l104_regressions(tmp_path: Path) 
     r_l104 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "l104_msg", "Approved", sdk_factory=sdk_l104)
     assert "custom settled close timeout msg" in str(r_l104["service_close_error"])
     assert "exceeded deadline" not in str(r_l104["service_close_error"])
+
+
+def test_pass11_gate2_h111_m114_l111_l112_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 11 Gate 2 regressions:
+      - H11.1a: Telemetry HTTP pool lazily created DURING `holder.close()` whose HTTP client `close()`
+                raises (swallowed by `pool.close()`) MUST block session deletion & fail gate!
+      - H11.1b: Service exposing NO `close()` method MUST block session deletion & fail gate!
+      - M11.4: Failed prerequisite evidence (empty `b0`, missing training metrics, empty `s1`)
+               MUST abort BEFORE training / checkpoint promotion!
+      - L11.1: Subclass of real SDK `SamplingClientClosedError` is NOT swallowed by loop exception handler!
+      - L11.2: Immediately settled `TimeoutError` well before deadline does NOT mark `deadline_exceeded=True`!
+    """
+    import asyncio
+    from fireworks.training.sdk.client import SamplingClientClosedError as RealSdkClosedErr
+    from coscientist.fireworks_guard import close_sampler_synchronously
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) H11.1a: Pool lazily created DURING holder.close() (mimics SDK telemetry flush!) with failing HTTP client
+    sdk_tel, ev_tel = _make_sdk_faithful_double()
+    orig_svc_tel = sdk_tel["FiretitanServiceClient"]
+
+    class _LateBoomClient:
+        def is_closed(self) -> bool:
+            return False
+
+        async def close(self) -> None:
+            raise RuntimeError("telemetry http aclose exploded")
+
+    class _LateTelemetryPool:
+        def __init__(self) -> None:
+            self._closed = False
+            self._clients = [_LateBoomClient()]
+            self._retired_clients: list[object] = []
+
+        async def close(self) -> None:
+            self._closed = True
+            clients = [*self._clients, *self._retired_clients]
+            self._clients = []
+            self._retired_clients = []
+            await asyncio.gather(*(c.close() for c in clients), return_exceptions=True)
+
+    class _TelemetryFlushHolder:
+        def __init__(self) -> None:
+            self._closed = False
+            self._transport_closed = False
+            self._client_pools: dict[str, object] = {}
+            self._auxiliary_pools: list[object] = []
+
+        def _create_client_connection_pool(self):
+            return _LateTelemetryPool()
+
+        def close(self) -> None:
+            self._closed = True
+            # Lazily creates telemetry pool DURING shutdown (after close_service_synchronously's initial scan)!
+            p = self._create_client_connection_pool()
+            self._client_pools["telemetry"] = p
+            self._transport_closed = True
+            asyncio.run(p.close())
+
+    class _TelSvc(orig_svc_tel):  # type: ignore[valid-type,misc]
+        def __init__(self, *, session_name: str):
+            super().__init__(session_name=session_name)
+            self.holder = _TelemetryFlushHolder()
+
+        def close(self):
+            self.holder.close()
+            super().close()
+
+    sdk_tel["FiretitanServiceClient"] = _TelSvc
+    r_tel = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h111_tel", "Approved", sdk_factory=sdk_tel)
+    assert r_tel["service_closed"] is False
+    assert r_tel["pending_work_before_delete"] is True
+    assert r_tel["session_deleted"] is False
+    assert ev_tel["deleted_sessions"] == []
+    assert r_tel["evaluation"]["gate_passed"] is False
+
+    # (b) H11.1b: Service exposing NO `close` method blocks deletion & fails gate!
+    sdk_noclose, ev_noclose = _make_sdk_faithful_double()
+    orig_svc_nc = sdk_noclose["FiretitanServiceClient"]
+
+    class _NoCloseSvc(orig_svc_nc):  # type: ignore[valid-type,misc]
+        close = None  # type: ignore[assignment]
+
+    sdk_noclose["FiretitanServiceClient"] = _NoCloseSvc
+    r_nc = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h111_noclose", "Approved", sdk_factory=sdk_noclose)
+    assert r_nc["service_closed"] is False
+    assert r_nc["pending_work_before_delete"] is True
+    assert r_nc["session_deleted"] is False
+    assert ev_noclose["deleted_sessions"] == []
+    assert r_nc["evaluation"]["gate_passed"] is False
+
+    # (c) M11.4: Failed prerequisites MUST abort BEFORE training / promotion!
+    sdk_b0_empty, ev_b0_empty = _make_sdk_faithful_double(empty_sample_text=True)
+    r_b0 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "m114_b0", "Approved", sdk_factory=sdk_b0_empty)
+    assert ev_b0_empty["fb_called"] is False
+    assert r_b0["promoted_model"] is None
+    assert r_b0["evaluation"]["gate_passed"] is False
+
+    # Missing training metrics -> aborts BEFORE promotion!
+    sdk_no_metrics, ev_no_metrics = _make_sdk_faithful_double()
+    orig_svc_nm = sdk_no_metrics["FiretitanServiceClient"]
+
+    class _EmptyMetricsSvc(orig_svc_nm):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            orig_fb = tc.forward_backward
+
+            def _empty_fb(data, loss_fn):
+                orig_fb(data, loss_fn)
+                return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(metrics={}))
+
+            tc.forward_backward = _empty_fb
+            return tc
+
+    sdk_no_metrics["FiretitanServiceClient"] = _EmptyMetricsSvc
+    r_nm = gate2_free_smoke.execute_smoke(cfg, tmp_path / "m114_metrics", "Approved", sdk_factory=sdk_no_metrics)
+    assert r_nm["promoted_model"] is None
+    assert r_nm["evaluation"]["gate_passed"] is False
+
+    # (d) L11.1: Subclass of real SDK SamplingClientClosedError is NOT swallowed!
+    class _ClosedSubclass(RealSdkClosedErr):
+        pass
+
+    received: list[object] = []
+    lp = asyncio.new_event_loop()
+    lp.set_exception_handler(lambda _loop, ctx: received.append(ctx.get("exception")))
+
+    class _FakeTask:
+        def get_coro(self):
+            return SimpleNamespace(__qualname__="FiretitanSamplingClient._sample_async")
+
+    class _SubLoopSampler:
+        def __init__(self) -> None:
+            self._loop = lp
+
+        def close(self, drain_timeout_s=0.0):
+            lp.call_exception_handler({"exception": _ClosedSubclass("sub"), "future": _FakeTask()})
+            lp.close()
+
+    close_sampler_synchronously(_SubLoopSampler())
+    assert len(received) == 1 and type(received[0]) is _ClosedSubclass
+
+    # (e) L11.2: Immediately settled TimeoutError from sample() well before deadline -> deadline_exceeded=False!
+    sdk_to, _ = _make_sdk_faithful_double()
+    orig_svc_to = sdk_to["FiretitanServiceClient"]
+
+    class _ImmediateTimeoutSvc(orig_svc_to):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+
+            def _raise_to(**kw):
+                return SimpleNamespace(result=lambda timeout=None: (_ for _ in ()).throw(TimeoutError("backend settled timeout")))
+
+            s.sample = _raise_to
+            return s
+
+    sdk_to["FiretitanServiceClient"] = _ImmediateTimeoutSvc
+    r_to = gate2_free_smoke.execute_smoke(
+        cfg, tmp_path / "l112_settled", "Approved", run_timeout_s=30.0, op_timeout_s=10.0, sdk_factory=sdk_to
+    )
+    assert r_to["deadline_exceeded"] is False
+    assert "backend settled timeout" in str(r_to["error"])
+    assert r_to["evaluation"]["gate_passed"] is False

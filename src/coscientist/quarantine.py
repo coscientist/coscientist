@@ -14,11 +14,33 @@ _IDENT_RE = re.compile(r"[^\W\d_][\w']*|_[\w']+", re.UNICODE)
 _BOUNDED_QUANT_OP_RE = re.compile(r"^(?:<=|>=|!=|<|>|≤|≥|≠|∈|∉|⊆|⊂|⊇|⊃|=)")
 
 
+def _match_raw_string_end(src: str, pos: int) -> int | None:
+    """Match a Lean 4 raw string literal `r#*"..."#*` starting at `pos`; return end index or None (Astra Pass 11 H11.3)."""
+    n = len(src)
+    if pos >= n or src[pos] != "r":
+        return None
+    if pos > 0 and (src[pos - 1].isalnum() or src[pos - 1] in "_'"):
+        return None
+    j = pos + 1
+    while j < n and src[j] == "#":
+        j += 1
+    if j >= n or src[j] != '"':
+        return None
+    hashes = j - (pos + 1)
+    closing = '"' + ("#" * hashes)
+    k = j + 1
+    while k < n:
+        if src.startswith(closing, k):
+            return k + len(closing)
+        k += 1
+    return n
+
+
 def _strip_comments_preserve_literals(src: str) -> str:
     """
     Strip ONLY Lean `--` line comments and nested `/- ... -/` block comments while PRESERVING
-    string literals (`"abc"` != `"def"`), raw strings, and character literals verbatim
-    (closes Astra Pass 10 H10.2!).
+    string literals (`"abc"` != `"def"`), raw strings (`r#*"..."#*`), and guillemet identifiers verbatim
+    (closes Astra Pass 10 H10.2 & Pass 11 H11.3!).
     """
     out: list[str] = []
     i = 0
@@ -52,6 +74,11 @@ def _strip_comments_preserve_literals(src: str) -> str:
                 j += 1
             out.append(src[i:j])
             i = j
+            continue
+        raw_end = _match_raw_string_end(src, i)
+        if raw_end is not None:
+            out.append(src[i:raw_end])
+            i = raw_end
             continue
         if ch == '"':
             j = i + 1
@@ -212,7 +239,12 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
     while i < n:
         ch = text[i]
 
-        # 0. Preserve string literals verbatim (never rename identifiers inside `"..."`!)
+        # 0. Preserve raw strings (`r#*"..."#*`) and regular string literals verbatim (Astra Pass 11 H11.3!)
+        raw_end = _match_raw_string_end(text, i)
+        if raw_end is not None:
+            out.append(text[i:raw_end])
+            i = raw_end
+            continue
         if ch == '"':
             j = i + 1
             while j < n:
@@ -227,7 +259,7 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
             i = j
             continue
 
-        # 1. `let <x> [: T] := <val>; <body>` alpha-renaming (Astra Pass 10 H10.3)!
+        # 1. `let <x> [: T] := <val>; <body>` (and multiline `let <x> [: T] := <val>\n<body>`) alpha-renaming (Astra Pass 10 H10.3 & Pass 11 H11.3)!
         if text.startswith("let", i):
             prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_'")
             next_ok = i + 3 < n and text[i + 3].isspace()
@@ -243,6 +275,10 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                     assign_pos = -1
                     while k < n:
                         ck = text[k]
+                        raw_e = _match_raw_string_end(text, k)
+                        if raw_e is not None:
+                            k = raw_e
+                            continue
                         if ck == '"':
                             k += 1
                             while k < n:
@@ -270,6 +306,10 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                         semi_pos = -1
                         while k2 < n:
                             ck2 = text[k2]
+                            raw_e2 = _match_raw_string_end(text, k2)
+                            if raw_e2 is not None:
+                                k2 = raw_e2
+                                continue
                             if ck2 == '"':
                                 k2 += 1
                                 while k2 < n:
@@ -285,9 +325,11 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
                                 depth2 += 1
                             elif ck2 in ")]}⟩":
                                 depth2 = max(0, depth2 - 1)
-                            elif depth2 == 0 and ck2 == ";":
-                                semi_pos = k2
-                                break
+                            elif depth2 == 0 and ck2 in (";", "\n"):
+                                # Semicolon or newline-separated body on multiline `let`!
+                                if text[val_start:k2].strip():
+                                    semi_pos = k2
+                                    break
                             k2 += 1
                         if semi_pos != -1:
                             val_raw = text[val_start:semi_pos].strip()
@@ -395,12 +437,20 @@ def _rename_expr_scoped(text: str, env: dict[str, str], counter: list[int]) -> s
 
 
 def _normalize_outside_strings(text: str, transform) -> str:
-    """Apply a regex/string normalization ONLY to non-string segments so `"abc"` literals stay exact!"""
+    """Apply a regex/string normalization ONLY to non-string segments so `"abc"` and `r#*"..."#*` stay exact (Astra Pass 11 H11.3)!"""
     parts: list[str] = []
     i = 0
     n = len(text)
     seg_start = 0
     while i < n:
+        raw_end = _match_raw_string_end(text, i)
+        if raw_end is not None:
+            if i > seg_start:
+                parts.append(transform(text[seg_start:i]))
+            parts.append(text[i:raw_end])
+            i = raw_end
+            seg_start = raw_end
+            continue
         if text[i] == '"':
             if i > seg_start:
                 parts.append(transform(text[seg_start:i]))
@@ -425,40 +475,44 @@ def _normalize_outside_strings(text: str, transform) -> str:
 
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, ASCII/Unicode quantifiers & logical operators
-    (`forall`->`∀`, `exists`->`∃`, `->`->`→`, `<->`->`↔`, `/\\`->`∧`, `\\/`->`∨`),
-    arithmetic/logical/binder spacing, and lexically-scoped curried bound variables
-    while PRESERVING string literals and bounded quantifier RHS variables verbatim
-    (closes Astra H8 & Pass 5–10 quarantine findings).
+    Canonicalize comments, whitespace (preserving multiline `let` line breaks until `let` alpha-renaming!),
+    ASCII/Unicode quantifiers & logical operators (`forall`->`∀`, `exists`->`∃`, `->`->`→`, `<->`->`↔`,
+    `/\\`->`∧`, `\\/`->`∨`), arithmetic/logical/binder spacing, and lexically-scoped curried bound variables
+    while PRESERVING regular & raw string literals and bounded quantifier RHS variables verbatim
+    (closes Astra H8 & Pass 5–11 quarantine findings).
     """
     cleaned = _strip_comments_preserve_literals(statement)
 
     def _norm_code(seg: str) -> str:
-        t = re.sub(r"\s+", " ", seg)
+        # Preserve `\n` for multiline `let x := v\nbody` separation; collapse horizontal spaces only!
+        t = seg.replace("\r\n", "\n").replace("\r", "\n")
+        t = re.sub(r"[ \t]+", " ", t)
+        t = re.sub(r" *\n *", "\n", t)
         t = re.sub(r"\bforall\b", "∀", t)
         t = re.sub(r"\bexists\b", "∃", t)
-        t = re.sub(r"\s*<->\s*", " ↔ ", t)
-        t = re.sub(r"\s*->\s*", " → ", t)
-        t = re.sub(r"\s*/\\\s*", " ∧ ", t)
-        t = re.sub(r"\s*\\/\s*", " ∨ ", t)
-        t = re.sub(r"\)\s*\(", ") (", t)
-        t = re.sub(r"\(\s+", "(", t)
-        t = re.sub(r"\s+\)", ")", t)
-        t = re.sub(r"\{\s+", "{", t)
-        t = re.sub(r"\s+\}", "}", t)
-        t = re.sub(r"\s*,\s*", ", ", t)
-        t = re.sub(r"\s*;\s*", "; ", t)
+        t = re.sub(r"[ \t]*<->[ \t]*", " ↔ ", t)
+        t = re.sub(r"[ \t]*->[ \t]*", " → ", t)
+        t = re.sub(r"[ \t]*/\\[ \t]*", " ∧ ", t)
+        t = re.sub(r"[ \t]*\\/[ \t]*", " ∨ ", t)
+        t = re.sub(r"\)[ \t]*\(", ") (", t)
+        t = re.sub(r"\([ \t]+", "(", t)
+        t = re.sub(r"[ \t]+\)", ")", t)
+        t = re.sub(r"\{[ \t]+", "{", t)
+        t = re.sub(r"[ \t]+\}", "}", t)
+        t = re.sub(r"[ \t]*,[ \t]*", ", ", t)
+        t = re.sub(r"[ \t]*;[ \t]*", "; ", t)
         t = re.sub(
-            r"\s*(:=|!=|<=|>=|=>|→|↔|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|=|<|>|\+|\*|/|\^)\s*",
+            r"[ \t]*(:=|!=|<=|>=|=>|→|↔|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|=|<|>|\+|\*|/|\^)[ \t]*",
             r" \1 ",
             t,
         )
-        t = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", t)
-        t = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", t)
-        return re.sub(r"\s+", " ", t)
+        t = re.sub(r"(?<=[\w\)'\]])[ \t]*-[ \t]*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", t)
+        t = re.sub(r"(?<!:)[ \t]*:[ \t]*(?!=)", " : ", t)
+        return re.sub(r"[ \t]+", " ", t)
 
     text = _normalize_outside_strings(cleaned, _norm_code).strip()
     text = _rename_expr_scoped(text, {}, [0])
+    # Now collapse remaining non-string newlines/spaces after multiline `let` has been canonicalized to `;`!
     text = _normalize_outside_strings(text, lambda s: re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", s)))
     return text.strip()
 
@@ -486,6 +540,11 @@ class BenchmarkItem(BaseModel):
     )
     # Fail-closed default: caller must positively attest dependency extraction completed (Astra H8).
     dependency_extraction_complete: bool = False
+    kernel_expr_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Optional Lean kernel de Bruijn Expr SHA-256 hash for exact kernel-level quarantine collision detection.",
+    )
 
 
 @dataclass(frozen=True)
@@ -515,6 +574,7 @@ class DependencyAwareQuarantine:
         self._require_extraction = require_dependency_extraction
 
         self._fp_to_eval: dict[str, str] = {}
+        self._kernel_fp_to_eval: dict[str, str] = {}
         self._doc_to_eval: dict[tuple[str, str], str] = {}
         self._family_to_eval: dict[str, str] = {}
         self._const_to_eval: dict[str, str] = {}
@@ -527,6 +587,8 @@ class DependencyAwareQuarantine:
                     "cannot construct fail-closed quarantine over unextracted eval items."
                 )
             self._fp_to_eval[statement_fingerprint(item.statement)] = item.item_id
+            if item.kernel_expr_sha256:
+                self._kernel_fp_to_eval[item.kernel_expr_sha256] = item.item_id
             self._doc_to_eval[(item.project.lower(), item.source_document.lower())] = item.item_id
             self._family_to_eval[item.theorem_family.lower()] = item.item_id
             if item.lean_const_name:
@@ -564,6 +626,14 @@ class DependencyAwareQuarantine:
                     candidate_id=candidate.item_id,
                     matched_eval_id=self._fp_to_eval[fp],
                     reason="Alpha-normalized statement fingerprint collides with frozen eval item.",
+                )
+            )
+        if candidate.kernel_expr_sha256 and candidate.kernel_expr_sha256 in self._kernel_fp_to_eval:
+            violations.append(
+                QuarantineViolation(
+                    candidate_id=candidate.item_id,
+                    matched_eval_id=self._kernel_fp_to_eval[candidate.kernel_expr_sha256],
+                    reason="Lean-kernel canonical Expr hash collides with frozen eval item.",
                 )
             )
 

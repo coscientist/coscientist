@@ -656,3 +656,75 @@ def test_pass10_h102_h103_quarantine_bounded_literals_curried_forall_let() -> No
     assert statement_fingerprint("forall (x : Nat), x = x") == statement_fingerprint("∀ y : Nat, y = y")
     assert statement_fingerprint("let a := 1; a = a") == statement_fingerprint("let b := 1; b = b")
     assert statement_fingerprint("∀ p q : Prop, p∧q") == statement_fingerprint("∀ a b : Prop, a ∧ b")
+
+
+def test_pass11_h113_l112_quarantine_multiline_raw_kernel_and_harness_settled_timeout(tmp_path: Path) -> None:
+    """
+    Astra Pass 11 regressions:
+      - H11.3a: Multiline `let x := 2\\nx = 2` matches `let y := 2\\ny = 2` in standalone quarantine!
+      - H11.3b: Raw strings containing embedded quotes and differing internal spacing STAY DISTINCT!
+      - H11.3c: `DependencyAwareQuarantine.check_candidate()` catches duplicate `kernel_expr_sha256`
+                even with disjoint metadata and different lexical strings!
+      - L11.2: Immediately settled `TimeoutError` from `model.generate()` well before `max_wall_clock_s`
+               keeps `budget_overrun=False` and preserves `"settled TimeoutError"` diagnostic!
+    """
+    # (a) H11.3a: Multiline `let` alpha-renaming collides
+    assert statement_fingerprint("let x := 2\nx = 2") == statement_fingerprint("let y := 2\ny = 2")
+    assert statement_fingerprint("let x := 2\nlet z := x + 1\nz = 3") == statement_fingerprint(
+        "let a := 2\nlet b := a + 1\nb = 3"
+    )
+
+    # (b) H11.3b: Raw strings with embedded quotes and different internal spacing stay distinct
+    assert statement_fingerprint('r#"a "b" c"# = r#"a "b" c"#') != statement_fingerprint(
+        'r#"a "b"  c"# = r#"a "b"  c"#'
+    )
+
+    # (c) H11.3c: Kernel fingerprint collision detected in standalone DependencyAwareQuarantine!
+    q = DependencyAwareQuarantine(
+        [
+            BenchmarkItem(
+                item_id="eval_k1",
+                project="proj_a",
+                source_document="doc_a",
+                theorem_family="fam_a",
+                statement="∀ x : Nat, x = x",
+                dependency_closure=frozenset({"Init.Core"}),
+                dependency_extraction_complete=True,
+                kernel_expr_sha256="a" * 64,
+            )
+        ]
+    )
+    cand = BenchmarkItem(
+        item_id="train_k2",
+        project="proj_b",
+        source_document="doc_b",
+        theorem_family="fam_b",
+        statement="∀ u : Int, u + 0 = u",
+        dependency_closure=frozenset({"Int.add_zero"}),
+        dependency_extraction_complete=True,
+        kernel_expr_sha256="a" * 64,
+    )
+    violations = q.check_candidate(cand)
+    assert any("Lean-kernel canonical Expr hash" in v.reason for v in violations)
+
+    # (d) L11.2: Immediately settled TimeoutError from model.generate() before deadline -> budget_overrun=False!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "p11_l112_cache")
+    spec = ProblemSpec(problem_id="p11_l112_spec", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+
+    class _SettledTimeoutModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            raise TimeoutError("immediate upstream 504")
+
+    harness = OrchestrationHarness(
+        grader=grader,
+        mode=HarnessMode.ORDINARY,
+        prompt_token_counter=lambda _msgs: 10,
+    )
+    dec = harness.solve(
+        spec=spec,
+        model=_SettledTimeoutModel(),
+        budget=ComputeBudget(max_tokens=2048, max_verifications=2, max_turns=2, max_wall_clock_s=10.0),
+    )
+    assert dec.usage.budget_overrun is False
+    assert dec.usage.infrastructure_failures >= 1
+    assert any("settled TimeoutError" in n and "immediate upstream 504" in n for n in dec.exact_obstructions)

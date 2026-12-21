@@ -982,11 +982,17 @@ def execute_smoke(
                     except Exception:
                         pass
 
-        # Abort IMMEDIATELY if b0 sampler shutdown failed before performing ANY training/promotion mutations (Astra Pass 9 H9.3)!
+        # Abort IMMEDIATELY if b0 sampler shutdown failed OR b0 smoke evidence failed before ANY training/promotion mutations (Astra Pass 9 H9.3 & Pass 11 M11.4)!
         if sampler_close_errors or sampler_has_pending_work(sampler_b0):
             raise RuntimeError(
                 "Aborting Gate 2 smoke after b0 sampler shutdown failure: "
                 + ("; ".join(sampler_close_errors) or "sampler still reports pending work")
+            )
+        if not bool((summary.get("b0_sample_preview") or "").strip()) or summary.get("b0_termination_clean") is not True:
+            raise RuntimeError(
+                f"Aborting Gate 2 smoke before training: b0 sample invalid "
+                f"(non_empty={bool((summary.get('b0_sample_preview') or '').strip())}, "
+                f"clean_termination={summary.get('b0_termination_clean')!r})."
             )
 
         # 5. Run 2 SFT optimizer steps with grad norm telemetry.
@@ -1019,6 +1025,14 @@ def execute_smoke(
             }
             summary["steps"].append(step_rec)
             _safe_append_journal(journal_path, "step_finished", step_rec, journal_errors)
+            # Fail closed immediately on missing finite loss or grad_norm telemetry before checkpointing/promotion (Astra Pass 11 M11.4)!
+            if (
+                not _is_finite_number(step_rec["fb_metrics"].get("loss:sum"))
+                or _extract_grad_norm(step_rec["opt_metrics"]) is None
+            ):
+                raise RuntimeError(
+                    f"Aborting Gate 2 smoke after step {step_idx + 1}: missing finite loss:sum or grad_norm telemetry."
+                )
 
         # 6. Save DCP `d1` (unsuffixed) + promotable sampler `s1` (suffixed) and sample `s1` at $0.
         _check_deadline_after("before_save_d1")
@@ -1141,11 +1155,17 @@ def execute_smoke(
                     except Exception:
                         pass
 
-        # Abort IMMEDIATELY before promotion if s1 sampler shutdown failed (Astra Pass 9 H9.3)!
+        # Abort IMMEDIATELY before promotion if s1 sampler shutdown failed OR s1 sample evidence failed (Astra Pass 9 H9.3 & Pass 11 M11.4)!
         if sampler_close_errors or sampler_has_pending_work(sampler_s1):
             raise RuntimeError(
                 "Aborting Gate 2 smoke before promotion after s1 sampler shutdown failure: "
                 + ("; ".join(sampler_close_errors) or "sampler still reports pending work")
+            )
+        if not bool((summary.get("s1_sample_preview") or "").strip()) or summary.get("s1_termination_clean") is not True:
+            raise RuntimeError(
+                f"Aborting Gate 2 smoke before promotion: s1 sample invalid "
+                f"(non_empty={bool((summary.get('s1_sample_preview') or '').strip())}, "
+                f"clean_termination={summary.get('s1_termination_clean')!r})."
             )
 
         # 7. Bounded poll for exact, non-contradictory `s1-<sid>`, promote, and probe `:getDownloadEndpoint`.
@@ -1239,7 +1259,10 @@ def execute_smoke(
                 }
                 _safe_append_journal(journal_path, "download_probe", summary["download_probe"], journal_errors)
     except Exception as exc:
-        if isinstance(exc, TimeoutError) or time.monotonic() > deadline:
+        if time.monotonic() > deadline or (
+            isinstance(exc, TimeoutError)
+            and ("exceeded deadline" in str(exc) or "Deadline already expired" in str(exc) or "Wall-clock deadline" in str(exc))
+        ):
             summary["deadline_exceeded"] = True
         summary["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
         _safe_append_journal(journal_path, "error", {"error": summary["error"]}, journal_errors)

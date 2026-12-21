@@ -405,8 +405,37 @@ class OrchestrationHarness:
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             fut = ex.submit(_invoke_generate)
             try:
-                out = fut.result(timeout=max(0.001, rem_wall))
-            except (concurrent.futures.TimeoutError, TimeoutError):
+                done_set, _ = concurrent.futures.wait([fut], timeout=max(0.001, rem_wall))
+                if fut not in done_set:
+                    cancel_fn = getattr(model, "cancel_in_flight", None)
+                    if callable(cancel_fn):
+                        try:
+                            cancel_fn()
+                        except Exception:
+                            pass
+                    infra_failures += 1
+                    if time.monotonic() >= deadline_s:
+                        budget_overrun = True
+                    memory.exact_obstructions.append(
+                        f"Turn {turns_used + 1}: model generation timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
+                    )
+                    return EpistemicDecision(
+                        problem_id=spec.problem_id,
+                        status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+                        termination_reason=TerminationReason.INFRASTRUCTURE_FAILURE,
+                        expected_spec_sha256=expected_spec_sha,
+                        expected_checker_binary_sha256=checker_sha,
+                        budget=budget,
+                        usage=_make_usage(),
+                        turn_traces=tuple(turn_traces),
+                        verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
+                        exact_obstructions=tuple(memory.exact_obstructions),
+                        failed_approaches=tuple(memory.failed_approaches),
+                        surrender_intercepts=surrender_intercepts,
+                    )
+                out = fut.result()
+            except TimeoutError as exc:
+                # Settled TimeoutError returned by model.generate() before deadline (preserve accurate diagnostic — Astra Pass 11 L11.2)!
                 cancel_fn = getattr(model, "cancel_in_flight", None)
                 if callable(cancel_fn):
                     try:
@@ -416,9 +445,10 @@ class OrchestrationHarness:
                 infra_failures += 1
                 if time.monotonic() >= deadline_s:
                     budget_overrun = True
-                memory.exact_obstructions.append(
-                    f"Turn {turns_used + 1}: model generation timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
-                )
+                    msg = f"Turn {turns_used + 1}: model generation timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
+                else:
+                    msg = f"Turn {turns_used + 1}: model generation failed with settled TimeoutError: {exc}"
+                memory.exact_obstructions.append(msg)
                 return EpistemicDecision(
                     problem_id=spec.problem_id,
                     status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,

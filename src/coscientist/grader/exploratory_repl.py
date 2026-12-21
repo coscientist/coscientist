@@ -47,7 +47,9 @@ class ExploratoryRepl:
 
     def check_scratch(self, spec: ProblemSpec, scratch_code: str) -> ExploratoryResult:
         t0 = time.monotonic()
-        prepared = self._grader.prepare_locked_spec(spec, spec_module="Spec", timeout_s=self._timeout_s)
+        prepared = self._grader.prepare_locked_spec(
+            spec, spec_module="Spec", timeout_s=self._timeout_s, verify_cached_audit=False
+        )
         if prepared.timed_out:
             return ExploratoryResult(
                 problem_id=spec.problem_id,

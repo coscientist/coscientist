@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Callable, Literal
@@ -65,7 +66,9 @@ def is_clean_parse_termination(term: Any) -> bool:
 def future_result_once(fut: Any, timeout_s: float) -> Any:
     """
     Wait on an SDK future with exact timeout WITHOUT ever invoking `.result()` a second time
-    if the future raises an internal `TypeError` (closes Astra H1).
+    if the future raises an internal `TypeError` (closes Astra H1 & Pass 11 L11.2).
+    Distinguishes genuine deadline expiry (underlying future still pending) from an
+    already-settled `TimeoutError` raised by the operation itself.
     """
     if timeout_s <= 0:
         raise TimeoutError("Deadline already expired before waiting on SDK future.")
@@ -79,9 +82,17 @@ def future_result_once(fut: Any, timeout_s: float) -> Any:
         )
     except (TypeError, ValueError):
         accepts_timeout = True
-    if accepts_timeout:
-        return result_fn(timeout=timeout_s)
-    return result_fn()
+    t_wait = time.monotonic()
+    try:
+        if accepts_timeout:
+            return result_fn(timeout=timeout_s)
+        return result_fn()
+    except TimeoutError as exc:
+        inner_futs = unwrap_sdk_futures(fut)
+        still_pending = any(callable(getattr(f, "done", None)) and not f.done() for f in inner_futs)
+        if still_pending or (not str(exc) and (time.monotonic() - t_wait) >= timeout_s * 0.85):
+            raise TimeoutError(f"SDK future exceeded deadline ({timeout_s:.3f}s).") from exc
+        raise
 
 
 def unwrap_sdk_futures(fut: Any) -> list[Any]:
@@ -206,55 +217,120 @@ def _obj_reports_open(obj: Any) -> bool:
 def close_service_synchronously(service: Any) -> None:
     """
     Close a `FiretitanServiceClient` (or test double) while POSITIVELY verifying that:
+      0. `service.close` actually exists and is callable (Astra Pass 11 H11.1).
       1. `holder._transport_closed` and `holder._closed` became True (catches blocked event loops
          where `pool.close()` NEVER even entered before the SDK's 5s timeout — Astra Pass 10 H10.1!).
-      2. EVERY discovered pool in `_client_pools` and `_auxiliary_pools` entered AND completed
-         `close()` cleanly with `_closed != False` and `is_closed != False`.
+      2. EVERY pool present BEFORE, created DURING shutdown (e.g. SDK telemetry pool created by
+         `telemetry._trigger_flush()` inside `holder.close()` — Astra Pass 11 H11.1!), OR present
+         AFTER shutdown entered AND completed `close()` cleanly with `_closed != False` and `is_closed != False`.
       3. EVERY active & retired HTTP client (`_clients`, `_retired_clients`, and inner `_client`)
-         completed close cleanly without raising (catches exceptions swallowed by `asyncio.gather(..., return_exceptions=True)`)
-         and no longer reports open (`is_closed()` / `is_closed` / `_closed`).
+         completed close cleanly without raising and no longer reports open (`is_closed()` / `is_closed` / `_closed`).
     """
     if service is None:
         return
+    close_fn = getattr(service, "close", None)
+    if not callable(close_fn):
+        raise ServiceCloseIncompleteError(
+            f"Service object {type(service).__name__} exposes no callable close() method."
+        )
+
     holder = getattr(service, "holder", None)
-    pools: list[Any] = []
-    if holder is not None:
-        cp = getattr(holder, "_client_pools", None)
-        if isinstance(cp, dict):
-            pools.extend(cp.values())
-        ap = getattr(holder, "_auxiliary_pools", None)
-        if isinstance(ap, (list, tuple, set)):
-            pools.extend(ap)
-
-    unique_pools: list[Any] = []
     seen_pool_ids: set[int] = set()
-    for p in pools:
-        if p is not None and id(p) not in seen_pool_ids:
-            seen_pool_ids.add(id(p))
-            unique_pools.append(p)
-
-    # Capture ALL active and retired HTTP clients BEFORE `pool.close()` clears `_clients` / `_retired_clients`!
-    client_records: list[dict[str, Any]] = []
     seen_client_ids: set[int] = set()
+    pool_records: list[dict[str, Any]] = []
+    client_records: list[dict[str, Any]] = []
+    scan_lock = threading.Lock()
 
     def _register_client(c: Any) -> None:
-        if c is None or id(c) in seen_client_ids:
+        if c is None:
             return
-        seen_client_ids.add(id(c))
-        inner_http = getattr(c, "_client", None)
-        orig_c_close = getattr(c, "close", None)
-        crec: dict[str, Any] = {
-            "client": c,
-            "inner_http": inner_http,
-            "orig_close": orig_c_close,
-            "patched": False,
-            "entered": False,
-            "completed": False,
-            "error": None,
-        }
-        if callable(orig_c_close):
-            if inspect.iscoroutinefunction(orig_c_close):
-                async def _obs_c_async(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+        with scan_lock:
+            if id(c) in seen_client_ids:
+                return
+            seen_client_ids.add(id(c))
+            inner_http = getattr(c, "_client", None)
+            orig_c_close = getattr(c, "close", None)
+            crec: dict[str, Any] = {
+                "client": c,
+                "inner_http": inner_http,
+                "orig_close": orig_c_close,
+                "patched": False,
+                "entered": False,
+                "completed": False,
+                "error": None,
+            }
+            if callable(orig_c_close):
+                if inspect.iscoroutinefunction(orig_c_close):
+                    async def _obs_c_async(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+                        _rec["entered"] = True
+                        try:
+                            res = await _orig(*args, **kwargs)
+                            _rec["completed"] = True
+                            return res
+                        except BaseException as exc:
+                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                            raise
+
+                    c_wrap: Any = _obs_c_async
+                else:
+                    def _obs_c_sync(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+                        _rec["entered"] = True
+                        try:
+                            res = _orig(*args, **kwargs)
+                        except BaseException as exc:
+                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                            raise
+                        if inspect.isawaitable(res):
+                            async def _await_c() -> Any:
+                                try:
+                                    val = await res
+                                    _rec["completed"] = True
+                                    return val
+                                except BaseException as exc:
+                                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+                                    raise
+
+                            return _await_c()
+                        _rec["completed"] = True
+                        return res
+
+                    c_wrap = _obs_c_sync
+                try:
+                    setattr(c, "close", c_wrap)
+                    crec["patched"] = True
+                except Exception:
+                    crec["patched"] = False
+            client_records.append(crec)
+
+    def _scan_pool_clients(p: Any) -> None:
+        for attr in ("_clients", "_retired_clients"):
+            clist = getattr(p, attr, None)
+            if isinstance(clist, (list, tuple, set)):
+                for c in list(clist):
+                    _register_client(c)
+
+    def _register_pool(p: Any) -> None:
+        if p is None:
+            return
+        _scan_pool_clients(p)
+        with scan_lock:
+            if id(p) in seen_pool_ids:
+                return
+            seen_pool_ids.add(id(p))
+            orig_close = getattr(p, "close", None)
+            if not callable(orig_close):
+                return
+            rec: dict[str, Any] = {
+                "pool": p,
+                "orig_close": orig_close,
+                "patched": False,
+                "entered": False,
+                "completed": False,
+                "error": None,
+            }
+            if inspect.iscoroutinefunction(orig_close):
+                async def _obs_async_close(*args: Any, _pool=p, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
+                    _scan_pool_clients(_pool)
                     _rec["entered"] = True
                     try:
                         res = await _orig(*args, **kwargs)
@@ -264,9 +340,10 @@ def close_service_synchronously(service: Any) -> None:
                         _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
                         raise
 
-                c_wrap: Any = _obs_c_async
+                wrapper: Any = _obs_async_close
             else:
-                def _obs_c_sync(*args: Any, _orig=orig_c_close, _rec=crec, **kwargs: Any) -> Any:
+                def _obs_sync_or_awaitable_close(*args: Any, _pool=p, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
+                    _scan_pool_clients(_pool)
                     _rec["entered"] = True
                     try:
                         res = _orig(*args, **kwargs)
@@ -274,7 +351,7 @@ def close_service_synchronously(service: Any) -> None:
                         _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
                         raise
                     if inspect.isawaitable(res):
-                        async def _await_c() -> Any:
+                        async def _await_res() -> Any:
                             try:
                                 val = await res
                                 _rec["completed"] = True
@@ -283,88 +360,83 @@ def close_service_synchronously(service: Any) -> None:
                                 _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
                                 raise
 
-                        return _await_c()
+                        return _await_res()
                     _rec["completed"] = True
                     return res
 
-                c_wrap = _obs_c_sync
+                wrapper = _obs_sync_or_awaitable_close
+
             try:
-                setattr(c, "close", c_wrap)
-                crec["patched"] = True
+                setattr(p, "close", wrapper)
+                rec["patched"] = True
             except Exception:
-                crec["patched"] = False
-        client_records.append(crec)
+                rec["patched"] = False
+            pool_records.append(rec)
 
-    pool_records: list[dict[str, Any]] = []
-    for p in unique_pools:
-        for attr in ("_clients", "_retired_clients"):
-            clist = getattr(p, attr, None)
-            if isinstance(clist, (list, tuple, set)):
-                for c in clist:
-                    _register_client(c)
+    def _scan_holder_pools() -> None:
+        if holder is None:
+            return
+        cp = getattr(holder, "_client_pools", None)
+        if isinstance(cp, dict):
+            for p in list(cp.values()):
+                _register_pool(p)
+        ap = getattr(holder, "_auxiliary_pools", None)
+        if isinstance(ap, (list, tuple, set)):
+            for p in list(ap):
+                _register_pool(p)
 
-        orig_close = getattr(p, "close", None)
-        if not callable(orig_close):
-            continue
-        rec: dict[str, Any] = {
-            "pool": p,
-            "orig_close": orig_close,
-            "patched": False,
-            "entered": False,
-            "completed": False,
-            "error": None,
-        }
-        if inspect.iscoroutinefunction(orig_close):
-            async def _obs_async_close(*args: Any, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
-                _rec["entered"] = True
-                try:
-                    res = await _orig(*args, **kwargs)
-                    _rec["completed"] = True
-                    return res
-                except BaseException as exc:
-                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-                    raise
+    # 1. Scan all pools & clients BEFORE service.close().
+    _scan_holder_pools()
 
-            wrapper: Any = _obs_async_close
-        else:
-            def _obs_sync_or_awaitable_close(*args: Any, _orig=orig_close, _rec=rec, **kwargs: Any) -> Any:
-                _rec["entered"] = True
-                try:
-                    res = _orig(*args, **kwargs)
-                except BaseException as exc:
-                    _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-                    raise
-                if inspect.isawaitable(res):
-                    async def _await_res() -> Any:
-                        try:
-                            val = await res
-                            _rec["completed"] = True
-                            return val
-                        except BaseException as exc:
-                            _rec["error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-                            raise
-
-                    return _await_res()
-                _rec["completed"] = True
-                return res
-
-            wrapper = _obs_sync_or_awaitable_close
+    # 2. Wrap `holder._create_client_connection_pool` AND `holder.run_coroutine_threadsafe` so ANY pool
+    #    or client created DURING `service.close()` (such as SDK telemetry flush creating
+    #    `ClientConnectionPoolType.TELEMETRY`!) is intercepted and wrapped BEFORE `pool.close()` runs
+    #    (closes Astra Pass 11 H11.1 completely)!
+    orig_create_pool = getattr(holder, "_create_client_connection_pool", None) if holder is not None else None
+    patched_create_pool = False
+    if holder is not None and callable(orig_create_pool):
+        def _obs_create_pool(*args: Any, **kwargs: Any) -> Any:
+            p = orig_create_pool(*args, **kwargs)
+            _register_pool(p)
+            return p
 
         try:
-            setattr(p, "close", wrapper)
-            rec["patched"] = True
+            setattr(holder, "_create_client_connection_pool", _obs_create_pool)
+            patched_create_pool = True
         except Exception:
-            rec["patched"] = False
-        pool_records.append(rec)
+            patched_create_pool = False
+
+    orig_holder_rcts = getattr(holder, "run_coroutine_threadsafe", None) if holder is not None else None
+    patched_rcts = False
+    if holder is not None and callable(orig_holder_rcts):
+        def _obs_rcts(coro: Any, *args: Any, **kwargs: Any) -> Any:
+            _scan_holder_pools()
+            return orig_holder_rcts(coro, *args, **kwargs)
+
+        try:
+            setattr(holder, "run_coroutine_threadsafe", _obs_rcts)
+            patched_rcts = True
+        except Exception:
+            patched_rcts = False
 
     close_exc: BaseException | None = None
     try:
-        close_fn = getattr(service, "close", None)
-        if callable(close_fn):
-            close_fn()
+        close_fn()
     except BaseException as exc:
         close_exc = exc
     finally:
+        # 3. Scan ONE MORE TIME after service.close() to catch any late pool that never entered close()!
+        _scan_holder_pools()
+        if patched_create_pool and holder is not None:
+            try:
+                setattr(holder, "_create_client_connection_pool", orig_create_pool)
+            except Exception:
+                pass
+        if patched_rcts and holder is not None:
+            try:
+                setattr(holder, "run_coroutine_threadsafe", orig_holder_rcts)
+            except Exception:
+                pass
         for rec in pool_records:
             if rec["patched"]:
                 try:
@@ -379,6 +451,14 @@ def close_service_synchronously(service: Any) -> None:
                     pass
 
     incomplete_reasons: list[str] = []
+    if hasattr(service, "_service_closed") and getattr(service, "_service_closed", None) is not True:
+        incomplete_reasons.append(
+            f"Service _service_closed={getattr(service, '_service_closed', None)!r} after service.close()"
+        )
+    if hasattr(service, "_closed") and getattr(service, "_closed", None) is not True:
+        incomplete_reasons.append(
+            f"Service _closed={getattr(service, '_closed', None)!r} after service.close()"
+        )
     if holder is not None:
         if hasattr(holder, "_transport_closed") and getattr(holder, "_transport_closed", None) is not True:
             incomplete_reasons.append(
@@ -390,7 +470,6 @@ def close_service_synchronously(service: Any) -> None:
             )
 
     for rec in pool_records:
-        # Require POSITIVE entry AND completion of EVERY discovered pool (catches blocked loops before pool entry — H10.1!)
         if not rec["entered"]:
             incomplete_reasons.append("HTTP pool close() never executed before service.close() returned")
         elif not rec["completed"]:
@@ -628,7 +707,7 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
                     coro_qual = getattr(coro_obj, "__qualname__", "") if coro_obj is not None else ""
                     if (
                         exc_obj is not None
-                        and isinstance(exc_obj, sdk_closed_err_cls)
+                        and type(exc_obj) is sdk_closed_err_cls
                         and coro_qual == "FiretitanSamplingClient._run_until_closed"
                     ):
                         return

@@ -383,10 +383,11 @@ class GuardedFreeSessionSolver:
 
             f.add_done_callback(_on_worker_done)
             try:
-                out = f.result(timeout=timeout_s)
-            except concurrent.futures.TimeoutError as exc:
-                self.cancel_in_flight()
-                raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).") from exc
+                done_set, _ = concurrent.futures.wait([f], timeout=timeout_s)
+                if f not in done_set:
+                    self.cancel_in_flight()
+                    raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).")
+                out = f.result()
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
 

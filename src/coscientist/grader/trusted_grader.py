@@ -24,7 +24,8 @@ from coscientist.grader.sandbox import (
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v6_kernel_expr_fp"
+_POLICY_VERSION = "v7_verified_expr_fp"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_SORRY_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_.'])(?:_root_\.)?(?:sorry|admit)"
@@ -247,7 +248,7 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v6"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v7"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,12 +304,147 @@ class TrustedGrader:
             return f"{spec_module}.WitnessStatement", "Submission.witness", "direct"
         raise ValueError(f"Unsupported mode: {mode}")
 
+    def _audit_spec_olean(
+        self,
+        *,
+        spec_module: str,
+        spec_olean: Path,
+        spec_dir: Path,
+        timeout_s: float,
+    ) -> tuple[str | None, str | None, bool, bool, str]:
+        """
+        Run `coscientist-checker --spec-only` against `spec_olean` inside the OS sandbox and
+        validate BOTH positive and negative checker JSON schemas strictly (closes Astra Pass 7 H5,
+        Pass 11 M11.1, and Pass 11 M11.2).
+        Returns: `(target_canonical_expr, error, timed_out, infrastructure_failure, sandbox_backend)`.
+        """
+        try:
+            audit_sb = run_sandboxed_spec_audit(
+                checker_bin=self.checker_bin,
+                lean_bin=self._lean_bin,
+                spec_module=spec_module,
+                spec_olean=spec_olean,
+                expected_const=f"{spec_module}.TargetStatement",
+                trusted_lean_path=self._base_lean_path,
+                spec_dir=spec_dir,
+                repo_root=self.repo_root,
+                elan_dir=self._elan_dir,
+                timeout_s=timeout_s,
+                require_os_sandbox=self.require_os_sandbox,
+            )
+        except SandboxUnavailableError as exc:
+            return None, str(exc), False, True, "unavailable"
+
+        if audit_sb.timed_out:
+            return (
+                None,
+                f"Locked Spec kernel audit timed out after {timeout_s:.3f}s.",
+                True,
+                True,
+                audit_sb.sandbox_backend,
+            )
+
+        audit_payload: dict | None = None
+        if audit_sb.stdout.strip():
+            try:
+                parsed_audit = json.loads(audit_sb.stdout.strip())
+                if isinstance(parsed_audit, dict) and type(parsed_audit.get("ok")) is bool:
+                    audit_payload = parsed_audit
+            except json.JSONDecodeError:
+                audit_payload = None
+
+        if (
+            _is_sandbox_startup_error(audit_sb.returncode, audit_sb.stderr, audit_sb.sandbox_backend)
+            or audit_payload is None
+        ):
+            return (
+                None,
+                (
+                    f"Locked Spec kernel audit infrastructure failure (rc={audit_sb.returncode}): "
+                    f"{(audit_sb.stderr or audit_sb.stdout).strip()[:1000]}"
+                ),
+                False,
+                True,
+                audit_sb.sandbox_backend,
+            )
+
+        ok_flag = audit_payload["ok"]
+        rc_consistent = (audit_sb.returncode == 0 and ok_flag is True) or (
+            audit_sb.returncode != 0 and ok_flag is False
+        )
+        if not rc_consistent:
+            return (
+                None,
+                (
+                    f"Locked Spec kernel audit protocol violation: return code {audit_sb.returncode} "
+                    f"contradicts ok={ok_flag!r}."
+                ),
+                False,
+                True,
+                audit_sb.sandbox_backend,
+            )
+
+        expected_target_const = f"{spec_module}.TargetStatement"
+        raw_axioms = audit_payload.get("axioms")
+        if ok_flag is True:
+            axioms_valid = isinstance(raw_axioms, list) and all(
+                isinstance(ax, str) and ax in _ALLOWED_SPEC_AXIOMS for ax in raw_axioms
+            )
+            raw_canon_expr = audit_payload.get("target_canonical_expr")
+            canon_expr_valid = isinstance(raw_canon_expr, str) and bool(raw_canon_expr.strip())
+            if (
+                audit_payload.get("expected_const") == expected_target_const
+                and audit_payload.get("submission_const") == expected_target_const
+                and type(audit_payload.get("spec_replayed_constants")) is int
+                and audit_payload["spec_replayed_constants"] >= 1
+                and axioms_valid
+                and canon_expr_valid
+            ):
+                return str(raw_canon_expr), None, False, False, audit_sb.sandbox_backend
+            return (
+                None,
+                (
+                    "Locked Spec kernel audit protocol violation: mismatched expected_const, "
+                    "submission_const, replay count, target_canonical_expr, or disallowed/malformed axioms."
+                ),
+                False,
+                True,
+                audit_sb.sandbox_backend,
+            )
+
+        # Negative audit verdict (rc != 0 and ok is False): validate every optional field strictly.
+        raw_audit_err = audit_payload.get("error")
+        err_valid = raw_audit_err is None or isinstance(raw_audit_err, str)
+        neg_axioms_valid = "axioms" not in audit_payload or (
+            isinstance(raw_axioms, list) and all(isinstance(ax, str) for ax in raw_axioms)
+        )
+        raw_spec_rc = audit_payload.get("spec_replayed_constants")
+        neg_rc_valid = "spec_replayed_constants" not in audit_payload or (
+            type(raw_spec_rc) is int and raw_spec_rc >= 0
+        )
+        if not (err_valid and neg_axioms_valid and neg_rc_valid):
+            return (
+                None,
+                "Locked Spec kernel audit protocol violation: malformed negative verdict fields.",
+                False,
+                True,
+                audit_sb.sandbox_backend,
+            )
+        return (
+            None,
+            raw_audit_err or "Locked Spec failed kernel replay / axiom audit.",
+            False,
+            False,
+            audit_sb.sandbox_backend,
+        )
+
     def prepare_locked_spec(
         self,
         spec: ProblemSpec,
         *,
         spec_module: str = "Spec",
         timeout_s: float | None = None,
+        verify_cached_audit: bool = True,
     ) -> PreparedSpec:
         t0 = time.monotonic()
         effective_timeout = self.spec_timeout_s if timeout_s is None else max(0.001, timeout_s)
@@ -439,26 +575,75 @@ class TrustedGrader:
                     return None
                 actual_sha = _sha256_file(spec_olean)
                 cached_expr_sha = meta.get("target_expr_sha256")
-                if (
+                cached_canon_expr = meta.get("target_canonical_expr")
+                if not (
                     meta.get("policy_version") == _POLICY_VERSION
                     and meta.get("spec_sha256") == spec_sha
                     and meta.get("spec_olean_sha256") == actual_sha
                     and isinstance(cached_expr_sha, str)
-                    and len(cached_expr_sha) == 64
+                    and bool(_HEX64_RE.fullmatch(cached_expr_sha))
+                    and isinstance(cached_canon_expr, str)
+                    and bool(cached_canon_expr.strip())
+                    and _sha256_bytes(cached_canon_expr.encode("utf-8")) == cached_expr_sha
                 ):
+                    return None
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                return None
+
+            if verify_cached_audit:
+                # Re-derive target_canonical_expr directly from Spec.olean via coscientist-checker
+                # so even consistent tampering of BOTH meta.json fields is caught (Astra Pass 11 M11.1!).
+                rem_verify_s = lock_deadline - time.monotonic()
+                if rem_verify_s <= 0:
                     return PreparedSpec(
                         spec_dir=entry_dir,
                         spec_olean=spec_olean,
                         spec_sha256=spec_sha,
-                        spec_olean_sha256=actual_sha,
-                        cache_hit=True,
+                        spec_olean_sha256="",
+                        cache_hit=False,
                         duration_s=time.monotonic() - t0,
                         sandbox_backend=str(meta.get("sandbox_backend", self._default_sandbox_backend)),
-                        target_expr_sha256=cached_expr_sha,
+                        error=f"Spec deadline ({effective_timeout:.3f}s) exhausted before cached Spec kernel audit.",
+                        timed_out=True,
+                        infrastructure_failure=True,
+                        failure_phase="spec_verify",
                     )
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                return None
-            return None
+                live_canon, audit_err, audit_to, audit_infra, audit_sb_backend = self._audit_spec_olean(
+                    spec_module=spec_module,
+                    spec_olean=spec_olean,
+                    spec_dir=entry_dir,
+                    timeout_s=rem_verify_s,
+                )
+                if audit_to or audit_infra:
+                    return PreparedSpec(
+                        spec_dir=entry_dir,
+                        spec_olean=spec_olean,
+                        spec_sha256=spec_sha,
+                        spec_olean_sha256="",
+                        cache_hit=False,
+                        duration_s=time.monotonic() - t0,
+                        sandbox_backend=audit_sb_backend,
+                        error=audit_err,
+                        timed_out=audit_to,
+                        infrastructure_failure=audit_infra,
+                        failure_phase="spec_verify",
+                    )
+                if audit_err is not None or live_canon is None:
+                    return None
+                live_expr_sha = _sha256_bytes(live_canon.encode("utf-8"))
+                if live_expr_sha != cached_expr_sha or live_canon != cached_canon_expr:
+                    return None
+
+            return PreparedSpec(
+                spec_dir=entry_dir,
+                spec_olean=spec_olean,
+                spec_sha256=spec_sha,
+                spec_olean_sha256=actual_sha,
+                cache_hit=True,
+                duration_s=time.monotonic() - t0,
+                sandbox_backend=str(meta.get("sandbox_backend", self._default_sandbox_backend)),
+                target_expr_sha256=cached_expr_sha,
+            )
 
         cached = _try_load_cache()
         if cached is not None:
@@ -595,59 +780,15 @@ class TrustedGrader:
                             error=f"Spec deadline ({effective_timeout:.3f}s) exhausted before Spec kernel audit.",
                             timed_out=True,
                             infrastructure_failure=True,
-                        )
-                    try:
-                        audit_sb = run_sandboxed_spec_audit(
-                            checker_bin=self.checker_bin,
-                            lean_bin=self._lean_bin,
-                            spec_module=spec_module,
-                            spec_olean=tmp_olean,
-                            expected_const=f"{spec_module}.TargetStatement",
-                            trusted_lean_path=self._base_lean_path,
-                            spec_dir=build_dir,
-                            repo_root=self.repo_root,
-                            elan_dir=self._elan_dir,
-                            timeout_s=rem_audit_s,
-                            require_os_sandbox=self.require_os_sandbox,
-                        )
-                    except SandboxUnavailableError as exc:
-                        return PreparedSpec(
-                            spec_dir=entry_dir,
-                            spec_olean=spec_olean,
-                            spec_sha256=spec_sha,
-                            spec_olean_sha256="",
-                            cache_hit=False,
-                            duration_s=time.monotonic() - t0,
-                            sandbox_backend="unavailable",
-                            error=str(exc),
-                            infrastructure_failure=True,
-                        )
-                    if audit_sb.timed_out:
-                        return PreparedSpec(
-                            spec_dir=entry_dir,
-                            spec_olean=spec_olean,
-                            spec_sha256=spec_sha,
-                            spec_olean_sha256="",
-                            cache_hit=False,
-                            duration_s=time.monotonic() - t0,
-                            sandbox_backend=audit_sb.sandbox_backend,
-                            error=f"Locked Spec kernel audit timed out after {rem_audit_s:.3f}s.",
-                            timed_out=True,
-                            infrastructure_failure=True,
                             failure_phase="spec_verify",
                         )
-                    audit_payload: dict | None = None
-                    if audit_sb.stdout.strip():
-                        try:
-                            parsed_audit = json.loads(audit_sb.stdout.strip())
-                            if isinstance(parsed_audit, dict) and isinstance(parsed_audit.get("ok"), bool):
-                                audit_payload = parsed_audit
-                        except json.JSONDecodeError:
-                            audit_payload = None
-                    if (
-                        _is_sandbox_startup_error(audit_sb.returncode, audit_sb.stderr, audit_sb.sandbox_backend)
-                        or audit_payload is None
-                    ):
+                    raw_canon_expr, audit_err, audit_to, audit_infra, audit_sb_backend = self._audit_spec_olean(
+                        spec_module=spec_module,
+                        spec_olean=tmp_olean,
+                        spec_dir=build_dir,
+                        timeout_s=rem_audit_s,
+                    )
+                    if audit_err is not None or raw_canon_expr is None:
                         return PreparedSpec(
                             spec_dir=entry_dir,
                             spec_olean=spec_olean,
@@ -655,66 +796,14 @@ class TrustedGrader:
                             spec_olean_sha256="",
                             cache_hit=False,
                             duration_s=time.monotonic() - t0,
-                            sandbox_backend=audit_sb.sandbox_backend,
-                            error=(
-                                f"Locked Spec kernel audit infrastructure failure (rc={audit_sb.returncode}): "
-                                f"{(audit_sb.stderr or audit_sb.stdout).strip()[:1000]}"
-                            ),
-                            infrastructure_failure=True,
-                            failure_phase="spec_verify",
-                        )
-                    expected_target_const = f"{spec_module}.TargetStatement"
-                    raw_axioms = audit_payload.get("axioms")
-                    axioms_valid = (
-                        isinstance(raw_axioms, list)
-                        and all(isinstance(ax, str) and ax in _ALLOWED_SPEC_AXIOMS for ax in raw_axioms)
-                    )
-                    raw_canon_expr = audit_payload.get("target_canonical_expr")
-                    canon_expr_valid = isinstance(raw_canon_expr, str) and bool(raw_canon_expr.strip())
-                    audit_ok = (
-                        audit_sb.returncode == 0
-                        and audit_payload.get("ok") is True
-                        and audit_payload.get("expected_const") == expected_target_const
-                        and audit_payload.get("submission_const") == expected_target_const
-                        and type(audit_payload.get("spec_replayed_constants")) is int
-                        and audit_payload["spec_replayed_constants"] >= 1
-                        and axioms_valid
-                        and canon_expr_valid
-                    )
-                    if not audit_ok:
-                        raw_audit_err = audit_payload.get("error")
-                        if (
-                            (audit_sb.returncode == 0 and audit_payload.get("ok") is True)
-                            or (raw_audit_err is not None and not isinstance(raw_audit_err, str))
-                        ):
-                            return PreparedSpec(
-                                spec_dir=entry_dir,
-                                spec_olean=spec_olean,
-                                spec_sha256=spec_sha,
-                                spec_olean_sha256="",
-                                cache_hit=False,
-                                duration_s=time.monotonic() - t0,
-                                sandbox_backend=audit_sb.sandbox_backend,
-                                error=(
-                                    "Locked Spec kernel audit protocol violation: mismatched expected_const, "
-                                    "submission_const, replay count, target_canonical_expr, error type, or disallowed/malformed axioms."
-                                ),
-                                infrastructure_failure=True,
-                                failure_phase="spec_verify",
-                            )
-                        return PreparedSpec(
-                            spec_dir=entry_dir,
-                            spec_olean=spec_olean,
-                            spec_sha256=spec_sha,
-                            spec_olean_sha256="",
-                            cache_hit=False,
-                            duration_s=time.monotonic() - t0,
-                            sandbox_backend=audit_sb.sandbox_backend,
-                            error=raw_audit_err or "Locked Spec failed kernel replay / axiom audit.",
+                            sandbox_backend=audit_sb_backend,
+                            error=audit_err or "Locked Spec failed kernel replay / axiom audit.",
+                            timed_out=audit_to,
+                            infrastructure_failure=audit_infra,
                             failure_phase="spec_verify",
                         )
 
-                    target_expr_sha = _sha256_bytes(str(raw_canon_expr).encode("utf-8"))
+                    target_expr_sha = _sha256_bytes(raw_canon_expr.encode("utf-8"))
                     olean_sha = _sha256_file(tmp_olean)
                     if entry_dir.exists():
                         try:
@@ -736,6 +825,7 @@ class TrustedGrader:
                                 "policy_version": _POLICY_VERSION,
                                 "spec_sha256": spec_sha,
                                 "spec_olean_sha256": olean_sha,
+                                "target_canonical_expr": raw_canon_expr,
                                 "target_expr_sha256": target_expr_sha,
                                 "toolchain": self.toolchain,
                                 "lean_binary_version": self._lean_binary_version,
@@ -832,10 +922,13 @@ class TrustedGrader:
             )
 
         # 1. Prepare or fetch locked Spec.olean from immutable process-safe cache.
+        # (`grade()` replays Spec.olean directly via coscientist-checker in Step 3 and never relies
+        # on cached `target_expr_sha256`, so `verify_cached_audit=False` avoids redundant subprocesses.)
         prepared = self.prepare_locked_spec(
             spec,
             spec_module=spec_module,
             timeout_s=_remaining(self.spec_timeout_s),
+            verify_cached_audit=False,
         )
         if prepared.timed_out:
             return GradeResult(
@@ -1100,13 +1193,22 @@ class TrustedGrader:
             if raw_out:
                 try:
                     parsed = json.loads(raw_out)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool):
+                    if isinstance(parsed, dict) and type(parsed.get("ok")) is bool:
                         payload = parsed
                 except json.JSONDecodeError:
                     payload = None
 
-            # Strict schema check for positive checker verdicts (closes Astra H5, Pass 5 L1, Pass 9 M9.1 & Pass 10 M10.2):
-            # validates exact constants, strict int replay counts, allowlisted axioms, exact unpadded valid module imports!
+            # Strict schema & return-code consistency validation for BOTH positive AND negative checker
+            # verdicts (closes Astra H5, Pass 5 L1, Pass 9 M9.1, Pass 10 M10.2 & Pass 11 M11.2):
+            # - `rc == 0` MUST pair with `ok is True`; `rc != 0` MUST pair with `ok is False`.
+            # - Positive verdict requires exact constants, strict positive int replay counts, allowlisted
+            #   axioms, and valid unpadded imports containing Spec without Lean/Lake/Elan roots.
+            # - Negative verdict requires `error` in `None|str`, `axioms` (if present) `list[str]`,
+            #   `candidate_imports` (if present) `list[str]`, and replay counts (if present) strict `int >= 0`.
+            rc_consistent = payload is not None and (
+                (ver_sb.returncode == 0 and payload["ok"] is True)
+                or (ver_sb.returncode != 0 and payload["ok"] is False)
+            )
             raw_axioms = payload.get("axioms") if payload is not None else None
             raw_imports = payload.get("candidate_imports") if payload is not None else None
             axioms_ok = isinstance(raw_axioms, list) and all(
@@ -1124,8 +1226,9 @@ class TrustedGrader:
                 and not any(imp.split(".", 1)[0] in ("Lean", "Lake", "Elan") for imp in raw_imports)
             )
             positive_schema_valid = (
-                payload is not None
-                and payload.get("ok") is True
+                rc_consistent
+                and payload is not None
+                and payload["ok"] is True
                 and payload.get("submission_const") == submission_const
                 and payload.get("expected_const") == expected_const
                 and type(payload.get("replayed_constants")) is int
@@ -1135,18 +1238,35 @@ class TrustedGrader:
                 and axioms_ok
                 and imports_ok
             )
-            negative_error_malformed = (
-                payload is not None
-                and payload.get("ok") is False
-                and payload.get("error") is not None
-                and not isinstance(payload.get("error"), str)
+            negative_schema_valid = (
+                rc_consistent
+                and payload is not None
+                and payload["ok"] is False
+                and (payload.get("error") is None or isinstance(payload.get("error"), str))
+                and (
+                    "axioms" not in payload
+                    or (isinstance(raw_axioms, list) and all(isinstance(ax, str) for ax in raw_axioms))
+                )
+                and (
+                    "candidate_imports" not in payload
+                    or (isinstance(raw_imports, list) and all(isinstance(imp, str) for imp in raw_imports))
+                )
+                and (
+                    "replayed_constants" not in payload
+                    or (type(payload.get("replayed_constants")) is int and payload["replayed_constants"] >= 0)
+                )
+                and (
+                    "spec_replayed_constants" not in payload
+                    or (type(payload.get("spec_replayed_constants")) is int and payload["spec_replayed_constants"] >= 0)
+                )
             )
 
             if (
                 _is_sandbox_startup_error(ver_sb.returncode, ver_sb.stderr, ver_sb.sandbox_backend)
                 or payload is None
-                or (payload.get("ok") is True and not positive_schema_valid)
-                or negative_error_malformed
+                or not rc_consistent
+                or (payload["ok"] is True and not positive_schema_valid)
+                or (payload["ok"] is False and not negative_schema_valid)
             ):
                 return GradeResult(
                     **base_fields,
@@ -1170,7 +1290,7 @@ class TrustedGrader:
                     compiler_stderr=ver_sb.stderr[-2000:] if ver_sb.stderr else None,
                 )
 
-            if ver_sb.returncode == 0 and positive_schema_valid:
+            if positive_schema_valid:
                 assert payload is not None
                 if mode == ClaimMode.PROOF:
                     ok_outcome = GradeOutcome.PROVED
@@ -1214,9 +1334,9 @@ class TrustedGrader:
                 spec_olean_sha256_before=spec_olean_sha_before,
                 spec_olean_sha256_after=spec_olean_sha_after,
                 candidate_olean_sha256=cand_olean_sha,
-                axioms=tuple(payload.get("axioms", [])),
+                axioms=tuple(payload.get("axioms", ())),
                 replayed_constants=int(payload.get("replayed_constants", 0)),
-                candidate_imports=tuple(payload.get("candidate_imports", [])),
+                candidate_imports=tuple(payload.get("candidate_imports", ())),
                 spec_duration_s=prepared.duration_s,
                 compile_duration_s=sb.duration_s,
                 verify_duration_s=ver_sb.duration_s,

@@ -1182,3 +1182,109 @@ def test_pass10_h104_m102_kernel_expr_fp_regressions(grader: TrustedGrader, simp
     p_neq2 = grader.prepare_locked_spec(ProblemSpec(problem_id="p10_neq2", imports=("Init",), target_statement="∀ x y : Nat, x = 0 → ∀ n < y, False"))
     assert p_neq1.error is None and p_neq2.error is None
     assert p_neq1.target_expr_sha256 != p_neq2.target_expr_sha256
+
+
+def test_pass11_h112_m111_m112_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 11 Gate 1 regressions:
+      - H11.2: Right-associative power towers (`0 ^ 2 ^ 0`, `0 ^ 0 ^ 0`) and Lean numeral spellings
+               (`02`, `1_0`, `0_0`, `0x2`, `00⁻¹`, `0_0⁻¹`, `-0`) are BLOCKED, while `0 ^ 0 ^ 2` (= 1),
+               `0 ^ 0` (= 1), and `((0 : ℝ) ^ 2 + 1)⁻¹` remain ALLOWED.
+      - M11.1: Tampered `meta.json` (`target_expr_sha256` 1-char edit, non-hex 64-char value, OR
+               consistent forgery of BOTH `target_canonical_expr` and `target_expr_sha256`) is caught
+               and rebuilt with the true kernel-derived `target_expr_sha256`!
+      - M11.2: Malformed checker responses (`axioms=null`, non-numeric `replayed_constants`,
+               `candidate_imports=null`, contradictory `rc=1, ok=True` with object `error`,
+               contradictory `rc=0, ok=False`) ALL return `SANDBOX_ERROR` cleanly (zero uncaught exceptions).
+    """
+    import hashlib
+    import json
+    import os
+    from coscientist.grader import trusted_grader as tg_mod
+    from coscientist.grader.sandbox import SandboxResult
+
+    # (a) H11.2: Right-associative powers + Lean numeral spellings
+    for must_block in (
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 2 ^ 0 = 0",
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 0 ^ 0 = 0",
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 02 = 0",
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 1_0 = 0",
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 0x2 = 0",
+        "∀ x : ℝ, 0 < x → x * 00⁻¹ = 0",
+        "∀ x : ℝ, 0 < x → x * 0_0⁻¹ = 0",
+        "∀ x : ℝ, 0 < x → x / (-0 : ℝ) = 0",
+    ):
+        rep = screen_mathlib_junk_values(must_block)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings), must_block
+
+    for must_allow in (
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 0 = x",
+        "∀ x : ℝ, 0 < x → x / (0 : ℝ) ^ 0 ^ 2 = x",
+        "∀ x : ℝ, 0 < x → x * ((0 : ℝ) ^ 2 + 1)⁻¹ = x",
+    ):
+        rep_ok = screen_mathlib_junk_values(must_allow)
+        assert not any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep_ok.findings), must_allow
+
+    # (b) M11.1: Tampered cached `meta.json` (1-hex-char flip, non-hex 64-char, AND consistent pair forgery!)
+    g = TrustedGrader(spec_cache_dir=tmp_path / "m111_cache")
+    spec = ProblemSpec(problem_id="p11_m111", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+    p_orig = g.prepare_locked_spec(spec)
+    assert p_orig.error is None and len(p_orig.target_expr_sha256) == 64
+    true_sha = p_orig.target_expr_sha256
+    meta_path = p_orig.spec_dir / "meta.json"
+
+    def _tamper_meta(mutator) -> None:
+        os.chmod(p_orig.spec_dir, 0o700)
+        os.chmod(meta_path, 0o600)
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        mutator(data)
+        meta_path.write_text(json.dumps(data), encoding="utf-8")
+
+    # 1-hex-char flip
+    flipped = ("0" if true_sha[0] != "0" else "1") + true_sha[1:]
+    _tamper_meta(lambda d: d.__setitem__("target_expr_sha256", flipped))
+    p_fix1 = g.prepare_locked_spec(spec)
+    assert p_fix1.error is None and p_fix1.cache_hit is False and p_fix1.target_expr_sha256 == true_sha
+
+    # 64-char non-hex string
+    _tamper_meta(lambda d: d.__setitem__("target_expr_sha256", "g" * 64))
+    p_fix2 = g.prepare_locked_spec(spec)
+    assert p_fix2.error is None and p_fix2.cache_hit is False and p_fix2.target_expr_sha256 == true_sha
+
+    # Consistent forgery of BOTH `target_canonical_expr` AND `target_expr_sha256`!
+    forged_expr = "(forged_expr)"
+    forged_sha = hashlib.sha256(forged_expr.encode("utf-8")).hexdigest()
+    _tamper_meta(lambda d: (d.__setitem__("target_canonical_expr", forged_expr), d.__setitem__("target_expr_sha256", forged_sha)))
+    p_fix3 = g.prepare_locked_spec(spec, verify_cached_audit=True)
+    assert p_fix3.error is None and p_fix3.cache_hit is False and p_fix3.target_expr_sha256 == true_sha
+
+    # (c) M11.2: Malformed checker responses NEVER raise; all return SANDBOX_ERROR cleanly!
+    cand_ok = "import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n"
+    malformed_cases = [
+        (1, '{"ok": false, "axioms": null, "error": "bad"}'),
+        (1, '{"ok": false, "replayed_constants": "bad", "error": "bad"}'),
+        (1, '{"ok": false, "candidate_imports": null, "error": "bad"}'),
+        (1, '{"ok": true, "submission_const": "Submission.proof", "expected_const": "Spec.TargetStatement", "replayed_constants": 1, "spec_replayed_constants": 2, "axioms": [], "candidate_imports": ["Spec"], "error": {"nested": 1}}'),
+        (0, '{"ok": false, "error": "contradictory rc=0"}'),
+    ]
+    for rc, raw_json in malformed_cases:
+        monkeypatch.setattr(
+            tg_mod,
+            "run_sandboxed_checker",
+            lambda *a, _rc=rc, _j=raw_json, **kw: SandboxResult(_rc, _j, "", False, 0.01, "macos-seatbelt"),
+        )
+        res = g.grade(spec=spec, candidate_code=cand_ok)
+        assert res.verified is False
+        assert res.outcome == GradeOutcome.SANDBOX_ERROR, (rc, raw_json, res)
+        assert res.infrastructure_failure is True
+        monkeypatch.undo()
+
+    # Valid negative verdict with error=null returns REJECTED cleanly (no infrastructure_failure).
+    monkeypatch.setattr(
+        tg_mod,
+        "run_sandboxed_checker",
+        lambda *a, **kw: SandboxResult(1, '{"ok": false, "error": null, "axioms": [], "replayed_constants": 0, "candidate_imports": ["Spec"]}', "", False, 0.01, "macos-seatbelt"),
+    )
+    res_null_err = g.grade(spec=spec, candidate_code=cand_ok)
+    assert res_null_err.outcome == GradeOutcome.REJECTED and res_null_err.infrastructure_failure is False
+    monkeypatch.undo()

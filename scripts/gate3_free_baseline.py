@@ -125,6 +125,7 @@ def _recompute_row_summary(summary: dict[str, Any], rows: list[dict[str, Any]]) 
     summary["prompt_budget_exceeded_problems"] = sum(1 for r in rows if r.get("prompt_budget_exceeded"))
     summary["spec_error_problems"] = sum(1 for r in rows if r.get("spec_error"))
     summary["budget_overrun_problems"] = sum(1 for r in rows if r.get("budget_overrun"))
+    summary["ground_truth_contradiction_problems"] = sum(1 for r in rows if r.get("ground_truth_contradiction"))
     summary["ordinary_infra_failures"] = sum(r["ordinary"]["usage"]["infrastructure_failures"] for r in rows)
     summary["persistent_infra_failures"] = sum(r["persistent"]["usage"]["infrastructure_failures"] for r in rows)
     summary["total_infra_failures"] = summary["ordinary_infra_failures"] + summary["persistent_infra_failures"]
@@ -222,7 +223,7 @@ def execute_gate3_baseline(
     # equivalence for quarantine metadata and duplicate detection BEFORE reserving any session (Astra Pass 6 H5 & Pass 10 H10.2/H10.3)!
     seen_kernel_fps: dict[str, str] = {}
     for c in active_cases:
-        prepared = active_grader.prepare_locked_spec(c.spec)
+        prepared = active_grader.prepare_locked_spec(c.spec, verify_cached_audit=True)
         if prepared.error is not None or prepared.timed_out or prepared.infrastructure_failure or not prepared.target_expr_sha256:
             raise ValueError(
                 f"Preflight rejected invalid/uncompilable Spec for {c.spec.problem_id!r}: {prepared.error}"
@@ -235,7 +236,7 @@ def execute_gate3_baseline(
                 target_statement=c.quarantine_item.statement,
                 spec_provenance_reviewed=c.spec.spec_provenance_reviewed,
             )
-            q_prep = active_grader.prepare_locked_spec(q_spec)
+            q_prep = active_grader.prepare_locked_spec(q_spec, verify_cached_audit=True)
             if q_prep.error is not None or not q_prep.target_expr_sha256 or q_prep.target_expr_sha256 != prepared.target_expr_sha256:
                 raise ValueError(
                     f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
@@ -515,6 +516,17 @@ def execute_gate3_baseline(
             per_overrun = bool(d_per.usage.budget_overrun)
             ord_zero_turns = (d_ord.usage.turns_used == 0) and not ord_infra and not ord_prompt
             per_zero_turns = (d_per.usage.turns_used == 0) and not per_infra and not per_prompt
+            # A kernel-verified verdict directly contradicting the benchmark ground-truth label invalidates the pair (Astra Pass 11 M11.3)!
+            label_contradiction = (
+                (
+                    case.ground_truth == "PROVED"
+                    and (d_ord.status == EpistemicStatus.DISPROVED or d_per.status == EpistemicStatus.DISPROVED)
+                )
+                or (
+                    case.ground_truth == "DISPROVED"
+                    and (d_ord.status == EpistemicStatus.PROVED or d_per.status == EpistemicStatus.PROVED)
+                )
+            )
 
             pair_valid = not (
                 ord_infra
@@ -527,6 +539,7 @@ def execute_gate3_baseline(
                 or per_overrun
                 or ord_zero_turns
                 or per_zero_turns
+                or label_contradiction
             )
 
             row = {
@@ -537,6 +550,7 @@ def execute_gate3_baseline(
                 "prompt_budget_exceeded": bool(ord_prompt or per_prompt),
                 "spec_error": bool(ord_spec_err or per_spec_err),
                 "budget_overrun": bool(ord_overrun or per_overrun),
+                "ground_truth_contradiction": bool(label_contradiction),
                 "ordinary": d_ord.model_dump(mode="json"),
                 "persistent": d_per.model_dump(mode="json"),
             }
@@ -772,6 +786,7 @@ def execute_gate3_baseline(
             and summary["completed_problems"] == len(active_cases)
             and summary["valid_problems"] == len(active_cases)
             and summary["invalid_problems"] == 0
+            and summary.get("ground_truth_contradiction_problems", 0) == 0
             and summary["session_deleted"] is True
             and summary["session_identity_drift"] is False
             and summary["pending_work_before_delete"] is False

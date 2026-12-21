@@ -431,114 +431,121 @@ def _consume_balanced_type_ascription(text: str, colon_pos: int) -> tuple[bool, 
     return True, k
 
 
-def _match_positive_int_expr_at(text: str, pos: int) -> tuple[bool, int]:
+_LEAN_INT_LIT_RE = re.compile(
+    r"(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|[0-9](?:_?[0-9])*)"
+)
+
+
+def _eval_nonneg_int_expr_at(text: str, pos: int) -> tuple[bool, int, int]:
     """
-    Recursive matcher for positive integer literal expressions: `1`, `2`, `(2)`, `(2 : ℕ)`, `((2 : ℕ))`.
-    Rejects `0`, decimals (`2.5`), compound expressions (`(2 + 1)`), and identifiers.
+    Exact `{0, >=1}` right-associative evaluator for Lean 4 non-negative integer literal expressions
+    (closes Astra Pass 10 H10.4 & Pass 11 H11.2!):
+      - Parses ALL valid Lean 4 integer numeral spellings: `0`, `02`, `1_0`, `0_0`, `0x10`, `0b10`, `0o10`.
+      - Rejects decimals (`0.5`, `2.5`) and compound non-power expressions (`0 + 1`, `(0 ^ 2 + 1)`).
+      - Handles arbitrarily nested parenthesized & typed numerals: `(0 : ℝ)`, `(0 : (ℝ × ℝ))`, `((2 : ℕ))`.
+      - Evaluates `a ^ b` **RIGHT-ASSOCIATIVELY** (matching Lean 4's `^`!), so:
+          * `0 ^ 2 ^ 0` = `0 ^ (2 ^ 0)` = `0 ^ 1` = `0`
+          * `0 ^ 0 ^ 0` = `0 ^ (0 ^ 0)` = `0 ^ 1` = `0`
+          * `0 ^ 0 ^ 2` = `0 ^ (0 ^ 2)` = `0 ^ 0` = `1`
+          * `0 ^ 02` = `0`, `0 ^ 1_0` = `0`, `0 ^ 0` = `1`!
+    Returns `(ok, val_clamped_0_or_1, end_pos)` where `val == 0` iff exact literal zero, `val == 1` iff `>= 1`.
     """
     n = len(text)
     i = pos
     while i < n and text[i].isspace():
         i += 1
     if i >= n:
-        return False, pos
-    if text[i] in "123456789":
-        j = i + 1
-        while j < n and text[j].isdigit():
-            j += 1
-        if j < n and (text[j].isalpha() or text[j] == "_"):
-            return False, pos
-        if j < n and text[j] == "." and j + 1 < n and text[j + 1].isdigit():
-            return False, pos
-        return True, j
+        return False, 0, pos
+
+    atom_ok = False
+    atom_val = 0
+    atom_end = pos
+
+    # 1. Unary negation of exact literal zero (`-0`, `-(0 : ℝ)`)
+    if text[i] == "-":
+        ok_neg, val_neg, end_neg = _eval_nonneg_int_expr_at(text, i + 1)
+        if ok_neg and val_neg == 0:
+            return True, 0, end_neg
+        return False, 0, pos
+
+    # 2. Parenthesized expression `( <int_expr> [ : <Type> ] )`
     if text[i] == "(":
-        ok_in, end_in = _match_positive_int_expr_at(text, i + 1)
+        ok_in, val_in, end_in = _eval_nonneg_int_expr_at(text, i + 1)
         if not ok_in:
-            return False, pos
+            return False, 0, pos
         j = end_in
         while j < n and text[j].isspace():
             j += 1
         if j < n and text[j] == ":" and not text.startswith(":=", j):
             ok_ty, end_ty = _consume_balanced_type_ascription(text, j)
             if not ok_ty:
-                return False, pos
+                return False, 0, pos
             j = end_ty
             while j < n and text[j].isspace():
                 j += 1
+        # Must close IMMEDIATELY at `)` — cleanly rejecting `((0 : ℝ) ^ 2 + 1)`!
         if j < n and text[j] == ")":
-            return True, j + 1
-    return False, pos
+            atom_ok, atom_val, atom_end = True, val_in, j + 1
+    else:
+        # 2. Lean integer numeral literal (`0`, `02`, `1_0`, `0x10`, `0b1`, `0o7`)
+        m_num = _LEAN_INT_LIT_RE.match(text, i)
+        if m_num is not None:
+            j = m_num.end()
+            # Reject trailing identifier characters; accept exact-zero decimals (`0.0`, `0.00`) as 0, reject non-zero decimals (`0.5`).
+            if j < n and (text[j].isalnum() or text[j] == "_"):
+                return False, 0, pos
+            if j < n and text[j] == "." and j + 1 < n and text[j + 1].isdigit():
+                k_frac = j + 1
+                while k_frac < n and (text[k_frac].isdigit() or text[k_frac] == "_"):
+                    k_frac += 1
+                if k_frac < n and (text[k_frac].isalnum() or text[k_frac] == "_"):
+                    return False, 0, pos
+                frac_digits = text[j + 1 : k_frac].replace("_", "")
+                raw_int = m_num.group(0).replace("_", "")
+                if raw_int.isdigit() and int(raw_int) == 0 and frac_digits and all(ch == "0" for ch in frac_digits):
+                    atom_ok, atom_val, atom_end = True, 0, k_frac
+                else:
+                    return False, 0, pos
+            else:
+                raw_num = m_num.group(0).replace("_", "")
+                try:
+                    if raw_num.startswith(("0x", "0X")):
+                        parsed_int = int(raw_num, 16)
+                    elif raw_num.startswith(("0b", "0B")):
+                        parsed_int = int(raw_num, 2)
+                    elif raw_num.startswith(("0o", "0O")):
+                        parsed_int = int(raw_num, 8)
+                    else:
+                        parsed_int = int(raw_num, 10)
+                except ValueError:
+                    return False, 0, pos
+                atom_ok, atom_val, atom_end = True, (0 if parsed_int == 0 else 1), j
+
+    if not atom_ok:
+        return False, 0, pos
+
+    # 3. Right-associative exponentiation `atom ^ rhs`!
+    j = atom_end
+    while j < n and text[j].isspace():
+        j += 1
+    if j < n and text[j] == "^":
+        ok_exp, exp_val, end_exp = _eval_nonneg_int_expr_at(text, j + 1)
+        if not ok_exp:
+            # Unknown/symbolic exponent (e.g. `0 ^ n`): cannot prove literal zero statically.
+            return False, 0, pos
+        # Exact arithmetic in `{0, >=1}`: `x ^ 0 = 1`; `0 ^ (>=1) = 0`; `(>=1) ^ (>=1) = >=1`.
+        res_val = 1 if exp_val == 0 else atom_val
+        return True, res_val, end_exp
+
+    return True, atom_val, atom_end
 
 
 def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
-    """
-    Recursive structural matcher for literal-zero expressions (closes Astra M6, Pass 5 M3, Pass 6 M4,
-    Pass 7 M4, Pass 8 M8.1, Pass 9 H9.5 & Pass 10 H10.4):
-      - Base literal: `0` (rejecting `0.5`, `01`, `10`, `(0 + 1)`)
-      - Parenthesized / typed zero: `(0)`, `(0 : ℝ)`, `(0 : (ℝ × ℝ))`, `(((0 : ℝ) ^ 2))`
-      - Positive literal integer powers of zero: `(0 : ℝ) ^ 2`, `(0 : ℝ) ^ ((2 : ℕ))`
-      - Explicitly REJECTS `0 ^ 0` (`= 1`) and compound expressions like `((0 : ℝ) ^ 2 + 1)`!
-    """
-    n = len(text)
-    i = pos
-    while i < n and text[i].isspace():
-        i += 1
-    if i >= n:
-        return False, pos
-
-    atom_ok = False
-    atom_end = pos
-
-    # 1. Base literal `0`
-    if text[i] == "0":
-        if i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
-            return False, pos
-        if i + 1 < n and text[i + 1] == "." and i + 2 < n and text[i + 2].isdigit():
-            return False, pos
-        atom_ok, atom_end = True, i + 1
-
-    # 2. Parenthesized zero expression `( <zero_expr> [ : <Type> ] )`
-    elif text[i] == "(":
-        ok_inner, end_inner = _match_parenthesized_zero_at(text, i + 1)
-        if not ok_inner:
-            return False, pos
-        j = end_inner
-        while j < n and text[j].isspace():
-            j += 1
-        if j < n and text[j] == ":" and not text.startswith(":=", j):
-            ok_ty, end_ty = _consume_balanced_type_ascription(text, j)
-            if not ok_ty:
-                return False, pos
-            j = end_ty
-            while j < n and text[j].isspace():
-                j += 1
-        # Must close IMMEDIATELY at `)` — rejecting `((0 : ℝ) ^ 2 + 1)` cleanly!
-        if j < n and text[j] == ")":
-            atom_ok, atom_end = True, j + 1
-
-    if not atom_ok:
-        return False, pos
-
-    # 3. Handle trailing exponentiation `^ <exp>` (higher precedence than `/` and `⁻¹`!):
-    #    - `zero ^ <positive_int>` -> still evaluates to literal zero!
-    #    - `zero ^ <anything else>` (e.g. `0 ^ 0 = 1` or `0 ^ n` with symbolic `n`) -> NOT guaranteed zero!
-    cur_end = atom_end
-    while True:
-        j = cur_end
-        while j < n and text[j].isspace():
-            j += 1
-        if j < n and text[j] == "^":
-            ok_pos_exp, end_pos_exp = _match_positive_int_expr_at(text, j + 1)
-            if ok_pos_exp:
-                # Reject compound exponent like `^ 2 + ...`? No, `+` has lower precedence than `^`,
-                # so `0 ^ 2 + 1` parses as `(0 ^ 2) + 1`, NOT `0 ^ (2 + 1)`!
-                # Only reject if immediately followed by another `^` that could make exponent 0 (e.g. `0 ^ (2 ^ 0)` handled recursively).
-                cur_end = end_pos_exp
-                continue
-            return False, pos
-        break
-
-    return True, cur_end
+    """Match any Lean literal expression evaluating identically to zero (via exact right-associative evaluator)."""
+    ok, val, end_pos = _eval_nonneg_int_expr_at(text, pos)
+    if ok and val == 0:
+        return True, end_pos
+    return False, pos
 
 
 def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
@@ -571,9 +578,11 @@ def _has_literal_div_by_zero(cleaned: str) -> tuple[bool, int]:
                 k -= 1
             if depth == 0:
                 cand_start = k + 1
-        elif j >= 0 and cleaned[j] == "0":
-            if j == 0 or not (cleaned[j - 1].isalnum() or cleaned[j - 1] in "_."):
-                cand_start = j
+        elif j >= 0 and (cleaned[j].isalnum() or cleaned[j] == "_"):
+            k = j
+            while k >= 0 and (cleaned[k].isalnum() or cleaned[k] in "_."):
+                k -= 1
+            cand_start = k + 1
 
         if cand_start is not None:
             ok, end_p = _match_parenthesized_zero_at(cleaned, cand_start)

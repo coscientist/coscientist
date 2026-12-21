@@ -1138,3 +1138,225 @@ def test_pass7_gate2_c1_c2_h3_m1_and_tracked_listing(tmp_path: Path) -> None:
         assert ev_list["deleted_sessions"] == []
     finally:
         release_list.set()
+
+
+def test_pass8_gate2_c81_h83_h85_h86_m83_m84_l81_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 8 Gate 2 regressions:
+      - C8.1: Unloading `tc._unloading=True` AND session-only `fw` (missing run verification) FAIL CLOSED with 0 samples!
+      - H8.3: `asyncio.CancelledError` during real SDK `aclose()` AND unclosed transport (`is_closed=False`) caught with logging disabled!
+      - H8.5: Completed future raising built-in `TimeoutError` does NOT falsely mark `pending_work_before_delete=True`!
+      - H8.6: Service completing AFTER teardown deadline reports `service_closed=False` AND is closed by post-teardown callback!
+      - M8.3: Contradictory promotion rows (`promotable=True` + `promotable=False` for same checkpoint) REJECTED!
+      - M8.4: `.invalid` host and empty-path URL rejected; `download_transfer_verified` is explicitly False!
+      - L8.1: `service.training_session_id` mutating to `None` triggers `session_identity_drift=True`!
+    """
+    import asyncio
+    import logging
+    import threading
+    from fireworks.training.sdk.client import FiretitanSamplingClient
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho", output_model_id="cosci-i2s-smoke-v1")
+
+    # (a) C8.1a: Unloading training client (`_unloading = True`) MUST block sampling!
+    sdk_unl, ev_unl = _make_sdk_faithful_double()
+    orig_svc_unl = sdk_unl["FiretitanServiceClient"]
+
+    class _UnloadingSvc(orig_svc_unl):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc._unloading = True
+            return tc
+
+    sdk_unl["FiretitanServiceClient"] = _UnloadingSvc
+    r_unl = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c81_unloading", "Approved", sdk_factory=sdk_unl)
+    assert "sample" not in ev_unl["call_trace"]
+    assert r_unl["evaluation"]["gate_passed"] is False
+
+    # (b) C8.1b: Session-only FW client (neither `get_training_run` nor `_get`) MUST fail closed with 0 samples!
+    sdk_norun, ev_norun = _make_sdk_faithful_double()
+    orig_fw_norun = sdk_norun["FireworksClient"]
+
+    class _SessionOnlyFW(orig_fw_norun):  # type: ignore[valid-type,misc]
+        get_training_run = None  # type: ignore[assignment]
+
+    sdk_norun["FireworksClient"] = _SessionOnlyFW
+    r_norun = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c81_session_only", "Approved", sdk_factory=sdk_norun)
+    assert "sample" not in ev_norun["call_trace"]
+    assert r_norun["evaluation"]["gate_passed"] is False
+
+    # (b2) C8.1c: Real-SDK-shaped FW client (no `get_training_run`, uses `_get("/v1/.../trainingRuns/...")`)
+    #             PASSES on HTTP 200 active FREE run, and FAILS CLOSED on HTTP 404 or PAID run!
+    sdk_rest_ok, ev_rest_ok = _make_sdk_faithful_double()
+    orig_fw_rest = sdk_rest_ok["FireworksClient"]
+    rest_paths: list[str] = []
+
+    class _RestRunOKFW(orig_fw_rest):  # type: ignore[valid-type,misc]
+        get_training_run = None  # type: ignore[assignment]
+
+        def _get(self, path: str, timeout: float = 30):
+            rest_paths.append(path)
+            rid = path.rsplit("/", 1)[-1]
+            return SimpleNamespace(
+                is_success=True,
+                status_code=200,
+                json=lambda: {
+                    "name": f"accounts/sunghyuncho/trainingRuns/{rid}",
+                    "state": "ACTIVE",
+                    "trainingTier": "TRAINING_TIER_FREE",
+                    "baseModel": cfg.base_model,
+                },
+            )
+
+    sdk_rest_ok["FireworksClient"] = _RestRunOKFW
+    r_rest_ok = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c81_rest_ok", "Approved", sdk_factory=sdk_rest_ok)
+    assert r_rest_ok["evaluation"]["gate_passed"] is True
+    assert any("/trainingRuns/run-" in p for p in rest_paths)
+
+    sdk_rest_404, ev_rest_404 = _make_sdk_faithful_double()
+    orig_fw_404 = sdk_rest_404["FireworksClient"]
+
+    class _RestRun404FW(orig_fw_404):  # type: ignore[valid-type,misc]
+        get_training_run = None  # type: ignore[assignment]
+
+        def _get(self, path: str, timeout: float = 30):
+            return SimpleNamespace(is_success=False, status_code=404, json=lambda: {})
+
+    sdk_rest_404["FireworksClient"] = _RestRun404FW
+    r_rest_404 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "c81_rest_404", "Approved", sdk_factory=sdk_rest_404)
+    assert "sample" not in ev_rest_404["call_trace"]
+    assert r_rest_404["evaluation"]["gate_passed"] is False
+
+    # (c) H8.3: `asyncio.CancelledError` during real SDK `aclose()` AND `is_closed=False` caught with logging disabled!
+    sdk_h83, _ = _make_sdk_faithful_double()
+
+    class _CancelledTransport:
+        def __init__(self) -> None:
+            self.is_closed = False
+            self.model = ""
+
+        async def sample_async(self, *a, **kw):
+            return SimpleNamespace(sequences=[SimpleNamespace(tokens=[1, 2, 200006])])
+
+        async def aclose(self):
+            raise asyncio.CancelledError("cancelled during transport close")
+
+        def close(self):
+            pass
+
+    orig_svc_h83 = sdk_h83["FiretitanServiceClient"]
+
+    class _CancelledCloseSvc(orig_svc_h83):  # type: ignore[valid-type,misc]
+        def create_sampling_client(self, *, model_path, tokenizer):
+            rs = FiretitanSamplingClient.__new__(FiretitanSamplingClient)
+            rs._closed = False
+            rs._pending_lock = threading.Lock()
+            rs._pending = set()
+            rs._loop = None
+            rs._loop_thread = None
+            rs._drain_thread = None
+            rs._loop_lock = threading.Lock()
+            t = _CancelledTransport()
+            t.model = f"{self.training_session_name}/checkpoints/{model_path}"
+            rs.deployment_sampler = t
+            rs._check_topk_prompt_logprobs_supported = lambda *a, **kw: None
+            rs._aclose_sampler = t.aclose
+            rs._sample_async_impl = t.sample_async
+            return rs
+
+    sdk_h83["FiretitanServiceClient"] = _CancelledCloseSvc
+    logging.disable(logging.CRITICAL)
+    try:
+        r_h83 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h83_cancelled", "Approved", sdk_factory=sdk_h83)
+    finally:
+        logging.disable(logging.NOTSET)
+    assert len(r_h83["sampler_close_errors"]) >= 1
+    assert r_h83["evaluation"]["gate_passed"] is False
+
+    # (d) H8.5: Completed future immediately raising built-in `TimeoutError` does NOT block session deletion!
+    sdk_h85, ev_h85 = _make_sdk_faithful_double()
+    orig_svc_h85 = sdk_h85["FiretitanServiceClient"]
+
+    class _InstantTimeoutSaveSvc(orig_svc_h85):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc.save_weights_for_sampler = lambda name: (_ for _ in ()).throw(TimeoutError("instant settled timeout"))
+            return tc
+
+    sdk_h85["FiretitanServiceClient"] = _InstantTimeoutSaveSvc
+    r_h85 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "h85_timeout_exc", "Approved", sdk_factory=sdk_h85)
+    assert r_h85["pending_work_before_delete"] is False
+    assert r_h85["session_deleted"] is True
+    assert len(ev_h85["deleted_sessions"]) == 1
+
+    # (e) H8.6: Service completing AFTER teardown expires reports `service_closed=False` AND is closed on completion!
+    sdk_h86, _ = _make_sdk_faithful_double()
+    orig_svc_h86 = sdk_h86["FiretitanServiceClient"]
+    release_h86 = threading.Event()
+    post_closed = threading.Event()
+
+    class _VeryLateSvc(orig_svc_h86):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            release_h86.wait(timeout=5.0)
+            inst = cls(session_name=name)
+            inst.close = lambda: post_closed.set()
+            return inst
+
+    sdk_h86["FiretitanServiceClient"] = _VeryLateSvc
+    try:
+        r_h86 = gate2_free_smoke.execute_smoke(
+            cfg, tmp_path / "h86_post_teardown", "Approved", run_timeout_s=0.04, op_timeout_s=0.04, cleanup_timeout_s=0.08, sdk_factory=sdk_h86
+        )
+        assert r_h86["service_closed"] is False
+        assert r_h86["pending_work_before_delete"] is True
+        assert r_h86["session_deleted"] is False
+    finally:
+        release_h86.set()
+    assert post_closed.wait(timeout=2.0) is True
+
+    # (f) M8.3: Conflicting promotable=True and promotable=False rows for the exact same checkpoint REJECTED!
+    s_name = "accounts/sunghyuncho/trainingSessions/ts-m83"
+    rid = "run-0123456789abcdef0123456789abcdef"
+    full_ckpt = f"{s_name}/checkpoints/{rid}-s1-1234abcd"
+    with pytest.raises(RuntimeError, match="Contradictory promotion"):
+        gate2_free_smoke._select_exact_promotion_row(
+            [
+                {"name": full_ckpt, "checkpointName": f"{rid}-s1-1234abcd", "promotable": True},
+                {"name": full_ckpt, "checkpointName": f"{rid}-s1-1234abcd", "promotable": False},
+            ],
+            session_name=s_name,
+            run_id=rid,
+            qualified_name="s1-1234abcd",
+        )
+
+    # (g) M8.4: `.invalid` host and empty-path URL rejected!
+    assert gate2_free_smoke._is_valid_signed_https_url("https://example.invalid") is False
+    assert gate2_free_smoke._is_valid_signed_https_url("https://storage.invalid/adapter.safetensors") is False
+    assert gate2_free_smoke._is_valid_signed_https_url("https://storage.googleapis.com") is False
+    assert gate2_free_smoke._is_valid_signed_https_url("https://storage.googleapis.com/bucket/adapter.safetensors") is True
+
+    # (h) L8.1: `service.training_session_id` cleared to `None` triggers `session_identity_drift=True`!
+    sdk_l81, _ = _make_sdk_faithful_double()
+    orig_svc_l81 = sdk_l81["FiretitanServiceClient"]
+
+    class _NullingSidSvc(orig_svc_l81):  # type: ignore[valid-type,misc]
+        def close(self):
+            super().close()
+
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            orig_s = s.sample
+
+            def _clear_sid(**kw):
+                out = orig_s(**kw)
+                self.training_session_id = None
+                return out
+
+            s.sample = _clear_sid
+            return s
+
+    sdk_l81["FiretitanServiceClient"] = _NullingSidSvc
+    r_l81 = gate2_free_smoke.execute_smoke(cfg, tmp_path / "l81_null_sid", "Approved", sdk_factory=sdk_l81)
+    assert r_l81["session_identity_drift"] is True
+    assert r_l81["evaluation"]["gate_passed"] is False

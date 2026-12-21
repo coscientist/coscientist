@@ -81,19 +81,27 @@ class GuardedFreeSessionSolver:
                 )
                 return self._sampler
 
-        # Run admission check AND sampler creation OUTSIDE `_lock` so `close()` never blocks (Astra Pass 7 H4)!
+        # Run admission check AND sampler creation INSIDE the deadline-bounded worker OUTSIDE `_lock`
+        # AND explicitly track caller abandonment independently of `self._closed` so a timed-out
+        # creation NEVER leaks an unclosed sampler even if the solver stays open (closes Astra Pass 8 H8.4)!
         if deadline_s is not None and time.monotonic() >= deadline_s:
             raise TimeoutError("Wall-clock deadline already expired before sampler initialization.")
-        self.guard.assert_free_sampling_allowed(self.checkpoint_path)
-        if deadline_s is not None and time.monotonic() >= deadline_s:
-            raise TimeoutError("Wall-clock deadline expired during admission check before creating sampler.")
+
+        caller_abandoned = [False]
+        caller_claimed = [False]
 
         def _create() -> Any:
             with self._lock:
-                if self._closed:
-                    raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed before create_sampling_client.")
+                if self._closed or caller_abandoned[0]:
+                    raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed or caller timed out before admission.")
             if deadline_s is not None and time.monotonic() >= deadline_s:
-                raise TimeoutError("Wall-clock deadline expired before create_sampling_client.")
+                raise TimeoutError("Wall-clock deadline expired before admission check.")
+            self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+            with self._lock:
+                if self._closed or caller_abandoned[0]:
+                    raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed or caller timed out before create_sampling_client.")
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                raise TimeoutError("Wall-clock deadline expired during admission check before create_sampling_client.")
             return self.service.create_sampling_client(
                 model_path=self.checkpoint_path,
                 tokenizer=self.tokenizer,
@@ -109,7 +117,7 @@ class GuardedFreeSessionSolver:
             self._active_workers.add(f)
 
         def _on_create_done(done_f: concurrent.futures.Future[Any]) -> None:
-            # Keep `done_f` in `_active_workers` until any orphaned late sampler is ALSO synchronously closed!
+            # Keep `done_f` in `_active_workers` until any abandoned/orphaned late sampler is ALSO synchronously closed!
             try:
                 if not done_f.cancelled():
                     try:
@@ -118,7 +126,11 @@ class GuardedFreeSessionSolver:
                         created_late = None
                     if created_late is not None:
                         with self._lock:
-                            should_close = self._closed and created_late is not self._sampler
+                            should_close = (
+                                (self._closed or caller_abandoned[0])
+                                and not caller_claimed[0]
+                                and created_late is not self._sampler
+                            )
                             if should_close and created_late not in self._closed_samplers:
                                 self._closed_samplers.append(created_late)
                         if should_close:
@@ -134,9 +146,36 @@ class GuardedFreeSessionSolver:
 
         f.add_done_callback(_on_create_done)
         try:
-            created = f.result(timeout=timeout_s)
-        except concurrent.futures.TimeoutError as exc:
-            raise TimeoutError(f"create_sampling_client exceeded deadline ({timeout_s:.3f}s).") from exc
+            done_set, _ = concurrent.futures.wait([f], timeout=timeout_s)
+            if f not in done_set:
+                with self._lock:
+                    caller_abandoned[0] = True
+                # Handle tight race where f finished right after wait returned: close if unowned.
+                if f.done() and not f.cancelled():
+                    try:
+                        late_obj = f.result()
+                    except Exception:
+                        late_obj = None
+                    if late_obj is not None:
+                        with self._lock:
+                            need_close = not caller_claimed[0] and late_obj is not self._sampler
+                            if need_close and late_obj not in self._closed_samplers:
+                                self._closed_samplers.append(late_obj)
+                        if need_close:
+                            try:
+                                close_sampler_synchronously(late_obj, join_timeout_s=5.0)
+                            except Exception as exc:
+                                with self._lock:
+                                    self._late_close_errors.append(f"{type(exc).__name__}: {exc}")
+                raise TimeoutError(f"create_sampling_client exceeded deadline ({timeout_s:.3f}s).")
+            created = f.result()
+            with self._lock:
+                caller_claimed[0] = True
+        except BaseException:
+            with self._lock:
+                if not caller_claimed[0]:
+                    caller_abandoned[0] = True
+            raise
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 

@@ -808,3 +808,130 @@ def test_pass7_gate3_h5_native_decide_preflight_and_c1_immutable_delete(tmp_path
     assert r_c1["gate_passed"] is True
     assert len(ev_c1["deleted_sessions"]) == 1
     assert ev_c1["deleted_sessions"][0] == r_c1["training_session_name"]
+
+
+def test_pass8_gate3_c81_h85_h86_h87_l81_regressions(tmp_path: Path) -> None:
+    """
+    Astra Pass 8 Gate 3 regressions:
+      - C8.1: Session-only FW client (no run lookup) fails closed with 0 samples; unloading TC fails closed!
+      - H8.5: Completed future raising built-in `TimeoutError` does NOT falsely mark `pending_work_before_delete=True`!
+      - H8.6: Post-teardown `from_reserved` completion reports `service_closed=False` AND closes service on arrival!
+      - H8.7: Externally supplied case with `dependency_extraction_complete=False` rejected in preflight before reservation!
+      - L8.1: `service.training_session_id` becoming `None` triggers `session_identity_drift=True`!
+    """
+    import threading
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "cache_p8")
+    case1 = _make_gate3_case()
+
+    # (a) H8.7: `dependency_extraction_complete=False` rejected BEFORE reservation!
+    incomplete_q = BenchmarkItem(
+        item_id="g3_incomplete_dep",
+        project="proj",
+        source_document="doc",
+        theorem_family="fam",
+        statement=case1.spec.target_statement,
+        dependency_closure=frozenset(),
+        dependency_extraction_complete=False,
+    )
+    bad_case = AnalysisBenchmarkCase(
+        spec=case1.spec,
+        ground_truth="PROVED",
+        category="unit_test",
+        reference_solution=case1.reference_solution,
+        provenance=case1.provenance,
+        quarantine_item=incomplete_q,
+    )
+    sdk_dep, ev_dep = _make_gate3_sdk_double()
+    with pytest.raises(ValueError, match="dependency_extraction_complete"):
+        gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h87_dep", "Approved", max_turns=1, grader=grader, cases=[bad_case], sdk_factory=sdk_dep
+        )
+    assert ev_dep["reserved_sessions"] == []
+
+    # (b) C8.1: Session-only FW client (no `get_training_run` and no `_get`) blocks sampling fail-closed!
+    sdk_norun, ev_norun = _make_gate3_sdk_double()
+    orig_fw = sdk_norun["FireworksClient"]
+
+    class _NoRunFW(orig_fw):  # type: ignore[valid-type,misc]
+        get_training_run = None  # type: ignore[assignment]
+
+    sdk_norun["FireworksClient"] = _NoRunFW
+    r_norun = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "c81_norun", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_norun
+    )
+    assert ev_norun["sample_calls"] == 0
+    assert r_norun["gate_passed"] is False
+
+    # (c) H8.5: Instant settled `TimeoutError` in `save_weights_for_sampler` does NOT block deletion!
+    sdk_h85, ev_h85 = _make_gate3_sdk_double()
+    orig_svc_h85 = sdk_h85["FiretitanServiceClient"]
+
+    class _InstantTimeoutSvc(orig_svc_h85):  # type: ignore[valid-type,misc]
+        def create_lora_training_client(self, **kw):
+            tc = super().create_lora_training_client(**kw)
+            tc.save_weights_for_sampler = lambda name: (_ for _ in ()).throw(TimeoutError("settled timeout"))
+            return tc
+
+    sdk_h85["FiretitanServiceClient"] = _InstantTimeoutSvc
+    r_h85 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "h85_settled", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_h85
+    )
+    assert r_h85["pending_work_before_delete"] is False
+    assert r_h85["session_deleted"] is True
+    assert len(ev_h85["deleted_sessions"]) == 1
+
+    # (d) H8.6: Service completing after teardown deadline reports `service_closed=False` and closes via callback!
+    sdk_h86, _ = _make_gate3_sdk_double()
+    orig_svc_h86 = sdk_h86["FiretitanServiceClient"]
+    release_h86 = threading.Event()
+    post_closed = threading.Event()
+
+    class _PostTeardownSvc(orig_svc_h86):  # type: ignore[valid-type,misc]
+        @classmethod
+        def from_reserved_training_session(cls, name: str, *, expected_display_name: str, api_key=None):
+            release_h86.wait(timeout=5.0)
+            inst = cls(name)
+            inst.close = lambda: post_closed.set()
+            return inst
+
+    sdk_h86["FiretitanServiceClient"] = _PostTeardownSvc
+    try:
+        r_h86 = gate3_free_baseline.execute_gate3_baseline(
+            cfg, tmp_path / "h86_late", "Approved", max_turns=1, op_timeout_s=0.04, cleanup_timeout_s=0.08, grader=grader, cases=[case1], sdk_factory=sdk_h86
+        )
+        assert r_h86["service_closed"] is False
+        assert r_h86["pending_work_before_delete"] is True
+        assert r_h86["session_deleted"] is False
+    finally:
+        release_h86.set()
+    assert post_closed.wait(timeout=2.0) is True
+
+    # (e) L8.1: `service.training_session_id` cleared to `None` triggers `session_identity_drift=True`!
+    sdk_l81, _ = _make_gate3_sdk_double()
+    orig_svc_l81 = sdk_l81["FiretitanServiceClient"]
+
+    class _NullSidSvc(orig_svc_l81):  # type: ignore[valid-type,misc]
+        def __init__(self, name: str):
+            super().__init__(name)
+            self.training_session_id: str | None = name.rsplit("/", 1)[-1]
+
+        def create_sampling_client(self, *, model_path, tokenizer):
+            s = super().create_sampling_client(model_path=model_path, tokenizer=tokenizer)
+            orig_s = s.sample
+
+            def _null_sid(**kw):
+                out = orig_s(**kw)
+                self.training_session_id = None
+                return out
+
+            s.sample = _null_sid
+            return s
+
+    sdk_l81["FiretitanServiceClient"] = _NullSidSvc
+    r_l81 = gate3_free_baseline.execute_gate3_baseline(
+        cfg, tmp_path / "l81_null_sid", "Approved", max_turns=1, grader=grader, cases=[case1], sdk_factory=sdk_l81
+    )
+    assert r_l81["session_identity_drift"] is True
+    assert r_l81["gate_passed"] is False

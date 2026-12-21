@@ -185,6 +185,7 @@ _CAPTURED_SAMPLER_LOCK = threading.Lock()
 _CAPTURED_SAMPLER_THREADS: dict[int, list[threading.Thread]] = {}
 _CAPTURED_SAMPLER_LOOPS: dict[int, list[Any]] = {}
 _CAPTURED_SAMPLER_ERRORS: dict[int, list[str]] = {}
+_CAPTURED_SAMPLER_INCOMPLETE: set[int] = set()
 
 
 def _record_sampler_internals(sampler: Any) -> tuple[list[threading.Thread], list[Any]]:
@@ -268,22 +269,37 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     for pfut in pending_copy:
         cancel_sdk_future(pfut)
 
-    # Observe SDK-suppressed transport-close/shutdown exceptions DIRECTLY (100% independent of `logging.disable` — Astra Pass 7 H3!)
-    # AND keep the logging handler as secondary observation.
+    # Observe SDK-suppressed transport-close/shutdown failures AND positive completion DIRECTLY
+    # (100% independent of `logging.disable`, catching BaseException/CancelledError AND SDK internal
+    # shutdown timeouts / unclosed transports — closes Astra Pass 7 H3 & Pass 8 H8.3!).
     observed_transport_errors: list[str] = []
 
-    def _record_obs(exc: Exception) -> None:
-        detail = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
+    def _record_obs(exc_or_msg: BaseException | str) -> None:
+        if isinstance(exc_or_msg, BaseException):
+            detail = f"{type(exc_or_msg).__name__}: {redact_secrets(str(exc_or_msg))}"
+        else:
+            detail = redact_secrets(str(exc_or_msg))
         if detail not in observed_transport_errors:
             observed_transport_errors.append(detail)
+
+    ds = getattr(sampler, "deployment_sampler", None)
+    captured_async_client = getattr(ds, "_async_client", None) if ds is not None else None
+    captured_sync_client = getattr(ds, "_sync_client", None) if ds is not None else None
+
+    shutdown_state = [False, False]  # [entered, completed]
+    aclose_state = [False, False]    # [entered, completed]
+    ds_close_state = [False, False]  # [entered, completed]
 
     orig_shutdown = getattr(sampler, "_shutdown", None)
     patched_shutdown = False
     if callable(orig_shutdown):
         async def _observed_shutdown(*args: Any, **kwargs: Any) -> Any:
+            shutdown_state[0] = True
             try:
-                return await orig_shutdown(*args, **kwargs)
-            except Exception as exc:
+                res = await orig_shutdown(*args, **kwargs)
+                shutdown_state[1] = True
+                return res
+            except BaseException as exc:
                 _record_obs(exc)
                 raise
 
@@ -297,9 +313,12 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
     patched_aclose = False
     if callable(orig_aclose):
         async def _observed_aclose(*args: Any, **kwargs: Any) -> Any:
+            aclose_state[0] = True
             try:
-                return await orig_aclose(*args, **kwargs)
-            except Exception as exc:
+                res = await orig_aclose(*args, **kwargs)
+                aclose_state[1] = True
+                return res
+            except BaseException as exc:
                 _record_obs(exc)
                 raise
 
@@ -309,14 +328,16 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
         except Exception:
             patched_aclose = False
 
-    ds = getattr(sampler, "deployment_sampler", None)
     orig_ds_close = getattr(ds, "close", None) if ds is not None else None
     patched_ds_close = False
     if callable(orig_ds_close):
         def _observed_ds_close(*args: Any, **kwargs: Any) -> Any:
+            ds_close_state[0] = True
             try:
-                return orig_ds_close(*args, **kwargs)
-            except Exception as exc:
+                res = orig_ds_close(*args, **kwargs)
+                ds_close_state[1] = True
+                return res
+            except BaseException as exc:
                 _record_obs(exc)
                 raise
 
@@ -380,6 +401,31 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
             rem = max(0.01, deadline - _time.monotonic())
             th.join(timeout=rem)
 
+    # Require positive completion confirmation for every entered shutdown/close hook AND transport closedness (Astra Pass 8 H8.3)!
+    shutdown_incomplete = False
+    if shutdown_state[0] and not shutdown_state[1]:
+        shutdown_incomplete = True
+        _record_obs("SDK _shutdown() did not complete cleanly (timed out or cancelled before finishing).")
+    if aclose_state[0] and not aclose_state[1]:
+        shutdown_incomplete = True
+        _record_obs("SDK _aclose_sampler() did not complete cleanly (timed out or cancelled before finishing).")
+    if ds_close_state[0] and not ds_close_state[1]:
+        shutdown_incomplete = True
+        _record_obs("SDK deployment_sampler.close() did not complete cleanly.")
+    if captured_async_client is not None and getattr(captured_async_client, "is_closed", None) is False:
+        shutdown_incomplete = True
+        _record_obs("Underlying async HTTP transport remained open (is_closed=False) after sampler close.")
+    if captured_sync_client is not None and getattr(captured_sync_client, "is_closed", None) is False:
+        shutdown_incomplete = True
+        _record_obs("Underlying sync HTTP transport remained open (is_closed=False) after sampler close.")
+    if ds is not None and getattr(ds, "is_closed", None) is False:
+        shutdown_incomplete = True
+        _record_obs("Underlying deployment_sampler remained open (is_closed=False) after sampler close.")
+
+    if shutdown_incomplete:
+        with _CAPTURED_SAMPLER_LOCK:
+            _CAPTURED_SAMPLER_INCOMPLETE.add(sid)
+
     suppressed_errs = list(observed_transport_errors) + [
         m for m in capture_handler.messages if not any(oe in m for oe in observed_transport_errors)
     ]
@@ -392,17 +438,18 @@ def close_sampler_synchronously(sampler: Any, *, join_timeout_s: float = 5.0) ->
 
     if sampler_has_pending_work(sampler):
         raise RuntimeError(
-            "Sampler shutdown incomplete: pending futures, live SDK background thread, or unclosed event loop remains."
+            "Sampler shutdown incomplete: pending futures, live SDK background thread, unclosed loop, or open transport remains."
         )
 
     if suppressed_errs:
         raise RuntimeError(f"SDK sampler reported suppressed shutdown error: {'; '.join(suppressed_errs)}")
 
-    # All threads dead, all loops closed, zero errors -> clean up registry entry.
+    # All threads dead, all loops closed, transports closed, zero errors -> clean up registry entry.
     with _CAPTURED_SAMPLER_LOCK:
         _CAPTURED_SAMPLER_THREADS.pop(sid, None)
         _CAPTURED_SAMPLER_LOOPS.pop(sid, None)
         _CAPTURED_SAMPLER_ERRORS.pop(sid, None)
+        _CAPTURED_SAMPLER_INCOMPLETE.discard(sid)
 
 
 def sampler_has_pending_work(sampler: Any) -> bool:
@@ -439,6 +486,9 @@ def sampler_has_pending_work(sampler: Any) -> bool:
     with _CAPTURED_SAMPLER_LOCK:
         captured_threads = list(_CAPTURED_SAMPLER_THREADS.get(sid, ()))
         captured_loops = list(_CAPTURED_SAMPLER_LOOPS.get(sid, ()))
+        incomplete_shutdown = sid in _CAPTURED_SAMPLER_INCOMPLETE
+    if incomplete_shutdown:
+        return True
     for th in captured_threads:
         if th.is_alive():
             return True
@@ -644,15 +694,43 @@ def build_active_free_session_probe(
 
     def _check_local_invariants() -> bool:
         cfg.assert_fail_closed_billing(require_free_only=True)
+        # Reject unloading or closed training client / service / holder immediately (closes Astra Pass 8 CRITICAL C8.1)!
+        if getattr(tc, "_unloading", False) is not False:
+            return False
+        if getattr(tc, "_unload_future", None) is not None:
+            return False
+        if getattr(tc, "_closed", False) is not False:
+            return False
+        if getattr(service, "_closed", False) is not False:
+            return False
+        tc_holder = getattr(tc, "holder", None)
+        if tc_holder is not None and getattr(tc_holder, "_closed", False) is not False:
+            return False
         if getattr(tc, "run_id", None) != run_id:
             return False
         if getattr(tc, "session_id", None) != client_session_id:
             return False
+        tc_run_name = getattr(tc, "run_name", None)
+        if tc_run_name is not None and tc_run_name != f"accounts/{cfg.account_id}/trainingRuns/{run_id}":
+            return False
         if getattr(service, "training_session_name", None) != session_name:
+            return False
+        expected_sid = session_name.rsplit("/", 1)[-1]
+        if hasattr(service, "training_session_id") and getattr(service, "training_session_id", None) != expected_sid:
             return False
         owns_fn = getattr(service, "_owns_serverless_run", None)
         if not callable(owns_fn) or owns_fn(run_id) is not True:
             return False
+        svc_tcs = getattr(service, "_training_clients", None)
+        if isinstance(svc_tcs, (list, tuple, set)):
+            if tc not in svc_tcs:
+                return False
+            for owned_tc in svc_tcs:
+                if getattr(owned_tc, "run_id", None) == run_id and (
+                    getattr(owned_tc, "_unloading", False) is not False
+                    or getattr(owned_tc, "_unload_future", None) is not None
+                ):
+                    return False
         q_logger = getattr(tc, "_queue_state_logger", None)
         if q_logger is None or getattr(q_logger, "free_tier", None) is not True:
             return False
@@ -684,28 +762,51 @@ def build_active_free_session_probe(
             if not _matches_run_identity(rid_val, run_id, account_id=cfg.account_id):
                 return False
 
-        # Run-level reconciliation when exposed by the client.
+        # MANDATORY authoritative control-plane run reconciliation (closes Astra Pass 8 CRITICAL C8.1!):
+        # Never skip run verification! Uses `fw.get_training_run(run_id)` when exposed OR falls back
+        # directly to Fireworks Control Plane `GET /v1/accounts/<acct>/trainingRuns/<run_id>` via `fw._get(...)`,
+        # failing CLOSED if authoritative active FREE-run confirmation is unavailable.
+        run_obj: Any = None
         get_run = getattr(fw, "get_training_run", None)
         if callable(get_run):
             run_obj = _call(lambda: get_run(run_id), "get_training_run")
-            if not isinstance(run_obj, dict):
+        else:
+            raw_get = getattr(fw, "_get", None)
+            if not callable(raw_get):
                 return False
-            id_fields = _collect_populated(run_obj, ("name", "runId", "run_id", "id"))
-            if not id_fields or not all(
-                _matches_run_identity(v, run_id, account_id=cfg.account_id) for v in id_fields
-            ):
+            run_path = f"/v1/accounts/{cfg.account_id}/trainingRuns/{run_id}"
+            resp = _call(lambda: raw_get(run_path, timeout=30), "get_training_run_rest")
+            if resp is None or getattr(resp, "is_success", False) is not True:
                 return False
-            r_state = str(run_obj.get("state") or "").strip().upper()
-            if r_state not in ("ACTIVE", "RUNNING", "READY"):
+            try:
+                run_obj = resp.json()
+            except Exception:
                 return False
-            tier_fields = _collect_populated(run_obj, ("trainingTier", "training_tier"))
-            if not tier_fields or not all(_matches_free_tier_value(v) for v in tier_fields):
-                return False
-            for model_val in _collect_populated(run_obj, ("baseModel", "base_model")):
-                if model_val != cfg.base_model:
-                    return False
 
-        # Revalidate local SDK ownership, free_tier, and session identity AFTER remote lookups (closes Astra Pass 7 C2)!
+        if not isinstance(run_obj, dict):
+            return False
+        id_fields = _collect_populated(run_obj, ("name", "runId", "run_id", "id"))
+        if not id_fields or not all(
+            _matches_run_identity(v, run_id, account_id=cfg.account_id) for v in id_fields
+        ):
+            return False
+        expected_sid = session_name.rsplit("/", 1)[-1]
+        for sess_ref in _collect_populated(
+            run_obj, ("sourceSession", "source_session", "trainingSession", "training_session")
+        ):
+            if sess_ref != session_name and sess_ref != expected_sid:
+                return False
+        r_state = str(run_obj.get("state") or "").strip().upper()
+        if r_state not in ("ACTIVE", "RUNNING", "READY"):
+            return False
+        tier_fields = _collect_populated(run_obj, ("trainingTier", "training_tier"))
+        if not tier_fields or not all(_matches_free_tier_value(v) for v in tier_fields):
+            return False
+        for model_val in _collect_populated(run_obj, ("baseModel", "base_model")):
+            if model_val != cfg.base_model:
+                return False
+
+        # Revalidate local SDK ownership, unloading state, free_tier, and session identity AFTER remote lookups!
         if not _check_local_invariants():
             return False
 

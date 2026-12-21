@@ -534,13 +534,6 @@ def test_pass5_h7_h8_m5_quarantine_comma_spec_error_and_nan_logprob(tmp_path: Pa
     assert rep.valid_pairs == 0 and rep.invalid_pairs == 1
 
 
-def test_pass7_h6_quarantine_let_neq_and_subtraction_spacing() -> None:
-    """Astra Pass 7 H6: `let n:=0; n=n`, `(x)!=0`, and `x-0=x` collide with spaced equivalents!"""
-    assert statement_fingerprint("let n:=0; n=n") == statement_fingerprint("let n := 0; n = n")
-    assert statement_fingerprint("∀ x : Nat, (x)!=0") == statement_fingerprint("∀ x : Nat, (x) != 0")
-    assert statement_fingerprint("∀ x : ℝ, x-0=x") == statement_fingerprint("∀ x : ℝ, x - 0 = x")
-
-
 def test_pass6_h6_m3_l2_quarantine_spacing_overrun_factorial_and_bool_logprob(tmp_path: Path) -> None:
     """Astra Pass 6 regressions: H6 arithmetic/binder/lambda spacing, M3 overrun factorial exclusion, L2 bool logprob."""
     from coscientist.contract import TurnTrace
@@ -584,3 +577,47 @@ def test_pass7_h6_quarantine_let_neq_and_subtraction_spacing() -> None:
     assert statement_fingerprint("let n:=0; n=n") == statement_fingerprint("let n := 0; n = n")
     assert statement_fingerprint("∀ x : Nat, (x)!=0") == statement_fingerprint("∀ x : Nat, (x) != 0")
     assert statement_fingerprint("∀ x : ℝ, x-0=x") == statement_fingerprint("∀ x : ℝ, x - 0 = x")
+
+
+def test_pass8_h87_m85_quarantine_nested_binders_and_prompt_counter_deadline(tmp_path: Path) -> None:
+    """
+    Astra Pass 8 regressions:
+      - H8.7: `x- -1 = x+1`, `(f : Nat -> Nat)`, and `(x : Fin (2+2))` collide with spaced/renamed equivalents!
+      - M8.5: Slow prompt counter exceeding harness deadline MUST NOT invoke model.generate() after expiry!
+    """
+    import time
+
+    assert statement_fingerprint("∀ x : Int, x- -1 = x+1") == statement_fingerprint("∀ y : Int, y - -1 = y + 1")
+    assert statement_fingerprint("∀ (f : Nat -> Nat), f 0 = f 0") == statement_fingerprint("∀ (g : Nat -> Nat), g 0 = g 0")
+    assert statement_fingerprint("∀ (x : Fin (2+2)), x = x") == statement_fingerprint("∀ (k : Fin (2 + 2)), k = k")
+    assert statement_fingerprint("∀ (f : Nat -> Nat), f 0 = f 0") == statement_fingerprint("∀ (g : Nat → Nat), g 0 = g 0")
+
+    # M8.5: 150ms prompt counter under 30ms wall-clock budget -> ZERO model.generate calls!
+    grader = TrustedGrader(spec_cache_dir=tmp_path / "pass8_m85_cache")
+    spec = ProblemSpec(problem_id="pass8_m85_spec", imports=("Init",), target_statement="∀ n : Nat, n + 0 = n")
+    gen_calls = {"n": 0}
+
+    class _NeverCallModel:
+        def generate(self, messages, *, remaining_tokens, deadline_s=None):
+            gen_calls["n"] += 1
+            return ModelTurnOutput(text="should not run", prompt_tokens=1, completion_tokens=1)
+
+    def _slow_counter(_msgs):
+        time.sleep(0.15)
+        return 10
+
+    harness = OrchestrationHarness(
+        grader=grader,
+        mode=HarnessMode.PERSISTENT,
+        prompt_token_counter=_slow_counter,
+    )
+    t0 = time.monotonic()
+    dec = harness.solve(
+        spec=spec,
+        model=_NeverCallModel(),
+        budget=ComputeBudget(max_tokens=2048, max_verifications=2, max_turns=2, max_wall_clock_s=0.03),
+    )
+    elapsed = time.monotonic() - t0
+    assert gen_calls["n"] == 0
+    assert dec.usage.infrastructure_failures >= 1
+    assert elapsed < 0.12

@@ -982,3 +982,89 @@ def test_pass7_h1_h2_h5_m4_regressions(grader: TrustedGrader, simple_true_spec: 
     ):
         rep = screen_mathlib_junk_values(expr)
         assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings)
+
+
+def test_pass8_h81_h82_m81_m82_l82_regressions(grader: TrustedGrader, simple_true_spec: ProblemSpec, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Astra Pass 8 Gate 1 regressions:
+      - H8.1a: Witness omitting a contradictory trailing premise (`∀ n : Nat, n = 0 → n = 1 → False` with `∃ n, n = 0`)
+               is REJECTED even if `witness_binder_count=1, witness_hypothesis_count=1` are manually forged!
+      - H8.1b: Legitimate `StructuredAnalysisProblem` with an existential hypothesis (`∃ m : Nat, m = n`)
+               is ACCEPTED by exact `WitnessBinderCount` / `WitnessHypothesisCount` kernel peeling!
+      - H8.2: `s! /- hi -/ "{(sorry : Nat)}"` and `s!\\n"{(sorry : Nat)}"` are REJECTED (both by lexical masker AND
+              by Lean 4.36.0 backtick warning ``declaration uses `sorry` ``)!
+      - M8.1: Compound product/function zero type ascriptions `(0 : (ℝ × ℝ))` and `(0 : (ℕ → ℝ))` caught!
+      - M8.2: Spec preflight rejects contradictory checker JSON (wrong expected_const / disallowed axiom) without caching!
+      - L8.2: Kernel Spec preflight rejection reports `failure_phase == "spec_verify"` on `GradeResult`!
+    """
+    from coscientist.grader import trusted_grader as tg_mod
+    from coscientist.grader.sandbox import SandboxResult
+
+    # H8.1a: Incomplete witness omitting trailing contradictory hypothesis REJECTED by kernel!
+    incomplete_spec = ProblemSpec(
+        problem_id="pass8_h81_incomplete_hyp",
+        imports=("Init",),
+        target_statement="∀ n : Nat, n = 0 → n = 1 → False",
+        witness_statement="_root_.Exists (fun (n : Nat) => (n = 0))",
+        witness_binder_count=1,
+        witness_hypothesis_count=1,
+    )
+    res_inc = grader.grade(
+        spec=incomplete_spec,
+        candidate_code="import Spec\nnamespace Submission\ntheorem witness : Spec.WitnessStatement := ⟨0, rfl⟩\nend Submission\n",
+        mode=ClaimMode.WITNESS,
+    )
+    assert res_inc.verified is False
+    assert res_inc.outcome == GradeOutcome.SPEC_ERROR
+    assert res_inc.failure_phase == "spec_verify"  # Also verifies L8.2!
+
+    # H8.1b: Existential inside hypothesis (`∃ m : Nat, m = n`) ACCEPTED cleanly!
+    ex_hyp = StructuredAnalysisProblem(
+        problem_id="pass8_h81_existential_hyp",
+        imports=("Init",),
+        binders=("(n : Nat)",),
+        hypotheses=("∃ m : Nat, m = n",),
+        conclusion="0 ≤ n",
+    )
+    ok_ex, msg_ex = verify_non_vacuity(
+        grader,
+        ex_hyp,
+        "import Spec\nnamespace Submission\ntheorem witness : Spec.WitnessStatement := ⟨0, ⟨0, rfl⟩⟩\nend Submission\n",
+    )
+    assert ok_ex is True, msg_ex
+
+    # H8.2: Comment-separated and newline-separated `s!` interpolation CANNOT hide anonymous `sorry`!
+    assert tg_mod._compiler_reported_sorry("", "warning: declaration uses `sorry`") is True
+    assert tg_mod._compiler_reported_sorry("", "warning: declaration uses 'sorry'") is True
+    for trivia_cand in (
+        'import Spec\nexample : String := s! /- hi -/ "{(sorry : Nat)}"\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+        'import Spec\nexample : String := s!\n"{(sorry : Nat)}"\nnamespace Submission\ntheorem proof : Spec.TargetStatement := fun n => Nat.add_zero n\nend Submission\n',
+    ):
+        r_triv = grader.grade(spec=simple_true_spec, candidate_code=trivia_cand)
+        assert r_triv.verified is False and r_triv.outcome == GradeOutcome.REJECTED
+
+    # M8.1: Compound product and function type ascriptions caught as MATHLIB_LITERAL_DIV_ZERO!
+    for expr in (
+        "∀ (x : ℝ × ℝ) (y : ℝ), 0 < y → x / (0 : (ℝ × ℝ)) = 0",
+        "∀ (f : ℕ → ℝ) (y : ℝ), 0 < y → f / (0 : (ℕ → ℝ)) = 0",
+    ):
+        rep = screen_mathlib_junk_values(expr)
+        assert rep.passed is False and any(f.rule_id == "MATHLIB_LITERAL_DIV_ZERO" for f in rep.findings)
+
+    # M8.2: Contradictory `--spec-only` checker JSON (wrong expected_const / bad axiom) REJECTED and NOT cached!
+    proto_spec = ProblemSpec(problem_id="pass8_m82_proto", imports=("Init",), target_statement="1 = 1")
+    fake_bad_audit = SandboxResult(
+        returncode=0,
+        stdout='{"ok": true, "submission_const": "Wrong.Const", "expected_const": "Wrong.Const", "spec_replayed_constants": 2, "axioms": ["EvilAxiom"]}',
+        stderr="",
+        timed_out=False,
+        duration_s=0.01,
+        sandbox_backend="macos-seatbelt",
+    )
+    monkeypatch.setattr(tg_mod, "run_sandboxed_spec_audit", lambda *a, **kw: fake_bad_audit)
+    prep_bad = grader.prepare_locked_spec(proto_spec)
+    assert prep_bad.error is not None and "protocol violation" in prep_bad.error
+    assert prep_bad.infrastructure_failure is True
+    assert prep_bad.failure_phase == "spec_verify"
+    assert not prep_bad.spec_olean.exists()
+    monkeypatch.undo()

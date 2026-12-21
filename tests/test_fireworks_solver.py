@@ -441,3 +441,113 @@ def test_pass7_c2_h4_standalone_route_rejected_and_slow_sampler_init_bounded() -
     release_init.set()
     solver_slow.close(timeout_s=2.0)
     assert late_closed["flag"] is True
+
+
+def test_pass8_h84_late_sampler_before_close_and_initial_admission_deadline() -> None:
+    """
+    Astra Pass 8 H8.4 regressions:
+      1. Delayed `create_sampling_client` released BEFORE `solver.close()` MUST STILL be closed (zero leaked samplers)!
+      2. Slow initial admission probe (240ms) under a 40ms deadline MUST return promptly (<120ms)!
+    """
+    import threading
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    session_name = "accounts/sunghyuncho/trainingSessions/ts-p8h84"
+
+    # (1) Release creation while solver is STILL OPEN -> abandoned sampler MUST be closed immediately!
+    guard1 = FreeSessionGuard(
+        config=cfg,
+        training_session_name=session_name,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard1.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+    release_c = threading.Event()
+    closed_evt = threading.Event()
+
+    class _TrackedSampler:
+        def __init__(self) -> None:
+            self._closed = False
+            self.deployment_sampler = SimpleNamespace(model=f"{session_name}/checkpoints/{b0}")
+
+        def close(self) -> None:
+            self._closed = True
+            closed_evt.set()
+
+    created_holder: list[_TrackedSampler] = []
+
+    class _DelayedCreateSvc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            release_c.wait(timeout=2.0)
+            s = _TrackedSampler()
+            created_holder.append(s)
+            return s
+
+    class _R:
+        def build_generation_prompt(self, msgs):
+            return SimpleNamespace(to_ints=lambda: [1, 2])
+
+        def get_stop_sequences(self):
+            return [200006]
+
+        def parse_response(self, tokens):
+            return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+
+    solver1 = GuardedFreeSessionSolver(
+        guard=guard1,
+        service=_DelayedCreateSvc(),
+        checkpoint_path=b0,
+        tokenizer=object(),
+        renderer=_R(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    with pytest.raises(TimeoutError):
+        solver1.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 0.035)
+    assert solver1.has_pending_work() is True
+    # Release creation while solver1 is STILL OPEN!
+    release_c.set()
+    assert closed_evt.wait(timeout=2.0) is True
+    assert len(created_holder) == 1 and created_holder[0]._closed is True
+    solver1.close(timeout_s=2.0)
+
+    # (2) Slow initial admission probe (240ms) under a 40ms deadline returns promptly!
+    def _slow_probe() -> bool:
+        time.sleep(0.24)
+        return True
+
+    guard2 = FreeSessionGuard(
+        config=cfg,
+        training_session_name=session_name,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=_slow_probe,
+    )
+    b0_2 = guard2.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+    create_calls = {"n": 0}
+
+    class _CountSvc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            create_calls["n"] += 1
+            return _TrackedSampler()
+
+    solver2 = GuardedFreeSessionSolver(
+        guard=guard2,
+        service=_CountSvc(),
+        checkpoint_path=b0_2,
+        tokenizer=object(),
+        renderer=_R(),
+        tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+        get_text_content_fn=lambda m: m["content"],
+    )
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        solver2.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=t0 + 0.04)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.14
+    solver2.close(timeout_s=2.0)
+    assert create_calls["n"] == 0

@@ -222,7 +222,10 @@ def _extract_grad_norm(opt_metrics: dict[str, Any]) -> float | None:
 
 
 def _is_valid_signed_https_url(uval: Any) -> bool:
-    """Strict URL validation rejecting blank strings, whitespace, and invalid ports (Astra M1 & Pass 5 M4)."""
+    """
+    Strict URL validation rejecting blank strings, whitespace, invalid ports,
+    RFC 2606 `.invalid` hosts, and empty paths (Astra M1, Pass 5 M4 & Pass 8 M8.4).
+    """
     if not isinstance(uval, str) or not uval or uval != uval.strip():
         return False
     if any(ch.isspace() for ch in uval):
@@ -234,7 +237,12 @@ def _is_valid_signed_https_url(uval: Any) -> bool:
         return False
     if port is not None and not (1 <= port <= 65535):
         return False
-    return parsed.scheme == "https" and bool(parsed.hostname) and bool(parsed.netloc)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "invalid" or host.endswith(".invalid"):
+        return False
+    if not parsed.path or parsed.path == "/":
+        return False
+    return parsed.scheme == "https" and bool(parsed.netloc)
 
 
 def _pkg_version(name: str) -> str:
@@ -373,17 +381,19 @@ def _select_exact_promotion_row(
     qualified_name: str,
 ) -> dict[str, Any] | None:
     """
-    Exact, contradiction-rejecting control-plane row matcher (closes Astra C3 & Pass 5 M4):
-    - Requires `promotable is True` and exact unstripped `name == expected_full_name` (rejects whitespace padding!).
-    - Checks `checkpointName == composed_id` contradictions EVEN on out-of-prefix rows!
+    Exact, contradiction-rejecting control-plane row matcher (closes Astra C3, Pass 5 M4 & Pass 8 M8.3):
+    - Inspects EVERY row matching `expected_full_name` or `checkpointName == composed_id` BEFORE
+      filtering by `promotable`, rejecting conflicting `promotable=True` vs `promotable=False` rows!
+    - Requires `promotable is True` and exact unstripped `name == expected_full_name`.
     """
     composed_id = f"{run_id}-{qualified_name}"
     expected_full_name = f"{session_name}/checkpoints/{composed_id}"
     prefix = f"{session_name}/checkpoints/"
 
-    matches: list[dict[str, Any]] = []
+    promotable_matches: list[dict[str, Any]] = []
+    non_promotable_matches: list[dict[str, Any]] = []
     for row in rows:
-        if not isinstance(row, dict) or row.get("promotable") is not True:
+        if not isinstance(row, dict):
             continue
         raw_name = row.get("name")
         has_cname_key = "checkpointName" in row and row["checkpointName"] is not None
@@ -391,6 +401,7 @@ def _select_exact_promotion_row(
         rname = raw_name if isinstance(raw_name, str) else ""
 
         name_matches = rname == expected_full_name
+        is_promotable = row.get("promotable") is True
 
         # Strictly validate optional `checkpointName` whenever present and non-None (closes Astra Pass 6 L3)!
         if has_cname_key:
@@ -415,14 +426,22 @@ def _select_exact_promotion_row(
         if not rname.startswith(prefix):
             continue
         if name_matches:
-            matches.append(row)
+            if is_promotable:
+                promotable_matches.append(row)
+            else:
+                non_promotable_matches.append(row)
 
-    if not matches:
+    if promotable_matches and non_promotable_matches:
+        raise RuntimeError(
+            f"Contradictory promotion checkpoint rows for {expected_full_name!r}: "
+            f"received both promotable=True and promotable!=True rows."
+        )
+    if not promotable_matches:
         return None
-    distinct_names = {str(m.get("name", "")) for m in matches}
+    distinct_names = {str(m.get("name", "")) for m in promotable_matches}
     if len(distinct_names) > 1:
         raise RuntimeError(f"Ambiguous promotable checkpoint rows matched {composed_id!r}: {sorted(distinct_names)}")
-    return matches[0]
+    return promotable_matches[0]
 
 
 def build_plan(cfg: FireworksRunConfig) -> dict[str, Any]:
@@ -1191,8 +1210,10 @@ def execute_smoke(
                     "signed_url_file_count": valid_url_count,
                     "invalid_url_entries": invalid_url_entries,
                     "self_serve_download_enabled": enabled,
+                    "download_endpoint_urls_verified": enabled,
+                    "download_transfer_verified": False,
                     "detail": (
-                        f"Validated {valid_url_count} signed URL entries (URLs redacted)"
+                        f"Validated {valid_url_count} signed HTTPS URLs from :getDownloadEndpoint (URLs redacted; payload bytes not fetched)"
                         if enabled
                         else f"HTTP {resp.status_code} (valid={valid_url_count}, invalid={invalid_url_entries})"
                     ),
@@ -1223,30 +1244,72 @@ def execute_smoke(
                 sampler_close_errors.append(f"teardown_close_sampler: {type(exc).__name__}: {redact_secrets(str(exc))}")
 
         # 2. Wait boundedly for any in-flight reservation/remote worker future AND wrapped SDK futures!
+        #    Uses `concurrent.futures.wait()` BEFORE `.result()` so completed futures storing built-in
+        #    `TimeoutError` are NEVER misclassified as still-pending (closes Astra Pass 8 H8.5!).
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
-            try:
-                reserve_fut.result(timeout=max(0.05, teardown_deadline - time.monotonic()))
-            except concurrent.futures.TimeoutError:
+            done_res, _ = concurrent.futures.wait(
+                [reserve_fut], timeout=max(0.05, teardown_deadline - time.monotonic())
+            )
+            if reserve_fut not in done_res:
                 reserve_settled = False
                 summary["pending_work_before_delete"] = True
                 summary["session_delete_error"] = (
                     f"Reservation future did not settle within cleanup timeout ({cleanup_timeout_s:.1f}s); "
                     "refusing to delete while reservation is live."
                 )
-            except Exception:
-                pass
 
-        # Settle EVERY remote future — AND inspect ALREADY-completed late `from_reserved` / `create_sampler`
-        # futures so completed late handles never stay unclosed (closes Astra Pass 7 M1)!
+        # Settle EVERY remote future — AND attach post-teardown cleanup callbacks to any unsettled
+        # `open_reserved_training_session` / `create_sampler_*` futures (closes Astra Pass 8 H8.5 & H8.6)!
         late_services_closed: set[int] = set()
+        unsettled_service_open = False
         for _lbl, inf_fut in in_flight_remote:
-            rem_td = max(0.01, teardown_deadline - time.monotonic())
+            if not inf_fut.done():
+                rem_td = max(0.01, teardown_deadline - time.monotonic())
+                done_inf, _ = concurrent.futures.wait([inf_fut], timeout=rem_td)
+                if inf_fut not in done_inf:
+                    summary["pending_work_before_delete"] = True
+                    if _lbl == "open_reserved_training_session":
+                        unsettled_service_open = True
+                        summary["service_closed"] = False
+                        summary["service_close_error"] = (
+                            summary.get("service_close_error")
+                            or "open_reserved_training_session did not settle before cleanup deadline."
+                        )
+
+                        def _close_post_teardown_svc(done_f: concurrent.futures.Future[Any]) -> None:
+                            if done_f.cancelled():
+                                return
+                            try:
+                                svc_obj = done_f.result()
+                            except Exception:
+                                return
+                            if svc_obj is not None:
+                                try:
+                                    svc_obj.close()
+                                except Exception:
+                                    pass
+
+                        inf_fut.add_done_callback(_close_post_teardown_svc)
+                    elif _lbl.startswith("create_sampler_"):
+                        def _close_post_teardown_smplr(done_f: concurrent.futures.Future[Any]) -> None:
+                            if done_f.cancelled():
+                                return
+                            try:
+                                sm_obj = done_f.result()
+                            except Exception:
+                                return
+                            if sm_obj is not None:
+                                try:
+                                    close_sampler_synchronously(sm_obj, join_timeout_s=5.0)
+                                except Exception:
+                                    pass
+
+                        inf_fut.add_done_callback(_close_post_teardown_smplr)
+                    continue
+
             try:
-                inf_res = inf_fut.result(timeout=0.0 if inf_fut.done() else rem_td)
-            except concurrent.futures.TimeoutError:
-                summary["pending_work_before_delete"] = True
-                continue
+                inf_res = inf_fut.result()
             except Exception:
                 continue
 
@@ -1291,13 +1354,14 @@ def execute_smoke(
 
         unsafe_to_delete = (not reserve_settled) or bool(summary["pending_work_before_delete"])
 
-        # LIVE reservation identity check RIGHT BEFORE teardown (Astra C1 Pass 6 & Pass 7)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra C1 Pass 6, Pass 7 & Pass 8 L8.1)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
+        has_sid_attr = service is not None and hasattr(service, "training_session_id")
+        live_service_sid = getattr(service, "training_session_id", None) if has_sid_attr else None
         expected_sid = summary.get("reserved_session_id")
         if service is not None and used_reserved_flow and (
             live_service_sname != reserved_session_name
-            or (live_service_sid is not None and expected_sid is not None and live_service_sid != expected_sid)
+            or (has_sid_attr and expected_sid is not None and live_service_sid != expected_sid)
         ):
             service_session_verified = False
             summary["session_identity_drift"] = True
@@ -1328,7 +1392,7 @@ def execute_smoke(
                 try:
                     ct = _close_timeout()
                     _run_with_deadline(lambda: service.close(), ct, "close_service", future_sink=close_svc_sink)
-                    if summary.get("service_close_error") is None:
+                    if summary.get("service_close_error") is None and not unsettled_service_open:
                         summary["service_closed"] = True
                 except Exception as exc:
                     if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
@@ -1337,7 +1401,7 @@ def execute_smoke(
                         unsafe_to_delete = True
                     summary["service_closed"] = False
                     summary["service_close_error"] = f"{type(exc).__name__}: {redact_secrets(str(exc))}"
-            elif summary.get("service_close_error") is None:
+            elif summary.get("service_close_error") is None and not unsettled_service_open:
                 summary["service_closed"] = True
 
             if unsafe_to_delete:

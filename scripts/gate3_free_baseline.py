@@ -179,12 +179,18 @@ def execute_gate3_baseline(
     if not active_cases:
         raise ValueError("Diagnostic suite must be non-empty.")
 
-    # Reject duplicate problem IDs fail-closed BEFORE any remote calls (closes Astra Pass 5 H7)!
+    # Reject duplicate problem IDs AND incomplete quarantine dependency extraction fail-closed
+    # BEFORE any remote calls (closes Astra Pass 5 H7 & Pass 8 H8.7)!
     seen_ids: set[str] = set()
     for c in active_cases:
         if c.spec.problem_id in seen_ids:
             raise ValueError(f"Duplicate problem_id {c.spec.problem_id!r} in Gate 3 diagnostic suite.")
         seen_ids.add(c.spec.problem_id)
+        if not c.quarantine_item.dependency_extraction_complete:
+            raise ValueError(
+                f"Preflight rejected evaluation case {c.spec.problem_id!r}: "
+                "quarantine_item.dependency_extraction_complete must be True."
+            )
 
     active_grader = grader if grader is not None else TrustedGrader()
 
@@ -510,32 +516,54 @@ def execute_gate3_baseline(
         else:
             summary["solver_closed"] = True
 
-        # 2. Settle reservation, all in-flight remote operations (`create_lora`, `save_b0`), and wrapped SDK futures (Astra Pass 5 H4)!
+        # 2. Settle reservation, all in-flight remote operations (`create_lora`, `save_b0`), and wrapped SDK futures!
+        #    Uses `concurrent.futures.wait()` BEFORE `.result()` so completed futures storing built-in
+        #    `TimeoutError` are NEVER misclassified as still-pending (closes Astra Pass 8 H8.5 & H8.6!).
         reserve_settled = True
         if reserve_fut is not None and not reserve_fut.done():
-            try:
-                reserve_fut.result(timeout=max(0.05, teardown_deadline - time.monotonic()))
-            except concurrent.futures.TimeoutError:
+            done_res, _ = concurrent.futures.wait(
+                [reserve_fut], timeout=max(0.05, teardown_deadline - time.monotonic())
+            )
+            if reserve_fut not in done_res:
                 reserve_settled = False
                 unsafe_to_delete = True
                 summary["pending_work_before_delete"] = True
                 cleanup_errors.append(
                     f"reserve_training_session did not settle within cleanup timeout ({cleanup_timeout_s:.1f}s)."
                 )
-            except Exception:
-                pass
 
         late_service_close_failed = False
+        unsettled_service_open = False
         late_services_closed: set[int] = set()
         for lbl, inf_fut in in_flight_remote:
-            rem_td = max(0.01, teardown_deadline - time.monotonic())
+            if not inf_fut.done():
+                rem_td = max(0.01, teardown_deadline - time.monotonic())
+                done_inf, _ = concurrent.futures.wait([inf_fut], timeout=rem_td)
+                if inf_fut not in done_inf:
+                    unsafe_to_delete = True
+                    summary["pending_work_before_delete"] = True
+                    cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
+                    if lbl == "open_reserved_training_session":
+                        unsettled_service_open = True
+
+                        def _close_post_teardown_svc(done_f: concurrent.futures.Future[Any]) -> None:
+                            if done_f.cancelled():
+                                return
+                            try:
+                                svc_obj = done_f.result()
+                            except Exception:
+                                return
+                            if svc_obj is not None:
+                                try:
+                                    svc_obj.close()
+                                except Exception:
+                                    pass
+
+                        inf_fut.add_done_callback(_close_post_teardown_svc)
+                    continue
+
             try:
-                inf_res = inf_fut.result(timeout=0.0 if inf_fut.done() else rem_td)
-            except concurrent.futures.TimeoutError:
-                unsafe_to_delete = True
-                summary["pending_work_before_delete"] = True
-                cleanup_errors.append(f"in-flight operation '{lbl}' did not settle before cleanup timeout.")
-                continue
+                inf_res = inf_fut.result()
             except Exception:
                 continue
 
@@ -570,12 +598,13 @@ def execute_gate3_baseline(
                 summary["pending_work_before_delete"] = True
                 cleanup_errors.append(f"SDK future '{lbl}' did not settle before cleanup timeout.")
 
-        # LIVE reservation identity check RIGHT BEFORE teardown (Astra CRITICAL C1 Pass 6 & Pass 7)!
+        # LIVE reservation identity check RIGHT BEFORE teardown (Astra CRITICAL C1 Pass 6, Pass 7 & Pass 8 L8.1)!
         live_service_sname = getattr(service, "training_session_name", None) if service is not None else None
-        live_service_sid = getattr(service, "training_session_id", None) if service is not None else None
+        has_sid_attr = service is not None and hasattr(service, "training_session_id")
+        live_service_sid = getattr(service, "training_session_id", None) if has_sid_attr else None
         if service is not None and session_name is not None and (
             live_service_sname != session_name
-            or (live_service_sid is not None and session_id is not None and live_service_sid != session_id)
+            or (has_sid_attr and session_id is not None and live_service_sid != session_id)
         ):
             service_session_verified = False
             summary["session_identity_drift"] = True
@@ -591,7 +620,7 @@ def execute_gate3_baseline(
             close_svc_sink: list[tuple[str, concurrent.futures.Future[Any]]] = []
             try:
                 _run_with_deadline(lambda: service.close(), cleanup_timeout_s, "close_service", future_sink=close_svc_sink)
-                summary["service_closed"] = not late_service_close_failed
+                summary["service_closed"] = (not late_service_close_failed) and (not unsettled_service_open)
             except Exception as exc:
                 if isinstance(exc, TimeoutError) or (close_svc_sink and not close_svc_sink[0][1].done()):
                     unsafe_to_delete = True
@@ -599,7 +628,7 @@ def execute_gate3_baseline(
                 summary["service_closed"] = False
                 cleanup_errors.append(f"service.close: {type(exc).__name__}: {redact_secrets(str(exc))}")
         else:
-            summary["service_closed"] = not late_service_close_failed
+            summary["service_closed"] = (not late_service_close_failed) and (not unsettled_service_open)
 
         # IMMUTABLE DELETION TARGETING (closes Astra Pass 7 CRITICAL C1!):
         # Always delete the immutable `session_name` directly via `fw.delete_training_session(session_name)`,

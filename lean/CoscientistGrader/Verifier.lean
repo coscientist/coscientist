@@ -253,43 +253,66 @@ private partial def exprAlphaEq (a b : Expr) : Bool :=
   | .proj s1 i1 e1, .proj s2 i2 e2 => s1 == s2 && i1 == i2 && exprAlphaEq e1 e2
   | _, _ => false
 
-private partial def peelWitnessHyps (tExpr wExpr : Expr) : Except String Unit := do
+private partial def parseNatLiteral (e : Expr) : Except String Nat :=
+  match stripMData e with
+  | .lit (.natVal n) => pure n
+  | .const ``Nat.zero _ => pure 0
+  | .app (.const ``Nat.succ _) inner => do
+    let k ← parseNatLiteral inner
+    pure (k + 1)
+  | .app (.app (.app (.const ``OfNat.ofNat _) (.const ``Nat _)) inner) _ =>
+    parseNatLiteral inner
+  | _ =>
+    throw "Spec integrity violation: Witness count constant must be a concrete Nat literal"
+
+private partial def peelWitnessHyps (tExpr wExpr : Expr) (remaining : Nat) : Except String Unit := do
   let t := stripMData tExpr
   let w := stripMData wExpr
   match t with
   | .forallE _ hT restT _ =>
     if restT.hasLooseBVar 0 then
       throw "Spec integrity violation: WitnessStatement hypothesis aligns with dependent binder in TargetStatement"
-    if exprAlphaEq w hT then
-      return ()
-    match w with
-    | .app (.app (.const ``And []) hW) restW =>
-      if !exprAlphaEq hW hT then
-        throw "Spec integrity violation: WitnessStatement conjunct does not match TargetStatement hypothesis in kernel"
-      peelWitnessHyps (restT.lowerLooseBVars 1 1) restW
-    | _ =>
-      throw "Spec integrity violation: WitnessStatement hypothesis does not match TargetStatement in kernel"
+    if remaining == 1 then
+      if !exprAlphaEq w hT then
+        throw "Spec integrity violation: final WitnessStatement hypothesis does not match TargetStatement in kernel"
+      -- Guarantee ZERO extra unscreened universal binders or trailing implication hypotheses remain (closes Astra Pass 8 H8.1)!
+      match stripMData restT with
+      | .forallE _ _ _ _ =>
+        throw "Spec integrity violation: TargetStatement contains additional unscreened universal binder or implication hypothesis beyond WitnessHypothesisCount"
+      | _ =>
+        return ()
+    else
+      match w with
+      | .app (.app (.const ``And []) hW) restW =>
+        if !exprAlphaEq hW hT then
+          throw "Spec integrity violation: WitnessStatement conjunct does not match TargetStatement hypothesis in kernel"
+        peelWitnessHyps (restT.lowerLooseBVars 1 1) restW (remaining - 1)
+      | _ =>
+        throw "Spec integrity violation: WitnessStatement has fewer conjunction hypotheses than WitnessHypothesisCount"
   | _ =>
     throw "Spec integrity violation: TargetStatement lacks matching implication hypothesis for WitnessStatement"
 
-private partial def peelWitnessBinders (tExpr wExpr : Expr) (count : Nat) : Except String Unit := do
-  match stripMData wExpr with
-  | .app (.app (.const ``Exists [_]) tyW) lamW =>
-    match stripMData lamW, stripMData tExpr with
-    | .lam _ tyLam bodyW _, .forallE _ tyT bodyT _ =>
-      if !exprAlphaEq tyW tyT || !exprAlphaEq tyLam tyT then
-        throw "Spec integrity violation: WitnessStatement binder type does not match TargetStatement in kernel"
-      peelWitnessBinders bodyT bodyW (count + 1)
-    | _, _ =>
-      throw "Spec integrity violation: WitnessStatement existential binder does not align with TargetStatement universal binder"
-  | _ =>
-    if count == 0 then
-      throw "Spec integrity violation: WitnessStatement must bind at least one existential matching TargetStatement"
-    peelWitnessHyps tExpr wExpr
+private partial def peelWitnessBinders (tExpr wExpr : Expr) (remainingBinders remainingHyps : Nat) : Except String Unit := do
+  if remainingBinders == 0 then
+    peelWitnessHyps tExpr wExpr remainingHyps
+  else
+    match stripMData wExpr with
+    | .app (.app (.const ``Exists [_]) tyW) lamW =>
+      match stripMData lamW, stripMData tExpr with
+      | .lam _ tyLam bodyW _, .forallE _ tyT bodyT _ =>
+        if !exprAlphaEq tyW tyT || !exprAlphaEq tyLam tyT then
+          throw "Spec integrity violation: WitnessStatement binder type does not match TargetStatement in kernel"
+        peelWitnessBinders bodyT bodyW (remainingBinders - 1) remainingHyps
+      | _, _ =>
+        throw "Spec integrity violation: WitnessStatement existential binder does not align with TargetStatement universal binder"
+    | _ =>
+      throw "Spec integrity violation: WitnessStatement has fewer existential binders than WitnessBinderCount"
 
 private def verifyWitnessBindsTarget (specKernelEnv : Kernel.Environment) (specModule : Name) : Except String Unit := do
   let targetName := Name.str specModule "TargetStatement"
   let witName := Name.str specModule "WitnessStatement"
+  let binderCountName := Name.str specModule "WitnessBinderCount"
+  let hypCountName := Name.str specModule "WitnessHypothesisCount"
   let some (.defnInfo targetInfo) := specKernelEnv.find? targetName
     | throw s!"Spec integrity violation: '{targetName}' missing or not a definition"
   let some (.defnInfo witInfo) := specKernelEnv.find? witName
@@ -298,7 +321,21 @@ private def verifyWitnessBindsTarget (specKernelEnv : Kernel.Environment) (specM
     throw s!"Locked Spec WitnessStatement '{witName}' must not have universe parameters"
   if witInfo.type != Expr.sort Level.zero then
     throw s!"Locked Spec WitnessStatement '{witName}' must have type Prop"
-  peelWitnessBinders targetInfo.value witInfo.value 0
+  let some (.defnInfo binderCountInfo) := specKernelEnv.find? binderCountName
+    | throw s!"Spec integrity violation: '{binderCountName}' missing (exact witness binder count required)"
+  let some (.defnInfo hypCountInfo) := specKernelEnv.find? hypCountName
+    | throw s!"Spec integrity violation: '{hypCountName}' missing (exact witness hypothesis count required)"
+  if !binderCountInfo.levelParams.isEmpty || binderCountInfo.type != Expr.const ``Nat [] then
+    throw s!"Spec integrity violation: '{binderCountName}' must have type Nat"
+  if !hypCountInfo.levelParams.isEmpty || hypCountInfo.type != Expr.const ``Nat [] then
+    throw s!"Spec integrity violation: '{hypCountName}' must have type Nat"
+  let nBinders ← parseNatLiteral binderCountInfo.value
+  let nHyps ← parseNatLiteral hypCountInfo.value
+  if nBinders == 0 then
+    throw "Spec integrity violation: WitnessBinderCount must be >= 1"
+  if nHyps == 0 then
+    throw "Spec integrity violation: WitnessHypothesisCount must be >= 1"
+  peelWitnessBinders targetInfo.value witInfo.value nBinders nHyps
 
 private def mkFail (cfg : VerifyConfig) (msg : String)
     (imports : Array Name := #[]) (replayed : Nat := 0) (specReplayed : Nat := 0) : VerifyReport :=

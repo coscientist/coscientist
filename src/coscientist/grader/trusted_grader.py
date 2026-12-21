@@ -24,7 +24,7 @@ from coscientist.grader.sandbox import (
 from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 
-_POLICY_VERSION = "v4_spec_audit_and_replay"
+_POLICY_VERSION = "v5_kernel_witness_bounds"
 _SOURCE_SORRY_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_.'])(?:_root_\.)?(?:sorry|admit)"
@@ -42,8 +42,10 @@ _SPEC_META_CMD_RE = re.compile(
     r"(?<![A-Za-z0-9_.'])(?:run_cmd|#eval|#reduce|elab|elab_rules|debug\.skipKernelTC|axiom|unsafe|partial|native_decide)(?![A-Za-z0-9_'])"
 )
 _RESERVED_SPEC_IDENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement)(?![A-Za-z0-9_'])"
+    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement|WitnessBinderCount|WitnessHypothesisCount)(?![A-Za-z0-9_'])"
 )
+_COMPILER_SORRY_WARN_RE = re.compile(r"declaration uses [`']sorry[`']")
+_ALLOWED_SPEC_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -118,7 +120,7 @@ def _check_source_sorry_hygiene(source: str, *, label: str, is_spec: bool = Fals
 
 def _compiler_reported_sorry(stdout: str, stderr: str) -> bool:
     combined = (stdout or "") + "\n" + (stderr or "")
-    return "declaration uses 'sorry'" in combined
+    return bool(_COMPILER_SORRY_WARN_RE.search(combined))
 
 
 def _is_sandbox_startup_error(returncode: int, stderr: str, sandbox_backend: str) -> bool:
@@ -156,6 +158,12 @@ def render_locked_spec_lean(spec: ProblemSpec, *, spec_module: str = "Spec") -> 
         for w_line in spec.witness_statement.splitlines():
             lines.append(f"  {w_line}")
         lines.append(")")
+        if spec.witness_binder_count is not None:
+            lines.append("")
+            lines.append(f"def WitnessBinderCount : Nat := {int(spec.witness_binder_count)}")
+        if spec.witness_hypothesis_count is not None:
+            lines.append("")
+            lines.append(f"def WitnessHypothesisCount : Nat := {int(spec.witness_hypothesis_count)}")
     lines.append("")
     lines.append(f"end {spec_module}")
     lines.append("")
@@ -188,6 +196,7 @@ class PreparedSpec:
     error: str | None = None
     timed_out: bool = False
     infrastructure_failure: bool = False
+    failure_phase: str = "spec_compile"
 
 
 class TrustedGrader:
@@ -236,7 +245,7 @@ class TrustedGrader:
         _check_soundness_patched_toolchain(self._lean_binary_version)
         self._default_sandbox_backend = self._detect_sandbox_backend()
 
-        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v4"
+        default_cache = Path(tempfile.gettempdir()) / "coscientist_spec_cache_v5"
         self.spec_cache_dir = (spec_cache_dir or default_cache).resolve()
         self.spec_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -362,6 +371,27 @@ class TrustedGrader:
                 duration_s=time.monotonic() - t0,
                 sandbox_backend=self._default_sandbox_backend,
                 error="Spec integrity violation: unbalanced delimiters in witness_statement.",
+            )
+
+        if spec.witness_statement is not None and (
+            spec.witness_binder_count is None
+            or spec.witness_hypothesis_count is None
+            or spec.witness_binder_count < 1
+            or spec.witness_hypothesis_count < 1
+        ):
+            return PreparedSpec(
+                spec_dir=self.spec_cache_dir,
+                spec_olean=self.spec_cache_dir / "missing.olean",
+                spec_sha256=spec_sha,
+                spec_olean_sha256="",
+                cache_hit=False,
+                duration_s=time.monotonic() - t0,
+                sandbox_backend=self._default_sandbox_backend,
+                error=(
+                    "Spec integrity violation: WitnessStatement requires explicit witness_binder_count >= 1 "
+                    "and witness_hypothesis_count >= 1 from StructuredAnalysisProblem."
+                ),
+                failure_phase="spec_verify",
             )
 
         hygiene_err = _check_source_sorry_hygiene(spec_src, label="Locked Spec", is_spec=True)
@@ -598,6 +628,7 @@ class TrustedGrader:
                             error=f"Locked Spec kernel audit timed out after {rem_audit_s:.3f}s.",
                             timed_out=True,
                             infrastructure_failure=True,
+                            failure_phase="spec_verify",
                         )
                     audit_payload: dict | None = None
                     if audit_sb.stdout.strip():
@@ -624,14 +655,40 @@ class TrustedGrader:
                                 f"{(audit_sb.stderr or audit_sb.stdout).strip()[:1000]}"
                             ),
                             infrastructure_failure=True,
+                            failure_phase="spec_verify",
                         )
+                    expected_target_const = f"{spec_module}.TargetStatement"
+                    raw_axioms = audit_payload.get("axioms")
+                    axioms_valid = (
+                        isinstance(raw_axioms, list)
+                        and all(isinstance(ax, str) and ax in _ALLOWED_SPEC_AXIOMS for ax in raw_axioms)
+                    )
                     audit_ok = (
                         audit_sb.returncode == 0
                         and audit_payload.get("ok") is True
+                        and audit_payload.get("expected_const") == expected_target_const
+                        and audit_payload.get("submission_const") == expected_target_const
                         and type(audit_payload.get("spec_replayed_constants")) is int
                         and audit_payload["spec_replayed_constants"] >= 1
+                        and axioms_valid
                     )
                     if not audit_ok:
+                        if audit_sb.returncode == 0 and audit_payload.get("ok") is True:
+                            return PreparedSpec(
+                                spec_dir=entry_dir,
+                                spec_olean=spec_olean,
+                                spec_sha256=spec_sha,
+                                spec_olean_sha256="",
+                                cache_hit=False,
+                                duration_s=time.monotonic() - t0,
+                                sandbox_backend=audit_sb.sandbox_backend,
+                                error=(
+                                    "Locked Spec kernel audit protocol violation: mismatched expected_const, "
+                                    "submission_const, replay count, or disallowed/malformed axioms."
+                                ),
+                                infrastructure_failure=True,
+                                failure_phase="spec_verify",
+                            )
                         return PreparedSpec(
                             spec_dir=entry_dir,
                             spec_olean=spec_olean,
@@ -641,6 +698,7 @@ class TrustedGrader:
                             duration_s=time.monotonic() - t0,
                             sandbox_backend=audit_sb.sandbox_backend,
                             error=audit_payload.get("error") or "Locked Spec failed kernel replay / axiom audit.",
+                            failure_phase="spec_verify",
                         )
 
                     olean_sha = _sha256_file(tmp_olean)
@@ -769,7 +827,7 @@ class TrustedGrader:
                 outcome=GradeOutcome.TIMEOUT,
                 verified=False,
                 infrastructure_failure=True,
-                failure_phase="spec_compile",
+                failure_phase=prepared.failure_phase,  # type: ignore[arg-type]
                 sandbox_backend=prepared.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_duration_s=prepared.duration_s,
@@ -783,7 +841,7 @@ class TrustedGrader:
                 outcome=outcome,
                 verified=False,
                 infrastructure_failure=prepared.infrastructure_failure,
-                failure_phase="sandbox" if prepared.infrastructure_failure else "spec_compile",
+                failure_phase="sandbox" if prepared.infrastructure_failure else prepared.failure_phase,  # type: ignore[arg-type]
                 sandbox_backend=prepared.sandbox_backend,
                 spec_cache_hit=prepared.cache_hit,
                 spec_duration_s=prepared.duration_s,

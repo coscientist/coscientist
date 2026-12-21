@@ -17,7 +17,7 @@ _FORBIDDEN_SYNTH_PRELUDE_RE = re.compile(
     r"universe|axiom|unsafe|partial|implemented_by|native_decide)\b"
 )
 _RESERVED_SPEC_SYMBOL_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement)(?![A-Za-z0-9_'])"
+    r"(?<![A-Za-z0-9_'])(?:TargetStatement|NegatedTargetStatement|WitnessStatement|WitnessBinderCount|WitnessHypothesisCount)(?![A-Za-z0-9_'])"
 )
 _LEAN_BINDER_IDENT_RE = re.compile(r"^(?:_|[^\W\d_][\w']*)$", re.UNICODE)
 
@@ -125,12 +125,32 @@ def _scan_lean_code_mask(src: str, start: int, stop_on_rbrace: bool = False) -> 
                 i = k
                 continue
 
-        # 5. ANY interpolated string `<ident>!<ws>*"..."` (`s!"..."`, `s! "..."`, `f!"..."`, `m!"..."`)
+        # 5. ANY interpolated string `<ident>!<trivia>*"..."` (`s!"..."`, `s! /- hi -/ "..."`, `s!\n"..."`)
         #    MUST be preceded by an identifier char so boolean negation `!"{"` stays a normal string (Astra Pass 7 H2)!
+        #    Skips ALL Lean trivia (spaces, tabs, newlines, `--` line comments, nested `/- ... -/` comments — Astra Pass 8 H8.2)!
         if ch == "!" and i > 0 and _is_ident_char(src[i - 1]):
             j = i + 1
-            while j < n and src[j] in (" ", "\t"):
-                j += 1
+            while j < n:
+                if src[j] in (" ", "\t", "\r", "\n"):
+                    j += 1
+                elif src[j : j + 2] == "--":
+                    j += 2
+                    while j < n and src[j] != "\n":
+                        j += 1
+                elif src[j : j + 2] == "/-":
+                    cdepth = 1
+                    j += 2
+                    while j < n and cdepth > 0:
+                        if src[j : j + 2] == "/-":
+                            cdepth += 1
+                            j += 2
+                        elif src[j : j + 2] == "-/":
+                            cdepth -= 1
+                            j += 2
+                        else:
+                            j += 1
+                else:
+                    break
             if j < n and src[j] == '"':
                 _emit_masked_span(i, j + 1)
                 i = j + 1
@@ -370,6 +390,8 @@ class StructuredAnalysisProblem(BaseModel):
             prelude_code=self.prelude_code,
             target_statement=target_statement,
             witness_statement=witness_expr,
+            witness_binder_count=len(flat_binders),
+            witness_hypothesis_count=len(self.hypotheses),
             source=self.source,
             is_synthetic_or_mutated=True,
         )
@@ -404,28 +426,34 @@ def _match_parenthesized_zero_at(text: str, pos: int) -> tuple[bool, int]:
         j = end_inner
         while j < n and text[j].isspace():
             j += 1
-        # Optional type ascription `: <Type>` inside the parens (including parenthesized types like `(0 : (ℝ))` — Astra Pass 7 M4!)
+        # Optional type ascription `: <Type>` inside the parens — supports ANY balanced Lean type
+        # expression including product `(ℝ × ℝ)`, function `(ℕ → ℝ)`, and applied types (closes Astra Pass 8 M8.1)!
         if j < n and text[j] == ":" and not text.startswith(":=", j):
             k = j + 1
             while k < n and text[k].isspace():
                 k += 1
             ty_start = k
-            ty_paren_depth = 0
+            ty_stack: list[str] = []
+            ty_pairs = {"(": ")", "[": "]", "{": "}", "⟨": "⟩"}
+            ty_closing = set(ty_pairs.values())
             while k < n:
                 ch_t = text[k]
-                if ch_t == "(":
-                    ty_paren_depth += 1
-                    k += 1
-                elif ch_t == ")":
-                    if ty_paren_depth == 0:
+                if not ty_stack:
+                    if ch_t == ")":
                         break
-                    ty_paren_depth -= 1
+                    if ch_t in (",", ";") or text.startswith(":=", k):
+                        return False, pos
+                if ch_t in ty_pairs:
+                    ty_stack.append(ty_pairs[ch_t])
                     k += 1
-                elif ch_t.isalnum() or ch_t in "_.ℝℚℤℕℂ" or ch_t.isspace():
+                elif ch_t in ty_closing:
+                    if not ty_stack or ty_stack[-1] != ch_t:
+                        return False, pos
+                    ty_stack.pop()
                     k += 1
                 else:
-                    return False, pos
-            if ty_paren_depth != 0 or text[ty_start:k].strip() == "":
+                    k += 1
+            if ty_stack or text[ty_start:k].strip() == "":
                 return False, pos
             j = k
             while j < n and text[j].isspace():

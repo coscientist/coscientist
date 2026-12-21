@@ -45,6 +45,16 @@ class ProblemSpec(BaseModel):
         default=None,
         description="Optional non-vacuity satisfiability witness `Prop` (e.g. `∃ x, Hyps x`) for synthetic/mutated statements.",
     )
+    witness_binder_count: int | None = Field(
+        default=None,
+        ge=1,
+        description="Exact number of universal/existential binders bound between TargetStatement and WitnessStatement.",
+    )
+    witness_hypothesis_count: int | None = Field(
+        default=None,
+        ge=1,
+        description="Exact number of implication/conjunction hypotheses bound between TargetStatement and WitnessStatement.",
+    )
     source: str = Field(default="unknown", description="Provenance identifier for the problem.")
     is_synthetic_or_mutated: bool = Field(
         default=False,

@@ -11,54 +11,27 @@ from coscientist.grader.semantic_screen import strip_lean_comments_and_strings
 
 # Matches Unicode Lean identifiers (including Greek letters like ε, δ, α, β — closes Astra H8).
 _IDENT_RE = re.compile(r"[^\W\d_][\w']*|\b_[\w']+", re.UNICODE)
-_QUANT_BINDER_RE = re.compile(r"(∀|∃|fun)\s*([^,=>]+?)\s*(,|=>)")
 
 
-def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter: list[int]) -> str:
-    """
-    Canonicalize bound variable names inside BOTH parenthesized (`(x y : ℝ) (f : ℝ → ℝ)`)
-    and unparenthesized (`x y : ℝ`, `f : ℝ → ℝ`, `ε : ℝ`) Lean binder lists, and strip
-    redundant outer parentheses around a single typed binder group (`(g : ℝ → ℝ)` -> `g : ℝ → ℝ`)
-    so equivalent syntax variants produce identical fingerprints (closes Astra H8).
-    """
-    s = seg.strip()
-    if s.startswith("(") and s.endswith(")") and s.count("(") == 1 and s.count(")") == 1:
-        s = s[1:-1].strip()
+def _split_top_level_colon(inner: str) -> tuple[str, str] | None:
+    """Split a balanced binder body on the first top-level single `:` (not `:=` or `::`)."""
+    depth = 0
+    n = len(inner)
+    for i, ch in enumerate(inner):
+        if ch in "([{⟨":
+            depth += 1
+        elif ch in ")]}⟩":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == ":":
+            if (i > 0 and inner[i - 1] == ":") or (i + 1 < n and inner[i + 1] in (":", "=")):
+                continue
+            return inner[:i], inner[i + 1 :]
+    return None
 
-    if "(" in s:
-        def _ren_paren(pm: re.Match[str]) -> str:
-            inner = pm.group(1)
-            if ":" in inner:
-                lhs, rhs = inner.split(":", 1)
-                renamed = []
-                for tok in lhs.split():
-                    if _IDENT_RE.fullmatch(tok):
-                        if tok not in var_map:
-                            counter[0] += 1
-                            var_map[tok] = f"__v{counter[0]}"
-                        renamed.append(var_map[tok])
-                    else:
-                        renamed.append(tok)
-                return f"({' '.join(renamed)} : {rhs.strip()})"
-            return pm.group(0)
 
-        return re.sub(r"\(([^()]+)\)", _ren_paren, s)
-
-    if ":" in s:
-        lhs, rhs = s.split(":", 1)
-        renamed = []
-        for tok in lhs.split():
-            if _IDENT_RE.fullmatch(tok):
-                if tok not in var_map:
-                    counter[0] += 1
-                    var_map[tok] = f"__v{counter[0]}"
-                renamed.append(var_map[tok])
-            else:
-                renamed.append(tok)
-        return f"{' '.join(renamed)} : {rhs.strip()}"
-
-    renamed = []
-    for tok in s.split():
+def _rename_binder_lhs(lhs: str, var_map: dict[str, str], counter: list[int]) -> str:
+    renamed: list[str] = []
+    for tok in lhs.split():
         if _IDENT_RE.fullmatch(tok):
             if tok not in var_map:
                 counter[0] += 1
@@ -69,42 +42,164 @@ def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter:
     return " ".join(renamed)
 
 
+def _canonicalize_binders_in_segment(seg: str, var_map: dict[str, str], counter: list[int]) -> str:
+    """
+    Balanced-delimiter binder canonicalizer (closes Astra H8 & Pass 8 H8.7):
+    - Handles arbitrarily nested types inside parens like `(x : Fin (2 + 2))` and `(f : (Nat → Nat) → Nat)`.
+    - Strips redundant outer parens around a single typed binder group (`(g : ℝ → ℝ)` -> `g : ℝ → ℝ`).
+    - Handles unparenthesized binder lists (`x y : ℝ`, `f : Nat → Nat`, `ε : ℝ`).
+    """
+    s = seg.strip()
+    # Peel outer parens ONLY if the opening `(` at index 0 matches the closing `)` at the very end!
+    if s.startswith("(") and s.endswith(")"):
+        depth = 0
+        single_outer = True
+        for idx, ch in enumerate(s):
+            if ch in "([{⟨":
+                depth += 1
+            elif ch in ")]}⟩":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    single_outer = False
+                    break
+        if single_outer and depth == 0:
+            s = s[1:-1].strip()
+
+    # If segment consists of one or more top-level parenthesized binder groups `(a : T1) (b : T2)`, parse balanced!
+    if s.startswith("("):
+        out_parts: list[str] = []
+        i = 0
+        n = len(s)
+        while i < n:
+            while i < n and s[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if s[i] == "(":
+                depth = 1
+                j = i + 1
+                while j < n and depth > 0:
+                    if s[j] in "([{⟨":
+                        depth += 1
+                    elif s[j] in ")]}⟩":
+                        depth -= 1
+                    j += 1
+                inner = s[i + 1 : j - 1].strip() if depth == 0 else s[i + 1 :].strip()
+                split_res = _split_top_level_colon(inner)
+                if split_res is not None:
+                    lhs, rhs = split_res
+                    out_parts.append(f"({_rename_binder_lhs(lhs, var_map, counter)} : {rhs.strip()})")
+                else:
+                    out_parts.append(f"({_rename_binder_lhs(inner, var_map, counter)})")
+                i = j
+            else:
+                j = i
+                while j < n and not s[j].isspace() and s[j] != "(":
+                    j += 1
+                out_parts.append(_rename_binder_lhs(s[i:j], var_map, counter))
+                i = j
+        return " ".join(out_parts)
+
+    split_res = _split_top_level_colon(s)
+    if split_res is not None:
+        lhs, rhs = split_res
+        return f"{_rename_binder_lhs(lhs, var_map, counter)} : {rhs.strip()}"
+
+    return _rename_binder_lhs(s, var_map, counter)
+
+
+def _canonicalize_quantifiers(text: str, var_map: dict[str, str], counter: list[int]) -> str:
+    """
+    Balanced-delimiter quantifier scanner for `∀`, `∃`, and `fun` so `,` or `=>` or `→` inside
+    nested binder types (`(x : Fin (2 + 2))`, `(f : Nat → Nat)`) never truncate binder capture (Astra Pass 8 H8.7)!
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        matched_quant: str | None = None
+        for q in ("∀", "∃"):
+            if text.startswith(q, i):
+                matched_quant = q
+                break
+        if matched_quant is None and text.startswith("fun", i):
+            prev_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_'")
+            next_ok = i + 3 < n and text[i + 3].isspace()
+            if prev_ok and next_ok:
+                matched_quant = "fun"
+
+        if matched_quant is not None:
+            j = i + len(matched_quant)
+            while j < n and text[j].isspace():
+                j += 1
+            bstart = j
+            depth = 0
+            sep: str | None = None
+            while j < n:
+                ch = text[j]
+                if ch in "([{⟨":
+                    depth += 1
+                    j += 1
+                elif ch in ")]}⟩":
+                    depth = max(0, depth - 1)
+                    j += 1
+                elif depth == 0:
+                    if matched_quant in ("∀", "∃") and ch == ",":
+                        sep = ","
+                        break
+                    if matched_quant == "fun" and text.startswith("=>", j):
+                        sep = "=>"
+                        break
+                    j += 1
+                else:
+                    j += 1
+            if sep is not None:
+                bseg = text[bstart:j].strip()
+                new_seg = _canonicalize_binders_in_segment(bseg, var_map, counter)
+                if sep == "=>":
+                    out.append(f"{matched_quant} {new_seg} =>")
+                else:
+                    out.append(f"{matched_quant} {new_seg},")
+                i = j + len(sep)
+                continue
+
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def normalize_lean_statement(statement: str) -> str:
     """
-    Canonicalize comments, whitespace, arithmetic/logical/binder punctuation spacing
-    (`,`, `:`, `→`, `↔`, `=>`, `≤`, `≥`, `≠`, `=`, `<`, `>`, `+`, `*`, `/`, `^`, `)(`),
-    and bound variable names (`∀`/`∃`/`fun`, parenthesized or unparenthesized,
-    ASCII or Greek/Unicode) for statement fingerprinting (closes Astra H8, Pass 5 H8 & Pass 6 H6).
+    Canonicalize comments, whitespace, ASCII/Unicode logical arrows (`->`->`→`, `<->`->`↔`),
+    arithmetic/logical/binder punctuation spacing (including `x- -1` -> `x - -1`), and bound
+    variable names (`∀`/`∃`/`fun`, arbitrarily nested binder types, ASCII or Greek/Unicode)
+    for statement fingerprinting (closes Astra H8, Pass 5 H8, Pass 6 H6, Pass 7 H6 & Pass 8 H8.7).
     """
     cleaned = strip_lean_comments_and_strings(statement)
     text = re.sub(r"\s+", " ", cleaned).strip()
-    # Normalize operator, binder, semicolon, and punctuation spacing in a single multi-char-first pass (Astra Pass 7 H6).
+    # Normalize ASCII arrows to canonical Unicode FIRST so `(f : Nat -> Nat)` matches `(f : Nat → Nat)`
+    # and `->` cannot interfere with binary subtraction normalization (Astra Pass 8 H8.7)!
+    text = re.sub(r"\s*<->\s*", " ↔ ", text)
+    text = re.sub(r"\s*->\s*", " → ", text)
     text = re.sub(r"\)\s*\(", ") (", text)
     text = re.sub(r"\(\s+", "(", text)
     text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s*,\s*", ", ", text)
     text = re.sub(r"\s*;\s*", "; ", text)
     text = re.sub(
-        r"\s*(:=|!=|<=|>=|=>|<->|->|→|↔|≤|≥|≠|=|<|>|\+|\*|/|\^)\s*",
+        r"\s*(:=|!=|<=|>=|=>|→|↔|≤|≥|≠|=|<|>|\+|\*|/|\^)\s*",
         r" \1 ",
         text,
     )
-    # Normalize binary subtraction `x-0` / `(a)-(b)` without disturbing unary `-x`.
-    text = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[])", " - ", text)
+    # Normalize binary subtraction including negative right operands (`x- -1` -> `x - -1`, `x-0` -> `x - 0`)
+    # without disturbing unary `-1` at expression start or after an operator!
+    text = re.sub(r"(?<=[\w\)'\]])\s*-\s*(?=[\w\(\[\-]|[^\x00-\x7F])", " - ", text)
     text = re.sub(r"(?<!:)\s*:\s*(?!=)", " : ", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     var_map: dict[str, str] = {}
     counter = [0]
-
-    def _sub_quant(m: re.Match[str]) -> str:
-        quant, bseg, sep = m.group(1), m.group(2).strip(), m.group(3)
-        new_seg = _canonicalize_binders_in_segment(bseg, var_map, counter)
-        if sep == "=>":
-            return f"{quant} {new_seg} =>"
-        return f"{quant} {new_seg},"
-
-    text = _QUANT_BINDER_RE.sub(_sub_quant, text)
+    text = _canonicalize_quantifiers(text, var_map, counter)
     for orig, canon in sorted(var_map.items(), key=lambda kv: len(kv[0]), reverse=True):
         text = re.sub(rf"(?<![\w'.]){re.escape(orig)}(?![\w'])", canon, text, flags=re.UNICODE)
     text = re.sub(r"\s*,\s*", ", ", text)

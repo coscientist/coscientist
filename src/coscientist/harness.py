@@ -334,7 +334,41 @@ class OrchestrationHarness:
             if rem_wall <= 0:
                 break
 
-            est_prompt_tokens = self._count_prompt_tokens(messages)
+            # Bound prompt token counting with the remaining wall-clock deadline AND re-check BEFORE
+            # invoking model.generate() so slow prompt counters can never overrun into a post-deadline call (Astra Pass 8 M8.5)!
+            cnt_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            cnt_fut = cnt_ex.submit(self._count_prompt_tokens, messages)
+            try:
+                est_prompt_tokens = cnt_fut.result(timeout=max(0.001, rem_wall))
+            except (concurrent.futures.TimeoutError, TimeoutError):
+                infra_failures += 1
+                if time.monotonic() >= deadline_s:
+                    budget_overrun = True
+                memory.exact_obstructions.append(
+                    f"Turn {turns_used + 1}: prompt token counting timed out (wall={time.monotonic() - t_start:.3f}s/{budget.max_wall_clock_s:.3f}s)."
+                )
+                return EpistemicDecision(
+                    problem_id=spec.problem_id,
+                    status=EpistemicStatus.UNRESOLVED_WITH_EVIDENCE,
+                    termination_reason=TerminationReason.INFRASTRUCTURE_FAILURE,
+                    expected_spec_sha256=expected_spec_sha,
+                    expected_checker_binary_sha256=checker_sha,
+                    budget=budget,
+                    usage=_make_usage(),
+                    turn_traces=tuple(turn_traces),
+                    verified_helper_lemmas=tuple(h.statement for h in memory.verified_helpers),
+                    exact_obstructions=tuple(memory.exact_obstructions),
+                    failed_approaches=tuple(memory.failed_approaches),
+                    surrender_intercepts=surrender_intercepts,
+                )
+            finally:
+                cnt_ex.shutdown(wait=False, cancel_futures=True)
+
+            rem_wall = deadline_s - time.monotonic()
+            if rem_wall <= 0:
+                budget_overrun = True
+                break
+
             remaining_for_completion = budget.max_tokens - tokens_used - est_prompt_tokens
             if remaining_for_completion <= 0:
                 # Preserve exact actual usage (0 tokens if turn 0 — never fabricate usage! Astra H11).

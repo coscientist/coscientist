@@ -170,7 +170,7 @@ def main() -> int:
             future_result_once(tc.load_state(args.resume_dcp), 600.0)
         s_res = future_result_once(tc.save_weights_for_sampler("latex-probe"), 600.0)
         ckpt_path = s_res.path
-        sampler = service.create_sampling_client(model_path=ckpt_path)
+        sampler = service.create_sampling_client(model_path=ckpt_path, tokenizer=tok)
 
         results: list[dict[str, Any]] = []
         for item in PROMPTS:

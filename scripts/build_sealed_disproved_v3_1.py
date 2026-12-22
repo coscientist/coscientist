@@ -119,12 +119,12 @@ theorem disproof : Spec.NegatedTargetStatement := by
     rcases lt_or_gt_of_ne hx with hlt | hgt
     · have hev : f =ᶠ[nhds x] fun _ => (0 : ℝ) := by
         filter_upwards [(isOpen_Iio (a := (0 : ℝ))).mem_nhds hlt] with y hy
-        dsimp [f]; rw [if_neg (not_lt.mpr (le_of_lt hy))]
+        dsimp [f]; rw [if_neg (not_lt.mpr (le_of_lt (Set.mem_Iio.mp hy)))]
       have h0 : HasDerivAt f 0 x := (hasDerivAt_const x (0 : ℝ)).congr_of_eventuallyEq hev
       exact ⟨h0.differentiableAt, h0.deriv⟩
     · have hev : f =ᶠ[nhds x] fun _ => (1 : ℝ) := by
         filter_upwards [(isOpen_Ioi (a := (0 : ℝ))).mem_nhds hgt] with y hy
-        dsimp [f]; rw [if_pos hy]
+        dsimp [f]; rw [if_pos (Set.mem_Ioi.mp hy)]
       have h1 : HasDerivAt f 0 x := (hasDerivAt_const x (1 : ℝ)).congr_of_eventuallyEq hev
       exact ⟨h1.differentiableAt, h1.deriv⟩
   have h1m1 := h f hd 1 (-1) (by norm_num) (by norm_num)
@@ -292,7 +292,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
       calc Real.sqrt |a - b| < Real.sqrt ((ε / 2) ^ 2) := Real.sqrt_lt_sqrt (abs_nonneg _) hab
         _ = ε / 2 := Real.sqrt_sq (by linarith)
     linarith
-  have huc_g : UniformContinuous g := h f g huc_f hfg hgf
+  have huc_g : UniformContinuous g := h f g huc_f hgf hfg
   rcases Metric.uniformContinuous_iff.mp huc_g 1 (by norm_num) with ⟨δ, hδ, hδp⟩
   let x : ℝ := max (2 / δ) 0 + 1
   let y : ℝ := x + δ / 2

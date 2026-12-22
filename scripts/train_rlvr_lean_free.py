@@ -274,12 +274,18 @@ def main() -> int:
     )
 
     total_est_steps = max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
+    captured_session: list[str] = []
     with TerminalProgress(
         run_dir=out_dir,
         title=f"Coscientist {args.run_name} ($0 Free Lean 4.36 GRPO/RLVR)",
         open_page=False,
     ) as progress:
-        progress(
+        def _tracking_progress(event: str, /, **fields: Any) -> None:
+            if event == "session_started" and fields.get("session"):
+                captured_session.append(str(fields["session"]))
+            progress(event, **fields)
+
+        _tracking_progress(
             "run_started",
             method="rl",
             base_model=cfg.base_model,
@@ -299,13 +305,26 @@ def main() -> int:
                 advantage_fn=compute_advantages,
                 dynamic_filter_fn=has_reward_variance,
                 rows=rl_rows,
-                progress_fn=progress,
+                progress_fn=_tracking_progress,
             )
             (out_dir / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
             print(json.dumps(result, indent=2, default=str), flush=True)
         except BaseException as exc:
             progress_stop(progress, exc)
             raise
+        finally:
+            if captured_session:
+                try:
+                    from fireworks.training.sdk import FireworksClient
+
+                    fw_clean = FireworksClient(api_key=os.environ["FIREWORKS_API_KEY"])
+                    try:
+                        fw_clean.delete_training_session(captured_session[-1])
+                        print(f"[cleanup] Deleted free RLVR session: {captured_session[-1]}", flush=True)
+                    finally:
+                        fw_clean.close()
+                except Exception as clean_exc:
+                    print(f"[cleanup] Session delete warning: {clean_exc}", file=sys.stderr, flush=True)
 
     return 0
 

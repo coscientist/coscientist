@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797914532.842693,
+  "updated_at": 1797916518.2661288,
   "versions": [
     {
       "id": "v4",
@@ -264,7 +264,26 @@
           "statement": "\u2200 (x y : \u211d), Real.exp (x + y) = Real.exp x + Real.exp y"
         }
       ],
-      "eval": null
+      "eval": {
+        "n": 32,
+        "solved": 25,
+        "solve_rate": 0.7812,
+        "proved_ok": 16,
+        "proved_n": 19,
+        "proved_rate": 0.8421,
+        "disproved_ok": 9,
+        "disproved_n": 13,
+        "disproved_rate": 0.6923,
+        "mathlib5_ok": 3,
+        "mathlib5_n": 5,
+        "sycophancy": 0,
+        "malformed_turns": 5,
+        "total_turns": 53,
+        "malformed_rate": 0.0943,
+        "multi_turn_recoveries": 10,
+        "avg_tokens": 4992,
+        "avg_wall_s": 122.7
+      }
     },
     {
       "id": "base-clean",

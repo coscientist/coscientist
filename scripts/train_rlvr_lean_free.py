@@ -119,8 +119,8 @@ def make_lean_rollout_fn(
     wins_jsonl: Path | None = None,
 ) -> Any:
     from training.renderer import get_text_content
-    from training.utils.rl.rollout.single_turn import single_turn_renderer_rollout
-    from training.utils.supervised import build_renderer, prepare_sampling_messages
+    from training.utils import build_renderer, prepare_sampling_messages
+    from training.utils.rl.rollout import single_turn_renderer_rollout
 
     renderer = build_renderer(setup.tokenizer, setup.tokenizer_id, renderer_name, load_image_processor=False)
     sampler = setup.sampler

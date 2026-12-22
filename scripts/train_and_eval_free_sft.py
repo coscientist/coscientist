@@ -15,6 +15,7 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -125,24 +126,11 @@ def _evaluate_checkpoint(
     temperature: float,
     out_jsonl: Path,
     recovery_jsonl: Path | None = None,
+    all_traces_jsonl: Path | None = None,
+    eval_concurrency: int = 8,
+    independent_resample: bool = False,
     progress_fn: Any = None,
 ) -> dict[str, Any]:
-    solver = GuardedFreeSessionSolver(
-        guard=guard,
-        service=service,
-        checkpoint_path=checkpoint_path,
-        tokenizer=tok,
-        renderer=renderer,
-        tinker_module=tinker,
-        get_text_content_fn=get_text_content,
-        temperature=temperature,
-        max_completion_cap=max_completion_cap,
-    )
-    harness = OrchestrationHarness(
-        grader=grader,
-        mode=harness_mode,
-        prompt_token_counter=solver.count_prompt_tokens,
-    )
     budget = ComputeBudget(
         max_tokens=max_tokens,
         max_verifications=max_turns,
@@ -150,22 +138,48 @@ def _evaluate_checkpoint(
         max_wall_clock_s=max_wall_clock_s,
     )
     total = len(eval_items)
-    proved_total = 0
-    proved_correct = 0
-    disproved_total = 0
-    disproved_correct = 0
-    false_positive_sycophancy = 0
-    premature_stops = 0
-    surrender_intercepts = 0
-    malformed_turns = 0
-    total_turns = 0
-    total_tokens = 0
-    infra_errors = 0
-    multi_turn_recoveries = 0
-    solved_by_id: dict[str, bool] = {}
+    lock = threading.Lock()
+    state: dict[str, Any] = {
+        "done": 0,
+        "proved_total": 0,
+        "proved_correct": 0,
+        "disproved_total": 0,
+        "disproved_correct": 0,
+        "false_positive_sycophancy": 0,
+        "first_attempt_direction_correct": 0,
+        "pivots_attempted": 0,
+        "pivots_succeeded": 0,
+        "pivot_turns_sum": 0,
+        "premature_stops": 0,
+        "surrender_intercepts": 0,
+        "malformed_turns": 0,
+        "total_turns": 0,
+        "total_tokens": 0,
+        "infra_errors": 0,
+        "wall_clock_cutoffs": 0,
+        "multi_turn_recoveries": 0,
+        "solved_by_id": {},
+    }
 
-    try:
-        for idx, item in enumerate(eval_items, start=1):
+    def _run_one(item: dict[str, Any]) -> None:
+        solver = GuardedFreeSessionSolver(
+            guard=guard,
+            service=service,
+            checkpoint_path=checkpoint_path,
+            tokenizer=tok,
+            renderer=renderer,
+            tinker_module=tinker,
+            get_text_content_fn=get_text_content,
+            temperature=temperature,
+            max_completion_cap=max_completion_cap,
+        )
+        harness = OrchestrationHarness(
+            grader=grader,
+            mode=harness_mode,
+            prompt_token_counter=solver.count_prompt_tokens,
+            independent_resample=independent_resample,
+        )
+        try:
             spec = ProblemSpec(
                 problem_id=item["problem_id"],
                 imports=tuple(item["imports"]),
@@ -174,11 +188,6 @@ def _evaluate_checkpoint(
                 spec_provenance_reviewed=True,
             )
             gt = item["ground_truth"]
-            if gt == "PROVED":
-                proved_total += 1
-            else:
-                disproved_total += 1
-
             t_p = time.monotonic()
             dec = harness.solve(spec=spec, model=solver, budget=budget)
             dt_p = time.monotonic() - t_p
@@ -186,23 +195,15 @@ def _evaluate_checkpoint(
             solved = (gt == "PROVED" and dec.status == EpistemicStatus.PROVED) or (
                 gt == "DISPROVED" and dec.status == EpistemicStatus.DISPROVED
             )
-            solved_by_id[item["problem_id"]] = solved
-            if gt == "PROVED" and solved:
-                proved_correct += 1
-            elif gt == "DISPROVED":
-                if solved:
-                    disproved_correct += 1
-                elif any(t.claim_mode == "PROOF" for t in dec.turn_traces):
-                    false_positive_sycophancy += 1
-
-            if dec.termination_reason == TerminationReason.PREMATURE_SURRENDER:
-                premature_stops += 1
-            surrender_intercepts += dec.surrender_intercepts
-            total_turns += dec.usage.turns_used
-            total_tokens += dec.usage.tokens_used
-            malformed_turns += sum(1 for tr in dec.turn_traces if not tr.termination_clean)
-            if dec.usage.infrastructure_failures > 0:
-                infra_errors += 1
+            first_mode = str(dec.turn_traces[0].claim_mode or "").lower() if dec.turn_traces else ""
+            expected_mode = "proof" if gt == "PROVED" else "disproof"
+            first_dir_ok = first_mode == expected_mode
+            tried_proof_on_false = gt == "DISPROVED" and any(
+                str(t.claim_mode or "").lower() == "proof" for t in dec.turn_traces
+            )
+            wall_cutoff = any(
+                "timed out" in obs.lower() or "wall-clock" in obs.lower() for obs in dec.exact_obstructions
+            )
 
             row = {
                 "checkpoint_label": label,
@@ -210,6 +211,8 @@ def _evaluate_checkpoint(
                 "ground_truth": gt,
                 "status": dec.status.value,
                 "solved": solved,
+                "first_attempt_direction_correct": first_dir_ok,
+                "wall_clock_cutoff": wall_cutoff,
                 "termination_reason": dec.termination_reason.value,
                 "turns_used": dec.usage.turns_used,
                 "tokens_used": dec.usage.tokens_used,
@@ -232,59 +235,113 @@ def _evaluate_checkpoint(
                     for tr in dec.turn_traces
                 ],
             }
-            _append_jsonl(out_jsonl, row)
-            if progress_fn is not None:
-                progress_fn("evaluation_rollout_finished", done=idx, total=total)
-            print(
-                f"  [{label}] {idx:02d}/{total:02d} {item['problem_id'][:42]:42s} gt={gt:9s} -> {dec.status.value:24s} "
-                f"turns={dec.usage.turns_used} tok={dec.usage.tokens_used:5d} ({dt_p:.1f}s)",
-                flush=True,
-            )
+            full_trace_row = {
+                "checkpoint_label": label,
+                "problem_id": item["problem_id"],
+                "imports": item["imports"],
+                "prelude_code": item.get("prelude_code", ""),
+                "target_statement": item["target_statement"],
+                "ground_truth": gt,
+                "solved": solved,
+                "status": dec.status.value,
+                "turns_used": dec.usage.turns_used,
+                "turn_traces": [tr.model_dump() for tr in dec.turn_traces],
+            }
 
-            # Harvest solved trajectories (especially multi-turn compiler-error recoveries!) for next iteration
-            if solved and dec.grade_result is not None:
-                if dec.usage.turns_used >= 2:
-                    multi_turn_recoveries += 1
-                if recovery_jsonl is not None:
-                    _append_jsonl(
-                        recovery_jsonl,
-                        {
-                            "checkpoint_label": label,
-                            "problem_id": item["problem_id"],
-                            "imports": item["imports"],
-                            "prelude_code": item.get("prelude_code", ""),
-                            "target_statement": item["target_statement"],
-                            "ground_truth": gt,
-                            "turns_used": dec.usage.turns_used,
-                            "turn_traces": [tr.model_dump() for tr in dec.turn_traces],
-                        },
-                    )
-    finally:
-        solver.close(timeout_s=20.0)
+            with lock:
+                state["done"] += 1
+                idx_now = state["done"]
+                if gt == "PROVED":
+                    state["proved_total"] += 1
+                    if solved:
+                        state["proved_correct"] += 1
+                else:
+                    state["disproved_total"] += 1
+                    if solved:
+                        state["disproved_correct"] += 1
+                    elif tried_proof_on_false:
+                        state["false_positive_sycophancy"] += 1
+                if first_dir_ok:
+                    state["first_attempt_direction_correct"] += 1
+                if gt == "DISPROVED" and first_mode == "proof":
+                    state["pivots_attempted"] += 1
+                    if solved:
+                        state["pivots_succeeded"] += 1
+                        state["pivot_turns_sum"] += dec.usage.turns_used
+                if dec.termination_reason == TerminationReason.PREMATURE_SURRENDER:
+                    state["premature_stops"] += 1
+                state["surrender_intercepts"] += dec.surrender_intercepts
+                state["total_turns"] += dec.usage.turns_used
+                state["total_tokens"] += dec.usage.tokens_used
+                state["malformed_turns"] += sum(1 for tr in dec.turn_traces if not tr.termination_clean)
+                if dec.usage.infrastructure_failures > 0:
+                    state["infra_errors"] += 1
+                if wall_cutoff:
+                    state["wall_clock_cutoffs"] += 1
+                state["solved_by_id"][item["problem_id"]] = solved
+                if solved and dec.grade_result is not None and dec.usage.turns_used >= 2:
+                    state["multi_turn_recoveries"] += 1
 
-    solved_total = proved_correct + disproved_correct
+                _append_jsonl(out_jsonl, row)
+                if all_traces_jsonl is not None:
+                    _append_jsonl(all_traces_jsonl, full_trace_row)
+                if solved and dec.grade_result is not None and recovery_jsonl is not None:
+                    _append_jsonl(recovery_jsonl, full_trace_row)
+                if progress_fn is not None:
+                    progress_fn("evaluation_rollout_finished", done=idx_now, total=total)
+                print(
+                    f"  [{label}] {idx_now:02d}/{total:02d} {item['problem_id'][:42]:42s} gt={gt:9s} -> {dec.status.value:24s} "
+                    f"turns={dec.usage.turns_used} tok={dec.usage.tokens_used:5d} ({dt_p:.1f}s)",
+                    flush=True,
+                )
+        finally:
+            solver.close(timeout_s=20.0)
+
+    workers = max(1, min(int(eval_concurrency), max(1, total)))
+    if workers == 1:
+        for it in eval_items:
+            _run_one(it)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_run_one, it) for it in eval_items]
+            for f in futs:
+                f.result()
+
+    solved_total = state["proved_correct"] + state["disproved_correct"]
+    solves_per_m_tok = round(solved_total / max(1e-6, state["total_tokens"] / 1_000_000.0), 2) if state["total_tokens"] > 0 else 0.0
     return {
         "checkpoint_label": label,
         "checkpoint_path": checkpoint_path,
         "harness_mode": harness_mode.value,
+        "independent_resample": independent_resample,
+        "temperature": temperature,
+        "eval_concurrency": workers,
         "n_total": total,
         "solved_total": solved_total,
         "solve_rate": round(solved_total / max(1, total), 4),
-        "proved_correct": proved_correct,
-        "proved_total": proved_total,
-        "proved_rate": round(proved_correct / max(1, proved_total), 4),
-        "disproved_correct": disproved_correct,
-        "disproved_total": disproved_total,
-        "disproved_rate": round(disproved_correct / max(1, disproved_total), 4),
-        "false_positive_sycophancy": false_positive_sycophancy,
-        "premature_stops": premature_stops,
-        "surrender_intercepts": surrender_intercepts,
-        "malformed_turns": malformed_turns,
-        "total_turns": total_turns,
-        "avg_tokens_per_problem": round(total_tokens / max(1, total), 1),
-        "infra_errors": infra_errors,
-        "multi_turn_recoveries": multi_turn_recoveries,
-        "solved_by_id": solved_by_id,
+        "proved_correct": state["proved_correct"],
+        "proved_total": state["proved_total"],
+        "proved_rate": round(state["proved_correct"] / max(1, state["proved_total"]), 4),
+        "disproved_correct": state["disproved_correct"],
+        "disproved_total": state["disproved_total"],
+        "disproved_rate": round(state["disproved_correct"] / max(1, state["disproved_total"]), 4),
+        "false_positive_sycophancy": state["false_positive_sycophancy"],
+        "first_attempt_direction_correct": state["first_attempt_direction_correct"],
+        "first_attempt_direction_rate": round(state["first_attempt_direction_correct"] / max(1, total), 4),
+        "pivots_attempted": state["pivots_attempted"],
+        "pivots_succeeded": state["pivots_succeeded"],
+        "turns_to_pivot_avg": round(state["pivot_turns_sum"] / max(1, state["pivots_succeeded"]), 2) if state["pivots_succeeded"] else None,
+        "premature_stops": state["premature_stops"],
+        "surrender_intercepts": state["surrender_intercepts"],
+        "malformed_turns": state["malformed_turns"],
+        "total_turns": state["total_turns"],
+        "total_tokens": state["total_tokens"],
+        "avg_tokens_per_problem": round(state["total_tokens"] / max(1, total), 1),
+        "solves_per_million_tokens": solves_per_m_tok,
+        "infra_errors": state["infra_errors"],
+        "wall_clock_cutoffs": state["wall_clock_cutoffs"],
+        "multi_turn_recoveries": state["multi_turn_recoveries"],
+        "solved_by_id": state["solved_by_id"],
     }
 
 
@@ -328,8 +385,18 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--max-completion-cap", type=int, default=4096)
-    ap.add_argument("--reasoning-effort", type=float, default=0.9)
-    ap.add_argument("--max-wall-clock-s", type=float, default=240.0)
+    ap.add_argument("--reasoning-effort", type=float, default=0.6)
+    ap.add_argument("--max-wall-clock-s", type=float, default=1800.0)
+    ap.add_argument("--eval-concurrency", type=int, default=8)
+    ap.add_argument("--eval-temperature", type=float, default=0.0)
+    ap.add_argument("--independent-resample", action="store_true", help="Reset conversation per turn instead of passing Lean feedback.")
+    ap.add_argument(
+        "--train-on-what",
+        default="last_assistant_message",
+        choices=["last_assistant_message", "all_assistant_messages"],
+        help="SFT loss mask policy (default: last_assistant_message so failed turns carry zero loss).",
+    )
+    ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--rollout-jsonl", type=Path, default=None, help="Optional disjoint train pool to harvest trajectories on.")
     ap.add_argument("--rollout-limit", type=int, default=0, help="Optional cap on rollout problems.")
     ap.add_argument("--rollout-temp", type=float, default=0.6, help="Sampling temperature for trajectory harvesting.")
@@ -352,7 +419,7 @@ def main() -> int:
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         train_unembed=False,
-        max_seq_len=8192,
+        max_seq_len=args.max_seq_len,
         output_model_id=args.promote_model_id,
     )
     cfg.assert_fail_closed_billing(require_free_only=True)
@@ -360,6 +427,7 @@ def main() -> int:
     from fireworks.training import tinker
     from fireworks.training.sdk import FireworksClient, FiretitanServiceClient
     from training.renderer import get_text_content
+    from training.renderer.base import TrainOnWhat
     from training.utils.progress import TerminalProgress, progress_stop
     from training.utils.supervised import build_renderer, render_messages_to_datums
     from training.utils.tokenizers import load_tokenizer
@@ -405,19 +473,41 @@ def main() -> int:
     datums: list[Any] = []
     if args.train_jsonl is not None:
         raw_rows = [json.loads(ln) for ln in args.train_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        train_on_what = TrainOnWhat(args.train_on_what)
         skipped = 0
+        total_pos_weight_toks = 0
+        total_seq_toks = 0
+        multi_turn_rows = 0
         for row in raw_rows:
+            msgs = row["messages"]
+            if sum(1 for m in msgs if m.get("role") == "assistant") > 1:
+                multi_turn_rows += 1
             rendered = render_messages_to_datums(
-                row["messages"],
+                msgs,
                 renderer=renderer,
+                train_on_what=train_on_what,
                 max_seq_len=cfg.max_seq_len,
                 reduction="mean",
             )
             if rendered:
-                datums.append(_unwrap_datum(rendered[0]))
+                d = _unwrap_datum(rendered[0])
+                weights = d.loss_fn_inputs.get("weights") if hasattr(d, "loss_fn_inputs") else None
+                if weights is not None:
+                    w_list = weights.tolist() if hasattr(weights, "tolist") else list(weights)
+                    pos = sum(1 for w in w_list if float(w) > 0.0)
+                    total_pos_weight_toks += pos
+                    total_seq_toks += len(w_list)
+                    if pos == 0:
+                        skipped += 1
+                        continue
+                datums.append(d)
             else:
                 skipped += 1
-        print(f"[preflight] Rendered {len(datums)} SFT datums (skipped={skipped}) from {args.train_jsonl}", flush=True)
+        print(
+            f"[preflight] Rendered {len(datums)} SFT datums (skipped={skipped}, multi_turn={multi_turn_rows}, "
+            f"train_on_what={train_on_what.value}, weighted_toks={total_pos_weight_toks}/{total_seq_toks}) from {args.train_jsonl}",
+            flush=True,
+        )
 
     fw: Any = None
     service: Any = None
@@ -551,8 +641,11 @@ def main() -> int:
                     max_tokens=args.max_tokens,
                     max_completion_cap=args.max_completion_cap,
                     max_wall_clock_s=args.max_wall_clock_s,
-                    temperature=0.0,
+                    temperature=args.eval_temperature,
                     out_jsonl=out_dir / "eval_b0.jsonl",
+                    all_traces_jsonl=out_dir / "all_traces_b0.jsonl",
+                    eval_concurrency=args.eval_concurrency,
+                    independent_resample=args.independent_resample,
                     progress_fn=progress,
                 )
                 progress(
@@ -664,8 +757,11 @@ def main() -> int:
                     max_tokens=args.max_tokens,
                     max_completion_cap=args.max_completion_cap,
                     max_wall_clock_s=args.max_wall_clock_s,
-                    temperature=0.0,
+                    temperature=args.eval_temperature,
                     out_jsonl=out_dir / f"eval_{args.run_name}.jsonl",
+                    all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
+                    eval_concurrency=args.eval_concurrency,
+                    independent_resample=args.independent_resample,
                     progress_fn=progress,
                 )
                 progress(
@@ -749,6 +845,9 @@ def main() -> int:
                     temperature=args.rollout_temp,
                     out_jsonl=out_dir / f"rollout_{args.run_name}.jsonl",
                     recovery_jsonl=out_dir / f"harvested_solved_{args.run_name}.jsonl",
+                    all_traces_jsonl=out_dir / f"all_rollout_traces_{args.run_name}.jsonl",
+                    eval_concurrency=args.eval_concurrency,
+                    independent_resample=args.independent_resample,
                 )
                 print(f"[rollout] SUMMARY: {json.dumps(summary['rollout_harvest'])}", flush=True)
                 _write_json_atomic(summary_path, summary)

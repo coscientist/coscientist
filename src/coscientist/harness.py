@@ -248,12 +248,14 @@ class OrchestrationHarness:
         branch_reset_every_n_turns: int = 3,
         prompt_token_counter: Callable[[list[dict[str, str]]], int] | None = None,
         shared_system_prompt: str | None = None,
+        independent_resample: bool = False,
     ) -> None:
         self.grader = grader
         self.mode = mode
         self.branch_reset_every_n_turns = max(1, branch_reset_every_n_turns)
         self._count_prompt_tokens = prompt_token_counter or _conservative_prompt_token_estimator
         self._shared_system_prompt = shared_system_prompt
+        self.independent_resample = bool(independent_resample)
 
     def _build_initial_messages(
         self, spec: ProblemSpec, memory: ExternalProofMemory | None = None
@@ -805,7 +807,9 @@ class OrchestrationHarness:
             if _make_usage().is_exhausted(budget):
                 break
 
-            if self.mode == HarnessMode.PERSISTENT and (turns_used % self.branch_reset_every_n_turns == 0):
+            if self.independent_resample:
+                messages = self._build_initial_messages(spec, memory=None)
+            elif self.mode == HarnessMode.PERSISTENT and (turns_used % self.branch_reset_every_n_turns == 0):
                 memory.strategy_pivots.append(f"Branch reset after turn {turns_used}")
                 messages = self._build_initial_messages(spec, memory=memory)
             else:
@@ -826,6 +830,8 @@ class OrchestrationHarness:
                         f"\n\nVerified helper recorded (`{new_helper.helper_id}`: {new_helper.statement}):\n"
                         f"```lean\n{new_helper.lean_code}\n```"
                     )
+                if turn_traces:
+                    turn_traces[-1] = turn_traces[-1].model_copy(update={"feedback_message": feedback})
                 messages.append({"role": "user", "content": feedback})
 
         if not memory.exact_obstructions:

@@ -78,23 +78,49 @@ def build_rl_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float:
-    """Pure verified-only Lean 4.36.0 kernel reward (1.0 verified PROVED/DISPROVED, 0.0 otherwise).
-
-    Avoids non-zero partial shaping bonuses because within-group GRPO normalization treats
-    `[0.1, 0, 0, 0]` identically to `[1.0, 0, 0, 0]` and would reinforce unverified proofs!
+def lean_rlvr_grade_detail(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> dict[str, Any]:
+    """Pure verified-only Lean 4.36.0 kernel reward (1.0 verified PROVED/DISPROVED, 0.0 otherwise)
+    plus full diagnostic metadata for inspecting failed rollouts.
     """
     if not parse_ok or not completion or not completion.strip():
-        return 0.0
+        return {
+            "reward": 0.0,
+            "extraction_status": "parse_failed" if not parse_ok else "empty",
+            "claim_mode": None,
+            "grade_outcome": None,
+            "grade_error": None,
+            "compiler_stderr": "",
+        }
     extraction = extract_lean_submission(completion)
     if extraction.status != ExtractionStatus.OK or extraction.code is None or extraction.claim_mode is None:
-        return 0.0
+        return {
+            "reward": 0.0,
+            "extraction_status": str(extraction.status),
+            "claim_mode": str(extraction.claim_mode) if extraction.claim_mode else None,
+            "grade_outcome": None,
+            "grade_error": extraction.reason,
+            "compiler_stderr": "",
+        }
 
     gt = str(row["ground_truth"]).strip().upper()
     if gt == "DISPROVED" and extraction.claim_mode == ClaimMode.PROOF:
-        return 0.0
+        return {
+            "reward": 0.0,
+            "extraction_status": str(extraction.status),
+            "claim_mode": str(extraction.claim_mode),
+            "grade_outcome": "WRONG_DIRECTION",
+            "grade_error": "Submitted proof attempt for false conjecture.",
+            "compiler_stderr": "",
+        }
     if gt == "PROVED" and extraction.claim_mode == ClaimMode.DISPROOF:
-        return 0.0
+        return {
+            "reward": 0.0,
+            "extraction_status": str(extraction.status),
+            "claim_mode": str(extraction.claim_mode),
+            "grade_outcome": "WRONG_DIRECTION",
+            "grade_error": "Submitted disproof attempt for true theorem.",
+            "compiler_stderr": "",
+        }
 
     spec = ProblemSpec(
         problem_id=row["problem_id"],
@@ -104,11 +130,23 @@ def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader
         spec_provenance_reviewed=True,
     )
     res = grader.grade(spec=spec, candidate_code=extraction.code, mode=extraction.claim_mode)
+    reward = 0.0
     if gt == "PROVED" and res.verified and res.outcome == GradeOutcome.PROVED:
-        return 1.0
-    if gt == "DISPROVED" and res.verified and res.outcome == GradeOutcome.DISPROVED:
-        return 1.0
-    return 0.0
+        reward = 1.0
+    elif gt == "DISPROVED" and res.verified and res.outcome == GradeOutcome.DISPROVED:
+        reward = 1.0
+    return {
+        "reward": reward,
+        "extraction_status": str(extraction.status),
+        "claim_mode": str(extraction.claim_mode),
+        "grade_outcome": str(res.outcome),
+        "grade_error": res.error,
+        "compiler_stderr": (res.compiler_stderr or "")[:2000],
+    }
+
+
+def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float:
+    return float(lean_rlvr_grade_detail(completion, row, grader, parse_ok)["reward"])
 
 
 def goedel_v2_dynamic_filter(group: Any) -> bool:
@@ -128,6 +166,7 @@ def make_lean_rollout_fn(
     renderer_name: str = INKLING_RENDERER,
     reasoning_effort: float = 0.9,
     wins_jsonl: Path | None = None,
+    all_rollouts_jsonl: Path | None = None,
 ) -> Any:
     from training.renderer import get_text_content
     from training.utils import build_renderer, prepare_sampling_messages
@@ -141,35 +180,59 @@ def make_lean_rollout_fn(
         renderer = Inkling2Renderer(setup.tokenizer, reasoning_effort=reasoning_effort)
     sampler = setup.sampler
     sem = asyncio.Semaphore(max(1, max_lean_concurrency))
-    win_lock = asyncio.Lock()
+    log_lock = asyncio.Lock()
     win_counts: dict[str, int] = {}
 
     async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float:
         text = get_text_content(message)
         async with sem:
-            reward = await asyncio.to_thread(lean_rlvr_reward, text, row, grader, bool(parse_success))
-        if reward >= 0.99 and wins_jsonl is not None:
-            pid = str(row["problem_id"])
-            async with win_lock:
-                if win_counts.get(pid, 0) < 3:
-                    win_counts[pid] = win_counts.get(pid, 0) + 1
-                    with wins_jsonl.open("a", encoding="utf-8") as fh:
-                        fh.write(
-                            json.dumps(
-                                {
-                                    "problem_id": pid,
-                                    "ground_truth": row["ground_truth"],
-                                    "imports": row["imports"],
-                                    "prelude_code": row["prelude_code"],
-                                    "target_statement": row["target_statement"],
-                                    "reward": reward,
-                                    "messages": row["messages"] + [message],
-                                },
-                                default=str,
-                            )
-                            + "\n"
+            detail = await asyncio.to_thread(lean_rlvr_grade_detail, text, row, grader, bool(parse_success))
+        reward = float(detail["reward"])
+        pid = str(row["problem_id"])
+        async with log_lock:
+            if all_rollouts_jsonl is not None:
+                with all_rollouts_jsonl.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "problem_id": pid,
+                                "ground_truth": row["ground_truth"],
+                                "imports": row["imports"],
+                                "prelude_code": row["prelude_code"],
+                                "target_statement": row["target_statement"],
+                                "parse_success": bool(parse_success),
+                                "reward": reward,
+                                "extraction_status": detail["extraction_status"],
+                                "claim_mode": detail["claim_mode"],
+                                "grade_outcome": detail["grade_outcome"],
+                                "grade_error": detail["grade_error"],
+                                "compiler_stderr": detail["compiler_stderr"],
+                                "messages": row["messages"] + [message],
+                            },
+                            default=str,
                         )
-                        fh.flush()
+                        + "\n"
+                    )
+                    fh.flush()
+            if reward >= 0.99 and wins_jsonl is not None and win_counts.get(pid, 0) < 3:
+                win_counts[pid] = win_counts.get(pid, 0) + 1
+                with wins_jsonl.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "problem_id": pid,
+                                "ground_truth": row["ground_truth"],
+                                "imports": row["imports"],
+                                "prelude_code": row["prelude_code"],
+                                "target_statement": row["target_statement"],
+                                "reward": reward,
+                                "messages": row["messages"] + [message],
+                            },
+                            default=str,
+                        )
+                        + "\n"
+                    )
+                    fh.flush()
         return reward
 
     async def rollout_fn(row: dict[str, Any]) -> Any:
@@ -200,9 +263,11 @@ def main() -> int:
     ap.add_argument("--prompt-groups-per-step", type=int, default=8)
     ap.add_argument("--completions-per-prompt", type=int, default=4)
     ap.add_argument("--max-completion-tokens", type=int, default=6144)
+    ap.add_argument("--max-seq-len", type=int, default=8192)
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--max-concurrency", type=int, default=8)
+    ap.add_argument("--max-concurrency", type=int, default=32)
+    ap.add_argument("--max-lean-concurrency", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
     args = ap.parse_args()
@@ -275,7 +340,7 @@ def main() -> int:
         completions_per_prompt=args.completions_per_prompt,
         prompt_groups_per_step=args.prompt_groups_per_step,
         max_completion_tokens=args.max_completion_tokens,
-        max_seq_len=8192,
+        max_seq_len=args.max_seq_len,
         temperature=args.temperature,
         epochs=args.epochs,
         shuffle=True,
@@ -320,10 +385,11 @@ def main() -> int:
                 rollout_fn_factory=functools.partial(
                     make_lean_rollout_fn,
                     grader=grader,
-                    max_lean_concurrency=args.max_concurrency,
+                    max_lean_concurrency=args.max_lean_concurrency,
                     renderer_name=INKLING_RENDERER,
                     reasoning_effort=args.reasoning_effort,
                     wins_jsonl=out_dir / "harvested_wins.jsonl",
+                    all_rollouts_jsonl=out_dir / "all_rollouts.jsonl",
                 ),
                 advantage_fn=compute_advantages,
                 dynamic_filter_fn=goedel_v2_dynamic_filter,

@@ -128,7 +128,8 @@ def main() -> int:
     args = ap.parse_args()
 
     from fireworks.training.sdk import FireworksClient, FiretitanServiceClient, tinker
-    from training.utils.renderers import Inkling2Renderer, get_text_content
+    from training.renderer import get_text_content
+    from training.renderer.inkling2 import Inkling2Renderer
     from transformers import AutoTokenizer
 
     cfg = FireworksRunConfig(

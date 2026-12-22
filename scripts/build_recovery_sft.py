@@ -56,24 +56,30 @@ def _trajectory_to_chat_messages(row: dict[str, Any]) -> list[dict[str, str]] | 
         {"role": "user", "content": _initial_user_msg(row)},
     ]
 
-    # Include up to the last 2 failed turns + their real Lean 4.36.0 compiler feedback
+    # Include up to the last 2 failed turns + their EXACT Lean 4.36.0 compiler feedback + lemma hints
     prior = traces[:-1][-2:]
+    prior_codes: set[str] = set()
     for tr in prior:
         prior_text = (tr.get("text") or "").strip()
         if not prior_text:
             continue
+        prior_codes.add(" ".join(prior_text.split()))
         messages.append({"role": "assistant", "content": prior_text})
-        outcome = tr.get("grade_outcome") or tr.get("extraction_status") or "REJECTED"
-        err = (tr.get("grade_error") or "Submission rejected by Lean 4 grader.").strip()[:900]
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    f"Trusted Lean 4 Grader rejected attempt ({outcome}):\n{err}\n\n"
-                    "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
-                ),
-            }
-        )
+        exact_feedback = (tr.get("feedback_message") or "").strip()
+        if exact_feedback:
+            user_feedback = exact_feedback
+        else:
+            outcome = tr.get("grade_outcome") or tr.get("extraction_status") or "REJECTED"
+            err = (tr.get("grade_error") or "Submission rejected by Lean 4 grader.").strip()[:2000]
+            user_feedback = (
+                f"Trusted Lean 4 Grader rejected attempt ({outcome}):\n{err}\n\n"
+                "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
+            )
+        messages.append({"role": "user", "content": user_feedback})
+
+    # Drop degenerate pseudo-recoveries where the final text repeats a failed turn verbatim.
+    if prior and " ".join(final_text.split()) in prior_codes:
+        return None
 
     messages.append({"role": "assistant", "content": final_text})
     return messages
@@ -81,7 +87,7 @@ def _trajectory_to_chat_messages(row: dict[str, Any]) -> list[dict[str, str]] | 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build multi-turn error-recovery SFT dataset from harvested rollouts.")
-    ap.add_argument("--base-chat-jsonl", type=Path, required=True, help="Prior SFT chat JSONL to retain.")
+    ap.add_argument("--base-chat-jsonl", type=Path, default=None, help="Optional prior SFT chat JSONL to retain.")
     ap.add_argument("--harvest-jsonl", type=Path, nargs="+", required=True, help="Harvested solved rollout JSONL file(s).")
     ap.add_argument("--eval-jsonl", type=Path, required=True, help="Frozen held-out eval JSONL (enforced zero overlap!).")
     ap.add_argument("--out-jsonl", type=Path, required=True, help="Combined output SFT chat JSONL.")
@@ -93,11 +99,15 @@ def main() -> int:
         for ln in args.eval_jsonl.read_text(encoding="utf-8").splitlines()
         if ln.strip()
     }
-    base_rows = [
-        json.loads(ln)
-        for ln in args.base_chat_jsonl.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    base_rows = (
+        [
+            json.loads(ln)
+            for ln in args.base_chat_jsonl.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        if args.base_chat_jsonl is not None
+        else []
+    )
 
     added_single = 0
     added_recovery = 0

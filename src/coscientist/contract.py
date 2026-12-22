@@ -91,6 +91,7 @@ class TurnTrace(BaseModel):
     claim_mode: str | None = None
     grade_outcome: str | None = None
     grade_error: str | None = None
+    feedback_message: str | None = None
     infrastructure_failure: bool = False
 
     @field_validator("completion_logprobs", mode="before")

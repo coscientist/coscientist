@@ -26,11 +26,12 @@ import concurrent.futures
 import functools
 import json
 import os
+import random
 import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -170,13 +171,152 @@ def goedel_v2_dynamic_filter(group: Any) -> bool:
     return wins > 0 and (wins / len(rewards)) <= 0.75
 
 
+def _rollout_entropy_and_len(run: Any) -> tuple[int | None, float | None, str | None]:
+    segs = getattr(run, "segments", None) or []
+    if not segs:
+        return None, None, None
+    seg = segs[0]
+    active_lps = [float(lp) for lp, m in zip(seg.logprobs, seg.loss_mask) if m]
+    if not active_lps:
+        return 0, None, getattr(seg, "finish_reason", None)
+    return len(active_lps), round(-sum(active_lps) / len(active_lps), 5), getattr(seg, "finish_reason", None)
+
+
+def _paired_prompt_bootstrap_lo95(
+    base_rates: list[float],
+    cur_rates: list[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> float:
+    n = min(len(base_rates), len(cur_rates))
+    if n == 0:
+        return 0.0
+    diffs = [cur_rates[i] - base_rates[i] for i in range(n)]
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_boot):
+        s = 0.0
+        for _ in range(n):
+            s += diffs[rng.randrange(n)]
+        means.append(s / n)
+    means.sort()
+    return round(means[int(0.025 * len(means))], 4)
+
+
+def make_probe_metrics_fn(
+    *,
+    probes_jsonl: Path,
+    baseline_rates_holder: dict[str, list[float]],
+    step_holder: dict[str, int],
+) -> Any:
+    """Compute exact held-out / probe metrics plus paired prompt-bootstrap 95% CI vs step 0."""
+
+    def metrics_fn(rows: Sequence[Mapping[str, Any]], runs_by_row: list[list[Any]]) -> dict[str, float]:
+        step = int(step_holder.get("step", 0))
+        valid = 0
+        dropped = 0
+        wins = 0
+        truncated = 0
+        prompts_any = 0
+        lps_all: list[float] = []
+        toks_all: list[int] = []
+        per_prompt_rates: list[float] = []
+        per_prompt_detail: list[dict[str, Any]] = []
+
+        for row, runs in zip(rows, runs_by_row):
+            rw_valid = 0
+            rw_wins = 0
+            for run in runs:
+                if run is None or not getattr(run, "segments", None):
+                    dropped += 1
+                    continue
+                valid += 1
+                rw_valid += 1
+                r = float(run.segments[0].reward)
+                if r >= 0.99:
+                    wins += 1
+                    rw_wins += 1
+                tok_n, mean_nlp, fin = _rollout_entropy_and_len(run)
+                if tok_n is not None:
+                    toks_all.append(tok_n)
+                if mean_nlp is not None:
+                    lps_all.append(mean_nlp)
+                if fin == "length":
+                    truncated += 1
+            rate = (rw_wins / rw_valid) if rw_valid > 0 else 0.0
+            if rw_wins > 0:
+                prompts_any += 1
+            per_prompt_rates.append(rate)
+            per_prompt_detail.append(
+                {
+                    "problem_id": str(row.get("problem_id", "")),
+                    "wins": rw_wins,
+                    "valid": rw_valid,
+                    "rate": round(rate, 4),
+                }
+            )
+
+        pass_rate = (wins / valid) if valid > 0 else 0.0
+        mean_tok = (sum(toks_all) / len(toks_all)) if toks_all else 0.0
+        mean_nlp_all = (sum(lps_all) / len(lps_all)) if lps_all else 0.0
+        trunc_rate = (truncated / valid) if valid > 0 else 0.0
+
+        if "step0" not in baseline_rates_holder:
+            baseline_rates_holder["step0"] = list(per_prompt_rates)
+            delta_vs_0 = 0.0
+            boot_lo95 = 0.0
+        else:
+            b0 = baseline_rates_holder["step0"]
+            delta_vs_0 = (sum(per_prompt_rates) / max(1, len(per_prompt_rates))) - (sum(b0) / max(1, len(b0)))
+            boot_lo95 = _paired_prompt_bootstrap_lo95(b0, per_prompt_rates)
+
+        record = {
+            "step": step,
+            "pass_rate": round(pass_rate, 4),
+            "wins": wins,
+            "valid": valid,
+            "dropped": dropped,
+            "prompts_solved_any": prompts_any,
+            "prompts_total": len(rows),
+            "mean_completion_tokens": round(mean_tok, 1),
+            "mean_neg_logprob": round(mean_nlp_all, 5),
+            "truncated_rate": round(trunc_rate, 4),
+            "delta_vs_step0": round(delta_vs_0, 4),
+            "paired_boot_lo95": round(boot_lo95, 4),
+            "per_prompt": per_prompt_detail,
+        }
+        with probes_jsonl.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+            fh.flush()
+        print(
+            f"[probe step={step}] pass={wins}/{valid} ({pass_rate:.3f}) "
+            f"delta={delta_vs_0:+.3f} boot_lo95={boot_lo95:+.3f} "
+            f"any={prompts_any}/{len(rows)} tok={mean_tok:.0f} ent={mean_nlp_all:.4f} trunc={trunc_rate:.3f}",
+            flush=True,
+        )
+        return {
+            "eval/pass_rate": round(pass_rate, 4),
+            "eval/valid_rollouts": float(valid),
+            "eval/dropped_rollouts": float(dropped),
+            "eval/prompts_solved_any": float(prompts_any),
+            "eval/mean_completion_tokens": round(mean_tok, 1),
+            "eval/mean_neg_logprob": round(mean_nlp_all, 5),
+            "eval/truncated_rate": round(trunc_rate, 4),
+            "eval/delta_vs_step0": round(delta_vs_0, 4),
+            "eval/paired_boot_lo95": round(boot_lo95, 4),
+        }
+
+    return metrics_fn
+
+
 def make_lean_rollout_fn(
     setup: Any,
     *,
     grader: TrustedGrader,
-    max_lean_concurrency: int = 8,
+    max_lean_concurrency: int = 12,
     renderer_name: str = INKLING_RENDERER,
-    reasoning_effort: float = 0.9,
+    reasoning_effort: float = 0.6,
     wins_jsonl: Path | None = None,
     all_rollouts_jsonl: Path | None = None,
 ) -> Any:
@@ -195,12 +335,43 @@ def make_lean_rollout_fn(
     log_lock = asyncio.Lock()
     win_counts: dict[str, int] = {}
 
-    async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float | None:
-        text = get_text_content(message)
-        async with sem:
-            detail = await asyncio.to_thread(lean_rlvr_grade_detail, text, row, grader, bool(parse_success))
-        reward_opt = detail["reward"]
+    async def rollout_fn(
+        row: dict[str, Any],
+        *,
+        epoch: int | None = None,
+        cursor_index: int | None = None,
+        row_index: int | None = None,
+        sample_index: int | None = None,
+        evaluation: bool = False,
+    ) -> Any:
+        captured: dict[str, Any] = {}
+        policy_model = str(getattr(sampler, "model", "") or "")
+
+        async def grade(r: dict[str, Any], message: Any, parse_success: bool) -> float | None:
+            text = get_text_content(message)
+            async with sem:
+                detail = await asyncio.to_thread(lean_rlvr_grade_detail, text, r, grader, bool(parse_success))
+            captured["detail"] = detail
+            captured["message"] = message
+            captured["parse_success"] = bool(parse_success)
+            return detail["reward"]
+
+        run = await single_turn_renderer_rollout(
+            row,
+            renderer=renderer,
+            sample_with_prompt_tokens=sampler.sample_with_prompt_tokens,
+            message_builder=lambda r: prepare_sampling_messages(r.get("messages", [])),
+            reward_fn=grade,
+            sample_kwargs=setup.sample_kwargs,
+            tokenizer=setup.tokenizer,
+        )
+        detail = captured.get("detail") or {}
+        message = captured.get("message")
+        parse_success = bool(captured.get("parse_success", False))
+        reward_opt = detail.get("reward")
+        tok_n, mean_nlp, fin_reason = _rollout_entropy_and_len(run) if run is not None else (None, None, None)
         pid = str(row["problem_id"])
+
         async with log_lock:
             if all_rollouts_jsonl is not None:
                 with all_rollouts_jsonl.open("a", encoding="utf-8") as fh:
@@ -212,22 +383,38 @@ def make_lean_rollout_fn(
                                 "imports": row["imports"],
                                 "prelude_code": row["prelude_code"],
                                 "target_statement": row["target_statement"],
-                                "parse_success": bool(parse_success),
+                                "epoch": epoch,
+                                "cursor_index": cursor_index,
+                                "row_index": row_index,
+                                "sample_index": sample_index,
+                                "evaluation": bool(evaluation),
+                                "policy_model": policy_model,
+                                "parse_success": parse_success,
+                                "finish_reason": fin_reason,
+                                "completion_tokens": tok_n,
+                                "mean_neg_logprob": mean_nlp,
                                 "reward": reward_opt,
                                 "infrastructure_failure": bool(detail.get("infrastructure_failure", False)),
-                                "extraction_status": detail["extraction_status"],
-                                "claim_mode": detail["claim_mode"],
-                                "grade_outcome": detail["grade_outcome"],
-                                "grade_error": detail["grade_error"],
-                                "compiler_stderr": detail["compiler_stderr"],
-                                "messages": row["messages"] + [message],
+                                "extraction_status": detail.get("extraction_status"),
+                                "claim_mode": detail.get("claim_mode"),
+                                "grade_outcome": detail.get("grade_outcome"),
+                                "grade_error": detail.get("grade_error"),
+                                "compiler_stderr": detail.get("compiler_stderr", ""),
+                                "messages": row["messages"] + ([message] if message is not None else []),
                             },
                             default=str,
                         )
                         + "\n"
                     )
                     fh.flush()
-            if reward_opt is not None and reward_opt >= 0.99 and wins_jsonl is not None and win_counts.get(pid, 0) < 3:
+            if (
+                (not evaluation)
+                and reward_opt is not None
+                and reward_opt >= 0.99
+                and wins_jsonl is not None
+                and message is not None
+                and win_counts.get(pid, 0) < 3
+            ):
                 win_counts[pid] = win_counts.get(pid, 0) + 1
                 with wins_jsonl.open("a", encoding="utf-8") as fh:
                     fh.write(
@@ -246,18 +433,7 @@ def make_lean_rollout_fn(
                         + "\n"
                     )
                     fh.flush()
-        return reward_opt
-
-    async def rollout_fn(row: dict[str, Any]) -> Any:
-        return await single_turn_renderer_rollout(
-            row,
-            renderer=renderer,
-            sample_with_prompt_tokens=sampler.sample_with_prompt_tokens,
-            message_builder=lambda r: prepare_sampling_messages(r.get("messages", [])),
-            reward_fn=grade,
-            sample_kwargs=setup.sample_kwargs,
-            tokenizer=setup.tokenizer,
-        )
+        return run
 
     return rollout_fn
 
@@ -270,19 +446,27 @@ def main() -> int:
     ap.add_argument("--init-from-checkpoint", default=None, help="Resumable DCP path from SFT v2.")
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
-    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--warmup-steps", type=int, default=0)
+    ap.add_argument("--grad-clip-norm", type=float, default=0.0)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-rows", type=int, default=96)
     ap.add_argument("--prompt-groups-per-step", type=int, default=8)
-    ap.add_argument("--completions-per-prompt", type=int, default=4)
-    ap.add_argument("--max-completion-tokens", type=int, default=6144)
-    ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--completions-per-prompt", type=int, default=8)
+    ap.add_argument("--max-completion-tokens", type=int, default=8192)
+    ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
-    ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--max-concurrency", type=int, default=32)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--max-concurrency", type=int, default=64)
     ap.add_argument("--max-lean-concurrency", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--dcp-save-interval", type=int, default=4)
+    ap.add_argument("--dcp-save-interval", type=int, default=8)
+    ap.add_argument("--filter-mode", choices=("variance", "goedel"), default="variance")
+    ap.add_argument("--max-step1-clip-frac", type=float, default=0.001, help="Abort immediately if step-1 ppo_clip_frac exceeds threshold (set <=0 to disable).")
+    ap.add_argument("--eval-probe-train-rows", action="store_true", help="Run periodic overlapped unfiltered evaluation probes on the training prompts inside the same $0 session.")
+    ap.add_argument("--eval-samples-per-row", type=int, default=8)
+    ap.add_argument("--eval-interval", type=int, default=8)
+    ap.add_argument("--eval-concurrency", type=int, default=32)
     ap.add_argument("--keep-all-train-rows", action="store_true", help="Keep all rows from --train-jsonl without 2:1 rebalancing.")
     ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
     args = ap.parse_args()
@@ -344,17 +528,21 @@ def main() -> int:
             if err is not None:
                 raise RuntimeError(f"RL prompt Spec failed preflight for {pid}: {err}")
 
+    from fireworks.training.sdk.training_spec import ConstantSchedule
     from training.recipes.experiment import async_rl_loop_serverless
     from training.recipes.experiment.async_rl_loop_serverless import Config
     from training.utils import WandBConfig
     from training.utils.data import compute_advantages
     from training.utils.progress import TerminalProgress, progress_stop
+    from training.utils.rl.heldout import make_heldout_evaluation
     from training.utils.rl.losses import has_reward_variance
 
     cfg = Config(
         base_model=INKLING_BASE_MODEL,
         tokenizer_model=INKLING_TOKENIZER_MODEL,
         learning_rate=args.lr,
+        lr_scheduler=ConstantSchedule(warmup_steps=args.warmup_steps),
+        grad_clip_norm=args.grad_clip_norm,
         completions_per_prompt=args.completions_per_prompt,
         prompt_groups_per_step=args.prompt_groups_per_step,
         max_completion_tokens=args.max_completion_tokens,
@@ -377,6 +565,48 @@ def main() -> int:
         training_tier="free",
         wandb=WandBConfig(project=None),
     )
+
+    base_filter = has_reward_variance if args.filter_mode == "variance" else goedel_v2_dynamic_filter
+    step1_clip_checked = {"done": False}
+    metrics_path = out_dir / "metrics.jsonl"
+
+    def guarded_dynamic_filter(group: Any) -> bool:
+        if (not step1_clip_checked["done"]) and args.max_step1_clip_frac > 0 and metrics_path.is_file():
+            for ln in metrics_path.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                if rec.get("train/step") == 1 and "train/ppo_clip_frac" in rec:
+                    step1_clip_checked["done"] = True
+                    cf = float(rec["train/ppo_clip_frac"])
+                    if cf > args.max_step1_clip_frac:
+                        raise RuntimeError(
+                            f"FAIL-FAST: Step-1 train/ppo_clip_frac={cf:.6f} exceeded threshold {args.max_step1_clip_frac:.6f}!"
+                        )
+                    break
+        return bool(base_filter(group))
+
+    evaluation_fn = None
+    probe_step_holder = {"step": 0}
+    if args.eval_probe_train_rows:
+        probe_metrics_fn = make_probe_metrics_fn(
+            probes_jsonl=out_dir / "eval_probes.jsonl",
+            baseline_rates_holder={},
+            step_holder=probe_step_holder,
+        )
+        raw_eval_fn = make_heldout_evaluation(
+            rl_rows,
+            samples_per_row=args.eval_samples_per_row,
+            metrics_fn=probe_metrics_fn,
+            max_concurrency=args.eval_concurrency,
+        )
+
+        async def evaluation_fn(step: int, rollout_fn: Any) -> dict[str, float]:
+            probe_step_holder["step"] = int(step)
+            return await raw_eval_fn(step, rollout_fn)
 
     total_est_steps = max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
     captured_session: list[str] = []
@@ -410,7 +640,9 @@ def main() -> int:
                     all_rollouts_jsonl=out_dir / "all_rollouts.jsonl",
                 ),
                 advantage_fn=compute_advantages,
-                dynamic_filter_fn=goedel_v2_dynamic_filter,
+                dynamic_filter_fn=guarded_dynamic_filter,
+                evaluation_fn=evaluation_fn,
+                evaluation_interval=args.eval_interval,
                 rows=rl_rows,
                 progress_fn=_tracking_progress,
             )

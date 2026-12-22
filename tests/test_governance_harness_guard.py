@@ -168,6 +168,30 @@ def test_m5_extract_handles_attributes_inline_comments_and_explicit_ambiguity() 
     )
     assert e2.status == ExtractionStatus.OK and e2.claim_mode == ClaimMode.PROOF
 
+    # Unfenced complete Lean files (`import Spec ... end Submission`) must extract cleanly (v5 fix).
+    e3 = extract_lean_submission(
+        "import Spec\n\nnamespace Submission\n\ntheorem disproof : Spec.NegatedTargetStatement := by\n  intro h\n  exact h\n\nend Submission"
+    )
+    assert e3.status == ExtractionStatus.OK and e3.claim_mode == ClaimMode.DISPROOF
+    assert e3.code is not None and e3.code.startswith("import Spec") and e3.code.endswith("end Submission")
+
+    # Prose-wrapped unfenced Lean uses the LAST `import Spec` through `end Submission` and trims trailing prose.
+    e4 = extract_lean_submission(
+        "First draft:\nimport Spec\n-- incomplete\nFinal file:\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := trivial\nend Submission\nDone!"
+    )
+    assert e4.status == ExtractionStatus.OK and e4.claim_mode == ClaimMode.PROOF
+    assert e4.code is not None and "incomplete" not in e4.code and "Done!" not in e4.code
+
+    # Prose without fences or `import Spec ... end Submission` still returns NO_CODE_BLOCK.
+    e5 = extract_lean_submission("I cannot prove this right now.")
+    assert e5.status == ExtractionStatus.NO_CODE_BLOCK
+
+    # Unfenced file declaring both proof and disproof is still rejected as AMBIGUOUS.
+    e6 = extract_lean_submission(
+        "import Spec\nnamespace Submission\ntheorem proof : True := trivial\ntheorem disproof : False := by sorry\nend Submission"
+    )
+    assert e6.status == ExtractionStatus.AMBIGUOUS
+
     # Explicit lean_code declaring BOTH proof and disproof must still be rejected as AMBIGUOUS!
     grader = TrustedGrader()
     spec = ProblemSpec(problem_id="m5_ambig", imports=("Init",), target_statement="True")

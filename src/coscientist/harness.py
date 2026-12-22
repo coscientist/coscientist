@@ -105,6 +105,8 @@ class ExternalProofMemory:
 
 
 _LEAN_BLOCK_RE = re.compile(r"```lean4?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_UNFENCED_IMPORT_SPEC_RE = re.compile(r"(?m)^[ \t]*import[ \t]+Spec\b")
+_UNFENCED_END_SUBMISSION_RE = re.compile(r"(?m)^[ \t]*end[ \t]+(?:Submission|«Submission»)\b[^\n]*")
 # Allow attributes, modifiers, `_root_.Submission.`, and French-guillemet names `«proof»`/`«disproof»` (Astra M5).
 _DECL_PREFIX = r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma)\s+"
 _NS_PREFIX = r"(?:(?:_root_\.)?(?:Submission|«Submission»)\.)?"
@@ -138,11 +140,21 @@ def classify_lean_code(code: str) -> ExtractedSubmission:
 
 
 def extract_lean_submission(text: str) -> ExtractedSubmission:
-    """Extract the last fenced Lean block and enforce single-claim classification."""
+    """Extract the last fenced Lean block, or unfenced `import Spec ... end Submission` file,
+    and enforce single-claim classification.
+    """
     blocks = _LEAN_BLOCK_RE.findall(text)
-    if not blocks:
-        return ExtractedSubmission(status=ExtractionStatus.NO_CODE_BLOCK, reason="No fenced ```lean block found.")
-    return classify_lean_code(blocks[-1])
+    if blocks:
+        return classify_lean_code(blocks[-1])
+    imp_matches = list(_UNFENCED_IMPORT_SPEC_RE.finditer(text))
+    if imp_matches:
+        start = imp_matches[-1].start()
+        tail = text[start:]
+        end_matches = list(_UNFENCED_END_SUBMISSION_RE.finditer(tail))
+        if end_matches:
+            candidate = tail[: end_matches[-1].end()].strip()
+            return classify_lean_code(candidate)
+    return ExtractedSubmission(status=ExtractionStatus.NO_CODE_BLOCK, reason="No fenced ```lean block found.")
 
 
 def _conservative_prompt_token_estimator(messages: list[dict[str, str]]) -> int:

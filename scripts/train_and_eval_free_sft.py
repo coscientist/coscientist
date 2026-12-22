@@ -687,6 +687,41 @@ def main() -> int:
                 s_res = future_result_once(tc.save_weights_for_sampler("s1"), 240.0)
                 active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = active_sampler_path
+                if eval_items:
+                    progress("evaluation_started", step=0)
+                    print(f"[eval-dcp] Evaluating loaded DCP {args.run_name} ({active_sampler_path}) on {len(eval_items)} held-out problems...", flush=True)
+                    summary["sft_eval"] = _evaluate_checkpoint(
+                        label=args.run_name,
+                        checkpoint_path=active_sampler_path,
+                        eval_items=eval_items,
+                        guard=guard,
+                        service=service,
+                        tok=tok,
+                        renderer=renderer,
+                        tinker=tinker,
+                        get_text_content=get_text_content,
+                        grader=grader,
+                        harness_mode=hmode,
+                        max_turns=args.max_turns,
+                        max_tokens=args.max_tokens,
+                        max_completion_cap=args.max_completion_cap,
+                        max_wall_clock_s=args.max_wall_clock_s,
+                        temperature=0.0,
+                        out_jsonl=out_dir / f"eval_{args.run_name}.jsonl",
+                        progress_fn=progress,
+                    )
+                    progress(
+                        "evaluation_finished",
+                        step=0,
+                        label="tuned",
+                        metrics={
+                            "eval/solve_rate": summary["sft_eval"]["solve_rate"],
+                            "eval/proved_rate": summary["sft_eval"]["proved_rate"],
+                            "eval/disproved_rate": summary["sft_eval"]["disproved_rate"],
+                        },
+                    )
+                    print(f"[eval-dcp] SUMMARY: {json.dumps(summary['sft_eval'])}", flush=True)
+                    _write_json_atomic(summary_path, summary)
 
             # Optional Expert-Iteration Rollout Harvesting on a DISJOINT training pool at $0!
             if rollout_items and active_sampler_path is not None:

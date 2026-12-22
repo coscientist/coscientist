@@ -142,30 +142,34 @@ def make_lean_rollout_fn(
     sampler = setup.sampler
     sem = asyncio.Semaphore(max(1, max_lean_concurrency))
     win_lock = asyncio.Lock()
+    win_counts: dict[str, int] = {}
 
     async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float:
         text = get_text_content(message)
         async with sem:
             reward = await asyncio.to_thread(lean_rlvr_reward, text, row, grader, bool(parse_success))
         if reward >= 0.99 and wins_jsonl is not None:
+            pid = str(row["problem_id"])
             async with win_lock:
-                with wins_jsonl.open("a", encoding="utf-8") as fh:
-                    fh.write(
-                        json.dumps(
-                            {
-                                "problem_id": row["problem_id"],
-                                "ground_truth": row["ground_truth"],
-                                "imports": row["imports"],
-                                "prelude_code": row["prelude_code"],
-                                "target_statement": row["target_statement"],
-                                "reward": reward,
-                                "messages": row["messages"] + [message],
-                            },
-                            default=str,
+                if win_counts.get(pid, 0) < 3:
+                    win_counts[pid] = win_counts.get(pid, 0) + 1
+                    with wins_jsonl.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "problem_id": pid,
+                                    "ground_truth": row["ground_truth"],
+                                    "imports": row["imports"],
+                                    "prelude_code": row["prelude_code"],
+                                    "target_statement": row["target_statement"],
+                                    "reward": reward,
+                                    "messages": row["messages"] + [message],
+                                },
+                                default=str,
+                            )
+                            + "\n"
                         )
-                        + "\n"
-                    )
-                    fh.flush()
+                        fh.flush()
         return reward
 
     async def rollout_fn(row: dict[str, Any]) -> Any:

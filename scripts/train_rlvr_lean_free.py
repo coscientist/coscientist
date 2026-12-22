@@ -610,6 +610,8 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max-rows", type=int, default=0, help="Max selected training rows after seeded shuffle (0 = all).")
     ap.add_argument("--proved-fraction", type=float, default=0.75, help="Target PROVED fraction for stratified selection.")
+    ap.add_argument("--min-disproved-fraction", type=float, default=0.0, help="Fail-closed minimum realized DISPROVED fraction in selected train pool.")
+    ap.add_argument("--max-disproved-fraction", type=float, default=1.0, help="Fail-closed maximum realized DISPROVED fraction in selected train pool.")
     ap.add_argument("--max-per-family", type=int, default=6, help="Max prompts per theorem_family (0 = uncapped).")
     ap.add_argument("--max-accepted-steps", type=int, default=0, help="Exact accepted optimizer update stop limit (0 = full epochs).")
     ap.add_argument("--prompt-groups-per-step", type=int, default=8)
@@ -642,7 +644,14 @@ def main() -> int:
     if not os.environ.get("FIREWORKS_API_KEY"):
         raise RuntimeError("FIREWORKS_API_KEY is not set.")
 
-    eval_paths = list(args.eval_jsonl) if args.eval_jsonl else [REPO_ROOT / "data" / fn for fn in DEFAULT_FROZEN_EVAL_FILENAMES]
+    default_eval_paths = [REPO_ROOT / "data" / fn for fn in DEFAULT_FROZEN_EVAL_FILENAMES]
+    eval_paths: list[Path] = list(default_eval_paths)
+    if args.eval_jsonl:
+        seen_resolved = {p.resolve() for p in eval_paths}
+        for ep in args.eval_jsonl:
+            if ep.resolve() not in seen_resolved:
+                eval_paths.append(ep)
+                seen_resolved.add(ep.resolve())
     train_items = [json.loads(l) for l in args.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
 
     # Fail-closed quarantine across ALL frozen/fresh/sealed eval files BEFORE any remote API call!
@@ -660,6 +669,19 @@ def main() -> int:
         seed=args.seed,
         keep_all=args.keep_all_train_rows,
     )
+    n_sel_proved = sum(1 for x in ordered if str(x.get("ground_truth", "")).upper() == "PROVED")
+    n_sel_disproved = sum(1 for x in ordered if str(x.get("ground_truth", "")).upper() == "DISPROVED")
+    sel_dis_frac = n_sel_disproved / max(1, len(ordered))
+    print(
+        f"[preflight] Selected train pool: n={len(ordered)} PROVED={n_sel_proved} DISPROVED={n_sel_disproved} "
+        f"(disproved_fraction={sel_dis_frac:.3f})",
+        flush=True,
+    )
+    if sel_dis_frac < args.min_disproved_fraction or sel_dis_frac > args.max_disproved_fraction:
+        raise RuntimeError(
+            f"Realized DISPROVED fraction {sel_dis_frac:.3f} ({n_sel_disproved}/{len(ordered)}) "
+            f"outside required bounds [{args.min_disproved_fraction:.3f}, {args.max_disproved_fraction:.3f}]."
+        )
     rl_rows = [build_rl_prompt_row(x) for x in ordered]
 
     probe_rows: list[dict[str, Any]] | None = None
@@ -670,10 +692,12 @@ def main() -> int:
             eval_paths,
             allow_eval_module_imports=args.allow_eval_module_imports,
         )
-        # Also verify train and dedicated probe share zero problem_ids!
-        overlap_tp = {x["problem_id"] for x in ordered} & {x["problem_id"] for x in probe_items}
-        if overlap_tp:
-            raise RuntimeError(f"Dedicated probe overlaps training pool on {len(overlap_tp)} IDs: {sorted(overlap_tp)[:5]}")
+        # Full cross-quarantine between selected training pool and dedicated probe (IDs, hashes, families, imports)!
+        assert_jsonl_dataset_quarantine(
+            ordered,
+            [args.eval_probe_jsonl],
+            allow_eval_module_imports=args.allow_eval_module_imports,
+        )
         probe_rows = [build_rl_prompt_row(x) for x in probe_items]
     elif args.eval_probe_train_rows:
         probe_rows = list(rl_rows)
@@ -700,6 +724,9 @@ def main() -> int:
                 "score_candidate_timeout_zero": args.score_candidate_timeout_zero,
                 "seed": args.seed,
                 "n_selected_train": len(ordered),
+                "n_selected_proved": n_sel_proved,
+                "n_selected_disproved": n_sel_disproved,
+                "selected_disproved_fraction": round(sel_dis_frac, 4),
                 "n_probe": len(probe_rows) if probe_rows is not None else 0,
                 "selected_problem_ids": [x["problem_id"] for x in ordered],
             },
@@ -809,10 +836,30 @@ def main() -> int:
         if tgt > 0 and stop_state["dcp_saved_at_target"] and stop_state["probe_done_at_target"]:
             raise MaxAcceptedStepsReached(tgt)
 
+    direction_counts = {"accepted_proved": 0, "accepted_disproved": 0, "rejected_proved": 0, "rejected_disproved": 0}
+    direction_log_path = out_dir / "direction_stats.jsonl"
+
+    def _group_ground_truth(group: Any) -> str | None:
+        row_obj = getattr(group, "row", None)
+        if isinstance(row_obj, dict) and row_obj.get("ground_truth"):
+            return str(row_obj["ground_truth"]).upper()
+        if isinstance(group, dict) and group.get("ground_truth"):
+            return str(group["ground_truth"]).upper()
+        row_idx = getattr(group, "row_index", None)
+        if isinstance(row_idx, int) and 0 <= row_idx < len(rl_rows):
+            return str(rl_rows[row_idx].get("ground_truth", "")).upper()
+        return None
+
     def guarded_dynamic_filter(group: Any) -> bool:
         _check_step1_clip_or_raise()
         _maybe_stop_at_target_step()
-        return bool(base_filter(group))
+        accepted = bool(base_filter(group))
+        gt = _group_ground_truth(group)
+        if gt == "PROVED":
+            direction_counts["accepted_proved" if accepted else "rejected_proved"] += 1
+        elif gt == "DISPROVED":
+            direction_counts["accepted_disproved" if accepted else "rejected_disproved"] += 1
+        return accepted
 
     evaluation_fn = None
     probe_step_holder = {"step": 0}
@@ -854,6 +901,26 @@ def main() -> int:
             if event == "step_finished":
                 st = int(fields.get("step") or 0)
                 stop_state["last_step"] = st
+                ap_n = direction_counts["accepted_proved"]
+                ad_n = direction_counts["accepted_disproved"]
+                tot_acc = ap_n + ad_n
+                dis_share = round(ad_n / tot_acc, 4) if tot_acc > 0 else None
+                rec_dir = {
+                    "step": st,
+                    "accepted_proved": ap_n,
+                    "accepted_disproved": ad_n,
+                    "rejected_proved": direction_counts["rejected_proved"],
+                    "rejected_disproved": direction_counts["rejected_disproved"],
+                    "accepted_disproved_share": dis_share,
+                }
+                with direction_log_path.open("a", encoding="utf-8") as dfh:
+                    dfh.write(json.dumps(rec_dir) + "\n")
+                if tot_acc > 0:
+                    print(
+                        f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} "
+                        f"disproved_share={ad_n/tot_acc:.1%}",
+                        flush=True,
+                    )
                 if st >= 1:
                     _check_step1_clip_or_raise()
             if event == "checkpoint_saved":

@@ -171,6 +171,7 @@ def _evaluate_checkpoint(
         "malformed_turns": 0,
         "extraction_failures": 0,
         "length_truncations": 0,
+        "budget_exhausted_turns": 0,
         "total_turns": 0,
         "total_tokens": 0,
         "infra_errors": 0,
@@ -318,11 +319,21 @@ def _evaluate_checkpoint(
                 state["extraction_failures"] += sum(
                     1 for tr in dec.turn_traces if str(tr.extraction_status) != "ok"
                 )
-                state["length_truncations"] += sum(
-                    1
-                    for tr in dec.turn_traces
-                    if tr.completion_tokens >= max_completion_cap or "length" in str(tr.termination_raw or "").lower()
-                )
+                n_turns_trace = len(dec.turn_traces)
+                for tr_idx, tr in enumerate(dec.turn_traces):
+                    is_budget_cut = (
+                        (not tr.termination_clean)
+                        and (tr_idx == n_turns_trace - 1)
+                        and (dec.usage.tokens_used >= max_tokens)
+                    )
+                    if is_budget_cut:
+                        state["budget_exhausted_turns"] += 1
+                    if (
+                        tr.completion_tokens >= max_completion_cap
+                        or "length" in str(tr.termination_raw or "").lower()
+                        or is_budget_cut
+                    ):
+                        state["length_truncations"] += 1
                 if gt == "DISPROVED" and first_mode == "proof":
                     state["pivots_attempted"] += 1
                     if solved:
@@ -408,6 +419,7 @@ def _evaluate_checkpoint(
         "malformed_turns": state["malformed_turns"],
         "extraction_failures": state["extraction_failures"],
         "length_truncations": state["length_truncations"],
+        "budget_exhausted_turns": state["budget_exhausted_turns"],
         "total_turns": state["total_turns"],
         "total_tokens": state["total_tokens"],
         "avg_tokens_per_problem": round(state["total_tokens"] / max(1, total), 1),

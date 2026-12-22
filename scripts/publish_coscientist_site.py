@@ -371,6 +371,9 @@ def build_site_payload() -> dict[str, Any]:
             versions.append(chosen)
             seen.add(ver_id)
 
+    v8_dir = _latest_dir("rlvr-v8-*")
+    _add("v8", _load_rl_version("v8", "v8", v8_dir, eval_glob="eval-v8-*") if v8_dir else None)
+
     v7_dir = _latest_dir("rlvr-v7-*")
     _add("v7", _load_rl_version("v7", "v7", v7_dir, eval_glob="eval-v7-*") if v7_dir else None)
 

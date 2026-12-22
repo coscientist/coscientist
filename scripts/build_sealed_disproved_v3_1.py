@@ -118,12 +118,12 @@ theorem disproof : Spec.NegatedTargetStatement := by
     intro x hx
     rcases lt_or_gt_of_ne hx with hlt | hgt
     · have hev : f =ᶠ[nhds x] fun _ => (0 : ℝ) := by
-        filter_upwards [isOpen_Iio.mem_nhds hlt] with y hy
+        filter_upwards [(isOpen_Iio (a := (0 : ℝ))).mem_nhds hlt] with y hy
         dsimp [f]; rw [if_neg (not_lt.mpr (le_of_lt hy))]
       have h0 : HasDerivAt f 0 x := (hasDerivAt_const x (0 : ℝ)).congr_of_eventuallyEq hev
       exact ⟨h0.differentiableAt, h0.deriv⟩
     · have hev : f =ᶠ[nhds x] fun _ => (1 : ℝ) := by
-        filter_upwards [isOpen_Ioi.mem_nhds hgt] with y hy
+        filter_upwards [(isOpen_Ioi (a := (0 : ℝ))).mem_nhds hgt] with y hy
         dsimp [f]; rw [if_pos hy]
       have h1 : HasDerivAt f 0 x := (hasDerivAt_const x (1 : ℝ)).congr_of_eventuallyEq hev
       exact ⟨h1.differentiableAt, h1.deriv⟩
@@ -366,9 +366,9 @@ end Submission
     # Or even better: Continuous + strictly increasing on ℝ need not be surjective (arctan)!
     {
         "problem_id": "sealed_dis_v31_cont_strict_mono_surjective",
-        "theorem_family": "sealed_v31_arctan_strict_mono_not_surjective",
+        "theorem_family": "sealed_v31_exp_strict_mono_not_surjective",
         "semantic_cluster": "cluster_strict_mono_bounded_range",
-        "imports": ["Mathlib.Analysis.SpecialFunctions.Trigonometric.Arctan", "Mathlib.Tactic"],
+        "imports": ["Mathlib.Analysis.SpecialFunctions.ExpDeriv", "Mathlib.Tactic"],
         "prelude_code": "",
         "target_statement": "∀ f : ℝ → ℝ, Continuous f → StrictMono f → Function.Surjective f",
         "reference_disproof": """import Spec
@@ -376,12 +376,10 @@ end Submission
 namespace Submission
 theorem disproof : Spec.NegatedTargetStatement := by
   intro h
-  have hsurj : Function.Surjective Real.arctan :=
-    h Real.arctan Real.continuous_arctan Real.arctan_strictMono
-  rcases hsurj 2 with ⟨x, hx⟩
-  have hlt : Real.arctan x < Real.pi / 2 := Real.arctan_lt_pi_div_two x
-  have hpi : Real.pi < 4 := Real.pi_lt_four
-  linarith
+  have hsurj : Function.Surjective Real.exp :=
+    h Real.exp Real.continuous_exp Real.exp_strictMono
+  rcases hsurj 0 with ⟨x, hx⟩
+  linarith [Real.exp_pos x]
 end Submission
 """,
     },
@@ -406,7 +404,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
     intro x y
     dsimp [f]
     have hsq : (Real.sqrt |x| - Real.sqrt |y|) ^ 2 ≤ |x - y| := by
-      have htri : ||x| - |y|| ≤ |x - y| := abs_abs_sub_abs_le_abs_sub x y
+      have htri : abs (|x| - |y|) ≤ |x - y| := abs_abs_sub_abs_le_abs_sub x y
       rcases le_total |x| |y| with hle | hle
       · have h1 : Real.sqrt |x| ≤ Real.sqrt |y| := Real.sqrt_le_sqrt hle
         have h2 : (Real.sqrt |y| - Real.sqrt |x|) ^ 2 ≤ |y| - |x| := by
@@ -529,7 +527,7 @@ def main() -> int:
         )
         res = grader.grade(spec=spec, candidate_code=spec_d["reference_disproof"], mode=ClaimMode.DISPROOF)
         if not res.verified:
-            print(f"[REPLACE FAIL] {spec_d['problem_id']}: {res.error} | {(res.compiler_stderr or '')[:500]}", flush=True)
+            print(f"[REPLACE FAIL] {spec_d['problem_id']}: {res.error} | {(res.compiler_stderr or '')[-700:]}", flush=True)
             failures.append(spec_d["problem_id"])
             continue
         axioms = sorted(res.axioms) if res.axioms else []

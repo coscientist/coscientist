@@ -270,7 +270,7 @@ def main() -> int:
         dcp_save_interval=4,
         save_final_checkpoint=True,
         training_tier="free",
-        wandb=WandBConfig(enabled=False),
+        wandb=WandBConfig(project=None),
     )
 
     total_est_steps = max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)

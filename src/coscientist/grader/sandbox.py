@@ -159,7 +159,7 @@ def _run_isolated_process(
     ulimit_cmd = [
         "/bin/sh",
         "-c",
-        f'ulimit -t {int(cpu_limit_s)} -f {int(fsize_blocks_512)} && exec "$@"',
+        f'ulimit -t {int(cpu_limit_s)} && ulimit -f {int(fsize_blocks_512)} && exec "$@"',
         "coscientist_sandbox",
         *cmd,
     ]

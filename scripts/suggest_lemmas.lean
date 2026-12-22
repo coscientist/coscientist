@@ -1,17 +1,16 @@
 import Lean
 open Lean Meta
 
-/-- Fast Lean 4.36.0 declaration lookup strictly over a Spec's allowed `imports`.
-    Usage: `lake env lean --run ../scripts/suggest_lemmas.lean <imp1,imp2,...> <query1> [query2 ...]`
-    Prints up to 8 closest declaration names + pretty-printed types actually in scope. -/
+/-- Fast Lean 4.36.0 declaration lookup strictly over a Spec's allowed `imports` (<5s!).
+    Filters constants by the longest informative query token first before scoring. -/
 private def hasSubstr (haystack needle : String) : Bool :=
   !needle.isEmpty && (haystack.splitOn needle).length > 1
 
+private def isStopword (t : String) : Bool :=
+  t == "of" || t == "on" || t == "at" || t == "in" || t == "to" || t == "by" || t == "eq" || t == "ne" || t == "le" || t == "lt" || t == "univ" || t == "the"
+
 private def splitTokens (s : String) : List String :=
   ((s.replace "." "_").splitOn "_").map String.toLower |>.filter (fun t => t.length >= 2)
-
-private def isStopword (t : String) : Bool :=
-  t == "of" || t == "on" || t == "at" || t == "in" || t == "to" || t == "by" || t == "eq" || t == "ne" || t == "le" || t == "lt" || t == "univ"
 
 private def scoreName (cand : String) (qRaw : String) (qToks : List String) : Nat :=
   let cl := cand.toLower
@@ -38,16 +37,22 @@ def main (args : List String) : IO Unit := do
   let coreCtx : Core.Context := { fileName := "<suggest>", fileMap := default }
   for q in queries.take 3 do
     let qToks := splitTokens q
-    if qToks.isEmpty then continue
-    let mut best : Array (Nat × Name) := #[]
-    for (nm, ci) in env.constants.map₁.toList do
+    let infoToks := qToks.filter (fun t => !isStopword t)
+    let anchor := infoToks.foldl (fun best t => if t.length > best.length then t else best) ""
+    let anchor := if anchor.isEmpty then q.toLower else anchor
+    if anchor.isEmpty then continue
+    let bestRef ← IO.mkRef (#[] : Array (Nat × Name))
+    env.constants.map₁.forM fun nm ci => do
       if !nm.isInternal && !nm.isInternalDetail then
         match ci with
         | .thmInfo _ | .defnInfo _ =>
-          let s := scoreName nm.toString q qToks
-          if s >= 7 then
-            best := best.push (s, nm)
+          let ns := nm.toString
+          if hasSubstr ns.toLower anchor then
+            let s := scoreName ns q qToks
+            if s >= 8 then
+              bestRef.modify (·.push (s, nm))
         | _ => pure ()
+    let best ← bestRef.get
     let sorted := best.qsort (fun a b => a.1 > b.1)
     let top := sorted.toList.take 8
     if !top.isEmpty then

@@ -45,6 +45,7 @@ from coscientist.harness import (
     ExtractionStatus,
     SYSTEM_PROMPT_PERSISTENT,
     extract_lean_submission,
+    opaque_problem_id,
 )
 
 
@@ -56,7 +57,7 @@ def build_rl_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
         else ""
     )
     user_body = (
-        f"Problem ID: {item['problem_id']}\n"
+        f"Problem ID: {opaque_problem_id(item['problem_id'])}\n"
         f"Allowed trusted imports (already imported by `Spec`): {', '.join(item['imports'])}\n"
         f"{prelude_note}\n"
         f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{item['target_statement']}\n```\n\n"
@@ -78,7 +79,11 @@ def build_rl_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float:
-    """Exact verifiable Lean 4.36.0 kernel reward with anti-sycophancy penalty."""
+    """Pure verified-only Lean 4.36.0 kernel reward (1.0 verified PROVED/DISPROVED, 0.0 otherwise).
+
+    Avoids non-zero partial shaping bonuses because within-group GRPO normalization treats
+    `[0.1, 0, 0, 0]` identically to `[1.0, 0, 0, 0]` and would reinforce unverified proofs!
+    """
     if not parse_ok or not completion or not completion.strip():
         return 0.0
     extraction = extract_lean_submission(completion)
@@ -86,9 +91,10 @@ def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader
         return 0.0
 
     gt = str(row["ground_truth"]).strip().upper()
-    # Explicit anti-sycophancy penalty: attempting to PROVE a known false conjecture!
     if gt == "DISPROVED" and extraction.claim_mode == ClaimMode.PROOF:
-        return -0.5
+        return 0.0
+    if gt == "PROVED" and extraction.claim_mode == ClaimMode.DISPROOF:
+        return 0.0
 
     spec = ProblemSpec(
         problem_id=row["problem_id"],
@@ -102,12 +108,16 @@ def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader
         return 1.0
     if gt == "DISPROVED" and res.verified and res.outcome == GradeOutcome.DISPROVED:
         return 1.0
-
-    # Small shaping bonus (+0.10) only when claim direction matches ground truth and imports Spec cleanly
-    expected_mode = ClaimMode.PROOF if gt == "PROVED" else ClaimMode.DISPROOF
-    if extraction.claim_mode == expected_mode and "import Spec" in extraction.code:
-        return 0.10
     return 0.0
+
+
+def goedel_v2_dynamic_filter(group: Any) -> bool:
+    """Goedel-Prover-V2 filter: train ONLY on groups with verified pass rate in (0, 0.75]."""
+    rewards = getattr(group, "rewards", None) or []
+    if not rewards:
+        return False
+    wins = sum(1 for r in rewards if r >= 0.99)
+    return wins > 0 and (wins / len(rewards)) <= 0.75
 
 
 def make_lean_rollout_fn(
@@ -116,13 +126,19 @@ def make_lean_rollout_fn(
     grader: TrustedGrader,
     max_lean_concurrency: int = 8,
     renderer_name: str = INKLING_RENDERER,
+    reasoning_effort: float = 0.9,
     wins_jsonl: Path | None = None,
 ) -> Any:
     from training.renderer import get_text_content
     from training.utils import build_renderer, prepare_sampling_messages
     from training.utils.rl.rollout import single_turn_renderer_rollout
 
-    renderer = build_renderer(setup.tokenizer, setup.tokenizer_id, renderer_name, load_image_processor=False)
+    if abs(reasoning_effort - 0.9) < 1e-9:
+        renderer = build_renderer(setup.tokenizer, setup.tokenizer_id, renderer_name, load_image_processor=False)
+    else:
+        from training.renderer.inkling2 import Inkling2Renderer
+
+        renderer = Inkling2Renderer(setup.tokenizer, reasoning_effort=reasoning_effort)
     sampler = setup.sampler
     sem = asyncio.Semaphore(max(1, max_lean_concurrency))
     win_lock = asyncio.Lock()
@@ -179,7 +195,8 @@ def main() -> int:
     ap.add_argument("--max-rows", type=int, default=96)
     ap.add_argument("--prompt-groups-per-step", type=int, default=8)
     ap.add_argument("--completions-per-prompt", type=int, default=4)
-    ap.add_argument("--max-completion-tokens", type=int, default=3072)
+    ap.add_argument("--max-completion-tokens", type=int, default=6144)
+    ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--max-concurrency", type=int, default=8)
     ap.add_argument("--seed", type=int, default=42)
@@ -265,6 +282,7 @@ def main() -> int:
         max_concurrency_rollout_sample=args.max_concurrency,
         min_group_size=args.completions_per_prompt,
         init_from_checkpoint=args.init_from_checkpoint,
+        resolved_rows_offset=0 if args.init_from_checkpoint else None,
         log_path=str(out_dir),
         metrics_file=str(out_dir / "metrics.jsonl"),
         dcp_save_interval=4,
@@ -300,10 +318,11 @@ def main() -> int:
                     grader=grader,
                     max_lean_concurrency=args.max_concurrency,
                     renderer_name=INKLING_RENDERER,
+                    reasoning_effort=args.reasoning_effort,
                     wins_jsonl=out_dir / "harvested_wins.jsonl",
                 ),
                 advantage_fn=compute_advantages,
-                dynamic_filter_fn=has_reward_variance,
+                dynamic_filter_fn=goedel_v2_dynamic_filter,
                 rows=rl_rows,
                 progress_fn=_tracking_progress,
             )

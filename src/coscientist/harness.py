@@ -4,10 +4,12 @@ import concurrent.futures
 import hashlib
 import math
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Callable, Protocol
+from pathlib import Path
+from typing import Callable, Protocol, Sequence
 
 from coscientist.contract import (
     BudgetUsage,
@@ -176,6 +178,56 @@ SYSTEM_PROMPT_PERSISTENT = (
 )
 
 
+_TEMP_PATH_RE = re.compile(r"(?:/private)?/(?:var/folders|tmp)/[^\s:]+/(Candidate\.lean):")
+_UNKNOWN_IDENT_RE = re.compile(r"Unknown identifier `([^`]+)`")
+_LEMMA_SUGGEST_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
+_REPO_ROOT_HARNESS = Path(__file__).resolve().parents[2]
+
+
+def opaque_problem_id(problem_id: str) -> str:
+    """Hash raw problem IDs before showing them in prompts so label prefixes (e.g. `false_`) never leak."""
+    digest = hashlib.sha256(problem_id.encode("utf-8")).hexdigest()[:10]
+    return f"prob_{digest}"
+
+
+def _clean_lean_stderr(stderr: str, max_chars: int = 2000) -> str:
+    cleaned = _TEMP_PATH_RE.sub(r"\1:", stderr.strip())
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars] + "\n...[truncated]"
+    return cleaned
+
+
+def _suggest_lemmas_for_unknowns(imports: Sequence[str], stderr: str, *, timeout_s: float = 10.0) -> str:
+    """When Lean reports unknown identifiers, return matching real declarations from the Spec's allowed imports."""
+    unknowns: list[str] = []
+    for m in _UNKNOWN_IDENT_RE.finditer(stderr):
+        ident = m.group(1).strip()
+        if ident and ident not in unknowns and not ident.startswith("Spec."):
+            unknowns.append(ident)
+    if not unknowns or not imports:
+        return ""
+    key = (tuple(imports), tuple(unknowns[:3]))
+    if key in _LEMMA_SUGGEST_CACHE:
+        return _LEMMA_SUGGEST_CACHE[key]
+    script = _REPO_ROOT_HARNESS / "scripts" / "suggest_lemmas.lean"
+    lean_dir = _REPO_ROOT_HARNESS / "lean"
+    if not script.is_file() or not lean_dir.is_dir():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["lake", "env", "lean", "--run", str(script), ",".join(imports), *unknowns[:3]],
+            cwd=str(lean_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        out = proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        out = ""
+    _LEMMA_SUGGEST_CACHE[key] = out
+    return out
+
+
 class OrchestrationHarness:
     """
     2x2 Causal Separation Harness (Section 4).
@@ -216,7 +268,7 @@ class OrchestrationHarness:
             else ""
         )
         user_body = (
-            f"Problem ID: {spec.problem_id}\n"
+            f"Problem ID: {opaque_problem_id(spec.problem_id)}\n"
             f"Allowed trusted imports (already imported by `Spec`): {', '.join(spec.imports)}\n"
             f"{prelude_note}\n"
             f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{spec.target_statement}\n```\n\n"
@@ -335,6 +387,7 @@ class OrchestrationHarness:
             )
 
         messages = self._build_initial_messages(spec)
+        seen_submissions: set[str] = set()
 
         while not _make_usage().is_exhausted(budget):
             rem_wall = deadline_s - time.monotonic()
@@ -710,10 +763,18 @@ class OrchestrationHarness:
                     memory.verified_helpers.append(vh)
                     new_helper = vh
 
+            code_norm = " ".join(extraction.code.split())
+            repeated_submission = code_norm in seen_submissions
+            seen_submissions.add(code_norm)
+
             obstruction = grade.error or "Unknown Lean failure"
-            if grade.compiler_stderr:
-                obstruction += f" | stderr: {grade.compiler_stderr.strip()[:400]}"
-            memory.exact_obstructions.append(f"Turn {turns_used} ({extraction.claim_mode}): {obstruction}")
+            cleaned_stderr = _clean_lean_stderr(grade.compiler_stderr, max_chars=2000) if grade.compiler_stderr else ""
+            if cleaned_stderr:
+                obstruction += f"\nLean stderr:\n{cleaned_stderr}"
+            suggestions = ""
+            if cleaned_stderr and "Unknown identifier" in cleaned_stderr and (deadline_s - time.monotonic()) > 15.0:
+                suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=8.0)
+            memory.exact_obstructions.append(f"Turn {turns_used} ({extraction.claim_mode}): {obstruction[:600]}")
             memory.failed_approaches.append(
                 f"Turn {turns_used}: {extraction.claim_mode} attempt rejected ({grade.outcome})."
             )
@@ -753,6 +814,13 @@ class OrchestrationHarness:
                     f"Trusted Lean 4 Grader rejected attempt ({grade.outcome}):\n{obstruction}\n\n"
                     "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
                 )
+                if repeated_submission:
+                    feedback += (
+                        "\n\n[REPEAT_DETECTED] Your submission repeated a previous failing Lean proof verbatim. "
+                        "Do NOT repeat it — change lemma names, tactic path, or test a counterexample."
+                    )
+                if suggestions:
+                    feedback += f"\n\nAvailable declarations in the allowed imports:\n{suggestions}"
                 if new_helper is not None:
                     feedback += (
                         f"\n\nVerified helper recorded (`{new_helper.helper_id}`: {new_helper.statement}):\n"

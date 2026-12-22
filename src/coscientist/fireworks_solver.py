@@ -310,9 +310,14 @@ class GuardedFreeSessionSolver:
             stop_seqs = self.renderer.get_stop_sequences()
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired while fetching stop sequences.")
+            eff_temp = self.temperature
+            if eff_temp == 0.0 and messages:
+                last_content = str(messages[-1].get("content", ""))
+                if "[REPEAT_DETECTED]" in last_content:
+                    eff_temp = 0.7
             sampling_params = self._tinker.SamplingParams(
                 max_tokens=max_tokens,
-                temperature=self.temperature,
+                temperature=eff_temp,
                 stop=stop_seqs,
             )
             if deadline_s is not None and time.monotonic() >= deadline_s:

@@ -19,7 +19,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from coscientist.harness import SYSTEM_PROMPT_PERSISTENT
+from coscientist.harness import SYSTEM_PROMPT_PERSISTENT, opaque_problem_id
 
 
 def _initial_user_msg(row: dict[str, Any]) -> str:
@@ -30,7 +30,7 @@ def _initial_user_msg(row: dict[str, Any]) -> str:
         else ""
     )
     return (
-        f"Problem ID: {row['problem_id']}\n"
+        f"Problem ID: {opaque_problem_id(row['problem_id'])}\n"
         f"Allowed trusted imports (already imported by `Spec`): {', '.join(row['imports'])}\n"
         f"{prelude_note}\n"
         f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{row['target_statement']}\n```\n\n"

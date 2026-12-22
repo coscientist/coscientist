@@ -299,7 +299,7 @@ def main() -> int:
     captured_session: list[str] = []
     with TerminalProgress(
         run_dir=out_dir,
-        title=f"Coscientist {args.run_name} ($0 Free Lean 4.36 GRPO/RLVR)",
+        title="Coscientist 1",
         open_page=False,
     ) as progress:
         def _tracking_progress(event: str, /, **fields: Any) -> None:

@@ -249,8 +249,8 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
                 if eval_summary:
                     break
 
-    total_steps = int(start_ev.get("total_steps") or 15)
     done_steps = steps[-1]["step"] if steps else 0
+    total_steps = done_steps if (finished and done_steps > 0) else int(start_ev.get("total_steps") or 15)
 
     return {
         "id": ver_id,

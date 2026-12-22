@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797912114.0412538,
+  "updated_at": 1797912242.1646469,
   "versions": [
     {
       "id": "v4",
@@ -7,10 +7,10 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1797904646.5502028,
-      "elapsed_s": 7313.1,
+      "elapsed_s": 7539.5,
       "total_steps": 15,
       "done_steps": 6,
-      "live_phase": "Saving checkpoint (step 6)",
+      "live_phase": "Finishing up",
       "producer": {
         "published_version": 6,
         "in_flight_samples": 0,

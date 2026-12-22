@@ -1,16 +1,16 @@
 {
-  "updated_at": 1797912242.1646469,
+  "updated_at": 1797912318.5776262,
   "versions": [
     {
       "id": "v4",
       "label": "v4",
       "method": "RLVR",
-      "running": true,
+      "running": false,
       "started_at": 1797904646.5502028,
       "elapsed_s": 7539.5,
-      "total_steps": 15,
+      "total_steps": 6,
       "done_steps": 6,
-      "live_phase": "Finishing up",
+      "live_phase": "complete",
       "producer": {
         "published_version": 6,
         "in_flight_samples": 0,

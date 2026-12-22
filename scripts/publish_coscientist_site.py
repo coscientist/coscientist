@@ -238,7 +238,7 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
     stop = next((e for e in reversed(raw_events) if e.get("event") == "stopped"), None)
     start_ev = next((e for e in raw_events if e.get("event") == "run_started"), {})
     live_raw = html_data.get("live") or {}
-    finished = bool(fin or stop or html_data.get("finished"))
+    finished = bool(fin or stop or html_data.get("finished") or (run_dir / "result.json").is_file())
 
     eval_summary = None
     if eval_glob:
@@ -261,7 +261,7 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
         "elapsed_s": raw_events[-1].get("elapsed_s", 0) if raw_events else 0,
         "total_steps": total_steps,
         "done_steps": done_steps,
-        "live_phase": _clean_text(live_raw.get("status")),
+        "live_phase": "complete" if finished else _clean_text(live_raw.get("status")),
         "producer": producer,
         "totals": {
             "trained_tokens": sum(s["target_tokens"] for s in steps),

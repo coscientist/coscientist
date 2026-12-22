@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""
+Verify LaTeX mathematical writing and KaTeX-parseable compilation on a Coscientist 1
+checkpoint at $0 using an active Fireworks free serverless training session.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SITE_DIR = REPO_ROOT / "site"
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from coscientist.fireworks_guard import (
+    FireworksFreeSessionGuard,
+    FireworksRunConfig,
+    future_result_once,
+)
+
+PROMPTS: list[dict[str, str]] = [
+    {
+        "id": "latex_proved_subadditivity_sqrt",
+        "kind": "proof",
+        "prompt": (
+            "Write a concise, rigorous proof in LaTeX of the following theorem: "
+            "for all $x, y \\in \\mathbb{R}$ with $x \\ge 0$ and $y \\ge 0$, "
+            "$\\sqrt{x + y} \\le \\sqrt{x} + \\sqrt{y}$. "
+            "Use standard inline `$...$` and display `$$...$$` LaTeX math (no preamble)."
+        ),
+    },
+    {
+        "id": "latex_disproved_bounded_seq",
+        "kind": "disproof",
+        "prompt": (
+            "Determine whether the following claim is true or false, and write a complete "
+            "LaTeX proof or counterexample (no preamble): "
+            "Every bounded sequence $(a_n)_{n=1}^{\\infty}$ of real numbers converges."
+        ),
+    },
+    {
+        "id": "latex_epsilon_delta_square",
+        "kind": "proof",
+        "prompt": (
+            "Prove in clean LaTeX using an $\\varepsilon$-$\\delta$ argument (with `\\forall`, "
+            "`\\exists`, and `align*` inside `$$...$$`, no preamble) that $f(x) = x^2$ is "
+            "continuous at $x_0 = 2$."
+        ),
+    },
+    {
+        "id": "latex_lean_translation",
+        "kind": "translation",
+        "prompt": (
+            "Translate this Lean 4 statement and give a complete human-readable LaTeX proof "
+            "(no preamble, using `$...$` and `$$...$$`): "
+            "`theorem target : ∀ (x y : ℝ), 2 * x * y ≤ x ^ 2 + y ^ 2`."
+        ),
+    },
+]
+
+MATH_BLOCK_RE = re.compile(
+    r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$)"
+)
+
+
+def _extract_math_expressions(text: str) -> list[dict[str, Any]]:
+    exprs: list[dict[str, Any]] = []
+    for m in MATH_BLOCK_RE.finditer(text):
+        tok = m.group(0)
+        if tok.startswith("$$") and tok.endswith("$$"):
+            exprs.append({"tex": tok[2:-2].strip(), "display": True})
+        elif tok.startswith("\\[") and tok.endswith("\\]"):
+            exprs.append({"tex": tok[2:-2].strip(), "display": True})
+        elif tok.startswith("\\(") and tok.endswith("\\)"):
+            exprs.append({"tex": tok[2:-2].strip(), "display": False})
+        elif tok.startswith("$") and tok.endswith("$"):
+            exprs.append({"tex": tok[1:-1].strip(), "display": False})
+    return exprs
+
+
+def _validate_with_katex(exprs: list[dict[str, Any]]) -> dict[str, Any]:
+    script = r"""
+import katex from "katex";
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const items = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+const errors = [];
+for (const item of items) {
+  try {
+    katex.renderToString(item.tex, { displayMode: !!item.display, throwOnError: true, strict: "ignore" });
+  } catch (err) {
+    errors.push({ tex: item.tex.slice(0, 120), error: String(err?.message || err) });
+  }
+}
+console.log(JSON.stringify({ total: items.length, valid: items.length - errors.length, errors }));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=str(SITE_DIR),
+        input=json.dumps(exprs).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(proc.stdout.decode("utf-8"))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Verify LaTeX capability of Coscientist 1 at $0.")
+    ap.add_argument("--resume-dcp", default=None, help="Optional DCP checkpoint to test (default: base Inkling-2-Small).")
+    ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--reasoning-effort", type=float, default=0.6)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--account-id", default=os.environ.get("FIREWORKS_ACCOUNT_ID", "sunghyuncho"))
+    ap.add_argument("--out-json", default=None)
+    args = ap.parse_args()
+
+    from fireworks.training.sdk import FireworksClient, FiretitanServiceClient, tinker
+    from training.utils.renderers import Inkling2Renderer, get_text_content
+    from transformers import AutoTokenizer
+
+    cfg = FireworksRunConfig(
+        account_id=args.account_id,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+    )
+    tok = AutoTokenizer.from_pretrained(cfg.tokenizer_model)
+    renderer = Inkling2Renderer(tok, reasoning_effort=args.reasoning_effort)
+    guard = FireworksFreeSessionGuard(cfg)
+
+    fw = FireworksClient(api_key=os.environ["FIREWORKS_API_KEY"], account_id=cfg.account_id)
+    service: Any = None
+    session_name: str | None = None
+    sampler: Any = None
+
+    try:
+        res = fw.create_training_session(
+            base_model=cfg.base_model,
+            training_tier="free",
+            max_lora_rank=cfg.lora_rank,
+            max_batch_size=4,
+            max_seq_len=cfg.max_seq_len,
+            hot_load_deployment_accelerator_type=cfg.hot_load_deployment_accelerator_type,
+        )
+        session_name = res.name
+        guard.bind_session(session_name)
+        service = FiretitanServiceClient.from_reserved(
+            session_name=session_name,
+            api_key=os.environ["FIREWORKS_API_KEY"],
+            account_id=cfg.account_id,
+        )
+        tc = future_result_once(
+            service.create_lora_training_client_async(rank=cfg.lora_rank, alpha=cfg.lora_alpha),
+            180.0,
+        )
+        if args.resume_dcp:
+            print(f"[latex] Loading DCP: {args.resume_dcp}", flush=True)
+            future_result_once(tc.load_state(args.resume_dcp), 180.0)
+        s_res = future_result_once(tc.save_weights_for_sampler("latex-probe"), 180.0)
+        ckpt_path = s_res.path
+        sampler = service.create_sampling_client(model_path=ckpt_path)
+
+        results: list[dict[str, Any]] = []
+        for item in PROMPTS:
+            t0 = time.monotonic()
+            msgs = [
+                {
+                    "role": "system",
+                    "content": "You are Coscientist 1, a rigorous mathematical analysis assistant. Answer concisely using valid KaTeX-compatible LaTeX math.",
+                },
+                {"role": "user", "content": item["prompt"]},
+            ]
+            prompt_input = renderer.build_generation_prompt(msgs)
+            params = tinker.SamplingParams(
+                max_tokens=args.max_tokens,
+                temperature=0.0,
+                stop=renderer.get_stop_sequences(),
+            )
+            sample_res = future_result_once(
+                sampler.sample(prompt=prompt_input, num_samples=1, sampling_params=params),
+                180.0,
+            )
+            seq = sample_res.sequences[0]
+            parsed, _ = renderer.parse_response(seq.tokens)
+            text = get_text_content(parsed)
+            exprs = _extract_math_expressions(text)
+            katex_res = _validate_with_katex(exprs)
+            dt = round(time.monotonic() - t0, 1)
+            row = {
+                "id": item["id"],
+                "kind": item["kind"],
+                "wall_s": dt,
+                "math_blocks": katex_res["total"],
+                "katex_valid": katex_res["valid"],
+                "katex_errors": katex_res["errors"],
+                "passed": katex_res["total"] >= 2 and len(katex_res["errors"]) == 0,
+                "output": text,
+            }
+            results.append(row)
+            print(
+                f"  [{item['id']}] passed={row['passed']} blocks={row['katex_valid']}/{row['math_blocks']} ({dt}s)",
+                flush=True,
+            )
+
+        summary = {
+            "checkpoint": args.resume_dcp or "base",
+            "passed": sum(1 for r in results if r["passed"]),
+            "total": len(results),
+            "total_math_blocks": sum(r["math_blocks"] for r in results),
+            "valid_math_blocks": sum(r["katex_valid"] for r in results),
+            "results": results,
+        }
+        if args.out_json:
+            Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out_json).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({k: v for k, v in summary.items() if k != "results"}, indent=2), flush=True)
+        return 0 if summary["passed"] == summary["total"] else 1
+    finally:
+        if sampler is not None:
+            try:
+                sampler.close()
+            except Exception:
+                pass
+        if service is not None:
+            try:
+                service.close()
+            except Exception:
+                pass
+        if session_name:
+            try:
+                fw.delete_training_session(session_name)
+                print(f"[cleanup] Deleted free session: {session_name}", flush=True)
+            except Exception as exc:
+                print(f"[cleanup] Failed deleting {session_name}: {exc}", flush=True)
+        try:
+            fw.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

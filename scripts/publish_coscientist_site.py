@@ -222,10 +222,14 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
             else:
                 proved_wins += 1
             domain_counts[_domain_tag(wr)] += 1
-        for wr in win_rows[-12:][::-1]:
+        seen_stmts: set[str] = set()
+        for wr in reversed(win_rows):
             stmt = _clean_text(str(wr.get("target_statement", "")))
-            if len(stmt) > 120:
-                stmt = stmt[:117] + "..."
+            if not stmt or stmt in seen_stmts:
+                continue
+            seen_stmts.add(stmt)
+            if len(stmt) > 220:
+                stmt = stmt[:217] + "..."
             recent_wins.append(
                 {
                     "outcome": str(wr.get("ground_truth", "PROVED")),
@@ -233,6 +237,8 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
                     "statement": stmt,
                 }
             )
+            if len(recent_wins) >= 12:
+                break
 
     fin = next((e for e in reversed(raw_events) if e.get("event") == "run_finished"), None)
     stop = next((e for e in reversed(raw_events) if e.get("event") == "stopped"), None)
@@ -243,11 +249,16 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
     eval_summary = None
     if eval_glob:
         ed = _latest_dir(eval_glob)
-        if ed:
-            for ef in sorted(ed.glob("eval_*.jsonl")):
-                eval_summary = _load_eval_summary(ef)
-                if eval_summary:
-                    break
+        if ed and (ed / "summary.json").is_file():
+            try:
+                sm = json.loads((ed / "summary.json").read_text(encoding="utf-8"))
+            except Exception:
+                sm = {}
+            if sm.get("sft_eval") is not None:
+                for ef in sorted(ed.glob("eval_*.jsonl")):
+                    eval_summary = _load_eval_summary(ef)
+                    if eval_summary:
+                        break
 
     done_steps = steps[-1]["step"] if steps else 0
     total_steps = done_steps if (finished and done_steps > 0) else int(start_ev.get("total_steps") or 15)

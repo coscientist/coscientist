@@ -88,7 +88,12 @@ export interface VersionData {
   rl_steps?: RLStep[];
   sft_steps?: SFTStep[];
   domain_share?: { domain: string; count: number }[];
-  recent_wins?: { outcome: string; domain: string; statement: string }[];
+  recent_wins?: {
+    outcome: string;
+    domain: string;
+    statement: string;
+    latex?: string;
+  }[];
   eval: EvalSummary | null;
 }
 

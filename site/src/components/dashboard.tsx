@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   ChartContainer,
@@ -27,6 +28,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
+import { Latex } from "@/components/math";
+import { leanToLatex } from "@/lib/latex";
 import type { SitePayload } from "@/lib/telemetry";
 
 function fmtDur(seconds: number | undefined): string {
@@ -53,6 +56,16 @@ function fmtNum(v: number | null | undefined, digits = 4): string {
   if (typeof v !== "number") return "-";
   return v.toFixed(digits);
 }
+
+function fmtOutcome(outcome: string): string {
+  const upper = outcome.toUpperCase();
+  if (upper === "PROVED") return "Proved";
+  if (upper === "DISPROVED") return "Disproved";
+  return outcome.charAt(0).toUpperCase() + outcome.slice(1).toLowerCase();
+}
+
+const OUTCOME_SUCCESS_BADGE_CLASS =
+  "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
 
 const rewardChartConfig = {
   raw_reward: { label: "raw reward", color: "var(--chart-1)" },
@@ -183,7 +196,7 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
                 {activeRL.totals.verified_wins ?? 0}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                {activeRL.totals.proved_wins ?? 0}P / {activeRL.totals.disproved_wins ?? 0}D
+                {activeRL.totals.proved_wins ?? 0} Proved, {activeRL.totals.disproved_wins ?? 0} Disproved
               </div>
             </CardContent>
           </Card>
@@ -529,10 +542,18 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
               <TableBody>
                 {activeRL.recent_wins.map((w, idx) => (
                   <TableRow key={idx}>
-                    <TableCell>{w.outcome}</TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className={OUTCOME_SUCCESS_BADGE_CLASS}>
+                        {fmtOutcome(w.outcome)}
+                      </Badge>
+                    </TableCell>
                     <TableCell className="text-muted-foreground">{w.domain}</TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground whitespace-normal break-words">
-                      {w.statement}
+                    <TableCell className="whitespace-normal break-words">
+                      <Latex
+                        tex={w.latex ?? leanToLatex(w.statement)}
+                        title={w.statement}
+                        className="text-sm"
+                      />
                     </TableCell>
                   </TableRow>
                 ))}

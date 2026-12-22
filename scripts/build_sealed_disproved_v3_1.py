@@ -94,10 +94,9 @@ theorem disproof : Spec.NegatedTargetStatement := by
   have hq : HasDerivAt (fun x : ℝ => f x / g x) ((1 * g 0 - f 0 * 1) / (g 0) ^ 2) 0 :=
     HasDerivAt.div hf hg hg0
   have heq := h f g hf.differentiableAt hg.differentiableAt hg0 hdg
-  rw [hq.deriv, hf.deriv, hg.deriv] at heq
+  rw [hq.deriv, hf.deriv] at heq
   have hgv : g 0 = 1 := by show (0 : ℝ) + 1 = 1; norm_num
-  have hfv : f 0 = 1 := hgv
-  rw [hgv, hfv] at heq
+  rw [hgv] at heq
   norm_num at heq
 end Submission
 """,
@@ -473,6 +472,7 @@ def main() -> int:
     grader = TrustedGrader(compile_timeout_s=45.0, verify_timeout_s=45.0, spec_timeout_s=60.0)
 
     out_rows: list[dict] = []
+    failures: list[str] = []
     # Retain clean v3.0 rows (with tightened replacements for rows 10, 12, 28)
     for r in v30_rows:
         pid = r["problem_id"]
@@ -489,7 +489,9 @@ def main() -> int:
             )
             res = grader.grade(spec=spec, candidate_code=spec_d["reference_disproof"], mode=ClaimMode.DISPROOF)
             if not res.verified:
-                raise RuntimeError(f"Tightened row {spec_d['problem_id']} FAILED: {res.error} | {(res.compiler_stderr or '')[:400]}")
+                print(f"[TIGHTEN FAIL] {spec_d['problem_id']}: {res.error} | {(res.compiler_stderr or '')[:500]}", flush=True)
+                failures.append(spec_d["problem_id"])
+                continue
             axioms = sorted(res.axioms) if res.axioms else []
             out_rows.append(
                 {
@@ -527,7 +529,9 @@ def main() -> int:
         )
         res = grader.grade(spec=spec, candidate_code=spec_d["reference_disproof"], mode=ClaimMode.DISPROOF)
         if not res.verified:
-            raise RuntimeError(f"Replacement row {spec_d['problem_id']} FAILED: {res.error} | {(res.compiler_stderr or '')[:400]}")
+            print(f"[REPLACE FAIL] {spec_d['problem_id']}: {res.error} | {(res.compiler_stderr or '')[:500]}", flush=True)
+            failures.append(spec_d["problem_id"])
+            continue
         axioms = sorted(res.axioms) if res.axioms else []
         out_rows.append(
             {
@@ -550,6 +554,9 @@ def main() -> int:
         )
         print(f"[REPLACE OK] {spec_d['problem_id']} axioms={axioms}", flush=True)
 
+    if failures:
+        print(f"FAILED {len(failures)} rows: {failures}", flush=True)
+        return 1
     assert len(out_rows) == 32, f"Expected 32 rows, got {len(out_rows)}"
     v31_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out_rows), encoding="utf-8")
     clusters = len({r["semantic_cluster"] for r in out_rows})

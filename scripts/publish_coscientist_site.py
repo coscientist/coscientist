@@ -27,7 +27,11 @@ FORBIDDEN_PATTERNS = (
     re.compile(r"\bts-[0-9a-f]{12,}\b"),
     re.compile(r"\brun-[0-9a-f]{12,}\b"),
     re.compile(r"sunghyuncho", re.IGNORECASE),
+    re.compile(r"anaclumos", re.IGNORECASE),
     re.compile(r"/Users/"),
+    re.compile(r"/root/"),
+    re.compile(r"sandworm", re.IGNORECASE),
+    re.compile(r"\bsbx_[0-9a-f-]{8,}\b"),
     re.compile(r"file://"),
     re.compile(r"FIREWORKS_API_KEY"),
     re.compile(r"\bfw_[A-Za-z0-9_-]{8,}\b"),
@@ -341,20 +345,43 @@ def _load_sft_or_base(ver_id: str, label: str, method: str, run_dir: Path | None
     }
 
 
+def _load_existing_versions() -> dict[str, dict[str, Any]]:
+    if not STATUS_JSON_PATH.is_file():
+        return {}
+    try:
+        raw = json.loads(STATUS_JSON_PATH.read_text(encoding="utf-8"))
+        out: dict[str, dict[str, Any]] = {}
+        for v in raw.get("versions") or []:
+            vid = str(v.get("id") or "")
+            if vid:
+                out[vid] = v
+        return out
+    except Exception:
+        return {}
+
+
 def build_site_payload() -> dict[str, Any]:
+    existing = _load_existing_versions()
     versions: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(ver_id: str, item: dict[str, Any] | None) -> None:
+        chosen = item if item is not None else existing.get(ver_id)
+        if chosen is not None and ver_id not in seen:
+            versions.append(chosen)
+            seen.add(ver_id)
+
+    v7_dir = _latest_dir("rlvr-v7-*")
+    _add("v7", _load_rl_version("v7", "v7", v7_dir, eval_glob="eval-v7-*") if v7_dir else None)
 
     v6_dir = _latest_dir("rlvr-v6-*")
-    if v6_dir:
-        versions.append(_load_rl_version("v6", "v6", v6_dir, eval_glob="eval-v6-*"))
+    _add("v6", _load_rl_version("v6", "v6", v6_dir, eval_glob="eval-v6-*") if v6_dir else None)
 
     v5_dir = _latest_dir("rlvr-v5-*")
-    if v5_dir:
-        versions.append(_load_rl_version("v5", "v5", v5_dir, eval_glob="eval-v5-*"))
+    _add("v5", _load_rl_version("v5", "v5", v5_dir, eval_glob="eval-v5-*") if v5_dir else None)
 
     v4_dir = _latest_dir("rlvr-v4-*")
-    if v4_dir:
-        versions.append(_load_rl_version("v4", "v4", v4_dir, eval_glob="eval-v4-*"))
+    _add("v4", _load_rl_version("v4", "v4", v4_dir, eval_glob="eval-v4-*") if v4_dir else None)
 
     for args in (
         ("base-clean", "Base Clean", "Base", _latest_dir("b0-clean-e06-*"), "eval_b0.jsonl"),
@@ -362,9 +389,12 @@ def build_site_payload() -> dict[str, Any]:
         ("v1", "v1", "SFT", _latest_dir("sft-v1-20261221T222627Z-*") or _latest_dir("sft-v1-*"), "eval_sft-v1.jsonl"),
         ("base-v0", "Base v0", "Base", _latest_dir("b0-eval-v1-*"), "eval_b0.jsonl"),
     ):
-        v = _load_sft_or_base(*args)
-        if v:
+        _add(args[0], _load_sft_or_base(*args))
+
+    for vid, v in existing.items():
+        if vid not in seen:
             versions.append(v)
+            seen.add(vid)
 
     return {
         "updated_at": time.time(),

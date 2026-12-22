@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import platform
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -110,7 +111,8 @@ end Submission
     assert res1.spec_olean_sha256_before == res1.spec_olean_sha256_after
     assert res1.checker_binary_sha256
     assert res1.lean_binary_version
-    assert res1.sandbox_backend == "macos-seatbelt"
+    expected_backend = "macos-seatbelt" if platform.system() == "Darwin" else "linux-bwrap"
+    assert res1.sandbox_backend == expected_backend
     assert res1.spec_cache_hit is False
 
     res2 = grader.grade(spec=spec, candidate_code=candidate, mode=ClaimMode.PROOF)
@@ -393,7 +395,8 @@ def test_all_three_timeout_paths_return_structured_infrastructure_timeout(tmp_pa
     assert r_spec.outcome == GradeOutcome.TIMEOUT
     assert r_spec.infrastructure_failure is True
     assert r_spec.failure_phase == "spec_compile"
-    assert r_spec.sandbox_backend == "macos-seatbelt"
+    expected_backend = "macos-seatbelt" if platform.system() == "Darwin" else "linux-bwrap"
+    assert r_spec.sandbox_backend == expected_backend
 
     repl_to = ExploratoryRepl(TrustedGrader(spec_timeout_s=0.001, spec_cache_dir=tmp_path / "c2"), timeout_s=0.001)
     r_repl = repl_to.check_scratch(fresh_spec, "import Spec")
@@ -719,6 +722,8 @@ def test_pass3_m4_equal_size_preserved_mtime_drift_detected(tmp_path: Path) -> N
 
     st_c = fake_checker.stat()
     st_m = fake_manifest.stat()
+    # Cross Linux CLOCK_REALTIME_COARSE jiffy (~4ms) so st_ctime_ns advances on overwrite.
+    time.sleep(0.02)
     # Replace with EQUAL-SIZE bytes AND restore exact mtime/atime via os.utime!
     fake_checker.write_bytes(b"BBBB_1234567890")
     os.utime(fake_checker, ns=(st_c.st_atime_ns, st_c.st_mtime_ns))

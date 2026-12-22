@@ -792,6 +792,7 @@ DEFAULT_FROZEN_EVAL_FILENAMES: tuple[str, ...] = (
     "eval_analysis_v1.jsonl",
     "eval_analysis_v2_fresh.jsonl",
     "eval_analysis_v3_sealed.jsonl",
+    "eval_analysis_v3_sealed_disproved.jsonl",
 )
 
 

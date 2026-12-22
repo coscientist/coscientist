@@ -24,6 +24,7 @@ import concurrent.futures
 import functools
 import json
 import os
+import random
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -115,22 +116,18 @@ def grade_turn_and_build_feedback(
     """Grade one turn with the trusted Lean 4.36.0 kernel and build exact compiler feedback on rejection."""
     if not parse_ok or not completion_text or not completion_text.strip():
         reason = "Malformed or truncated completion." if not parse_ok else "Empty completion."
+        # Never concatenate a user gap after an unclosed thinking block (Opus review bug 2).
         return {
             "verified": False,
             "reward": 0.0,
             "drop_rollout": False,
-            "stop_episode": False,
+            "stop_episode": True,
             "extraction_status": "parse_failed" if not parse_ok else "empty",
             "claim_mode": None,
             "grade_outcome": None,
             "grade_error": reason,
             "compiler_stderr": "",
-            "feedback": (
-                f"Previous attempt failed formatting ({reason}).\n"
-                "Keep reasoning concise and submit one complete ```lean code block starting with `import Spec` "
-                "defining either `theorem Submission.proof : Spec.TargetStatement` or "
-                "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
-            ),
+            "feedback": "",
         }
 
     extraction = extract_lean_submission(completion_text)
@@ -206,8 +203,8 @@ def grade_turn_and_build_feedback(
         obstruction += f"\nLean stderr:\n{cleaned_stderr}"
 
     suggestions = ""
-    if enable_lemma_hints and cleaned_stderr and "Unknown identifier" in cleaned_stderr:
-        suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=8.0)
+    if enable_lemma_hints and cleaned_stderr and ("Unknown identifier" in cleaned_stderr or "Unknown constant" in cleaned_stderr):
+        suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=20.0)
 
     feedback = (
         f"Trusted Lean 4 Grader rejected attempt ({res.outcome}):\n{obstruction}\n\n"
@@ -655,9 +652,12 @@ def main() -> int:
         ):
             raise RuntimeError(f"Quarantine violation: {it['problem_id']} overlaps held-out eval!")
 
-    # Balance PROVED & DISPROVED (prioritize matched true/false siblings!)
+    # Shuffle before slicing so new Problem Factory v4 theorems & siblings are sampled evenly!
+    rng = random.Random(args.seed)
     dis = [x for x in train_items if x["ground_truth"] == "DISPROVED"]
     pro = [x for x in train_items if x["ground_truth"] == "PROVED"]
+    rng.shuffle(dis)
+    rng.shuffle(pro)
     ordered: list[dict[str, Any]] = []
     pi, di = 0, 0
     while len(ordered) < min(args.max_rows, len(train_items)):

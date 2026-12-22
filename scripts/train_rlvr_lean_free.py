@@ -130,6 +130,16 @@ def lean_rlvr_grade_detail(completion: str, row: dict[str, Any], grader: Trusted
         spec_provenance_reviewed=True,
     )
     res = grader.grade(spec=spec, candidate_code=extraction.code, mode=extraction.claim_mode)
+    if res.infrastructure_failure:
+        return {
+            "reward": None,
+            "infrastructure_failure": True,
+            "extraction_status": str(extraction.status),
+            "claim_mode": str(extraction.claim_mode),
+            "grade_outcome": str(res.outcome),
+            "grade_error": res.error,
+            "compiler_stderr": (res.compiler_stderr or "")[:2000],
+        }
     reward = 0.0
     if gt == "PROVED" and res.verified and res.outcome == GradeOutcome.PROVED:
         reward = 1.0
@@ -137,6 +147,7 @@ def lean_rlvr_grade_detail(completion: str, row: dict[str, Any], grader: Trusted
         reward = 1.0
     return {
         "reward": reward,
+        "infrastructure_failure": False,
         "extraction_status": str(extraction.status),
         "claim_mode": str(extraction.claim_mode),
         "grade_outcome": str(res.outcome),
@@ -145,8 +156,9 @@ def lean_rlvr_grade_detail(completion: str, row: dict[str, Any], grader: Trusted
     }
 
 
-def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float:
-    return float(lean_rlvr_grade_detail(completion, row, grader, parse_ok)["reward"])
+def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader, parse_ok: bool) -> float | None:
+    val = lean_rlvr_grade_detail(completion, row, grader, parse_ok)["reward"]
+    return None if val is None else float(val)
 
 
 def goedel_v2_dynamic_filter(group: Any) -> bool:
@@ -183,11 +195,11 @@ def make_lean_rollout_fn(
     log_lock = asyncio.Lock()
     win_counts: dict[str, int] = {}
 
-    async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float:
+    async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float | None:
         text = get_text_content(message)
         async with sem:
             detail = await asyncio.to_thread(lean_rlvr_grade_detail, text, row, grader, bool(parse_success))
-        reward = float(detail["reward"])
+        reward_opt = detail["reward"]
         pid = str(row["problem_id"])
         async with log_lock:
             if all_rollouts_jsonl is not None:
@@ -201,7 +213,8 @@ def make_lean_rollout_fn(
                                 "prelude_code": row["prelude_code"],
                                 "target_statement": row["target_statement"],
                                 "parse_success": bool(parse_success),
-                                "reward": reward,
+                                "reward": reward_opt,
+                                "infrastructure_failure": bool(detail.get("infrastructure_failure", False)),
                                 "extraction_status": detail["extraction_status"],
                                 "claim_mode": detail["claim_mode"],
                                 "grade_outcome": detail["grade_outcome"],
@@ -214,7 +227,7 @@ def make_lean_rollout_fn(
                         + "\n"
                     )
                     fh.flush()
-            if reward >= 0.99 and wins_jsonl is not None and win_counts.get(pid, 0) < 3:
+            if reward_opt is not None and reward_opt >= 0.99 and wins_jsonl is not None and win_counts.get(pid, 0) < 3:
                 win_counts[pid] = win_counts.get(pid, 0) + 1
                 with wins_jsonl.open("a", encoding="utf-8") as fh:
                     fh.write(
@@ -225,7 +238,7 @@ def make_lean_rollout_fn(
                                 "imports": row["imports"],
                                 "prelude_code": row["prelude_code"],
                                 "target_statement": row["target_statement"],
-                                "reward": reward,
+                                "reward": reward_opt,
                                 "messages": row["messages"] + [message],
                             },
                             default=str,
@@ -233,7 +246,7 @@ def make_lean_rollout_fn(
                         + "\n"
                     )
                     fh.flush()
-        return reward
+        return reward_opt
 
     async def rollout_fn(row: dict[str, Any]) -> Any:
         return await single_turn_renderer_rollout(
@@ -269,6 +282,8 @@ def main() -> int:
     ap.add_argument("--max-concurrency", type=int, default=32)
     ap.add_argument("--max-lean-concurrency", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dcp-save-interval", type=int, default=4)
+    ap.add_argument("--keep-all-train-rows", action="store_true", help="Keep all rows from --train-jsonl without 2:1 rebalancing.")
     ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
     args = ap.parse_args()
 
@@ -285,21 +300,24 @@ def main() -> int:
         if it["problem_id"] in eval_ids or it["kernel_expr_sha256"] in eval_hashes:
             raise RuntimeError(f"Quarantine violation: {it['problem_id']} overlaps frozen eval!")
 
-    # Balance PROVED & DISPROVED cleanly across training prompts
-    pro = [x for x in train_items if x["ground_truth"] == "PROVED"]
-    dis = [x for x in train_items if x["ground_truth"] == "DISPROVED"]
-    ordered: list[dict[str, Any]] = []
-    pi, di = 0, 0
-    while len(ordered) < min(args.max_rows, len(train_items)):
-        for _ in range(2):
-            if pi < len(pro) and len(ordered) < args.max_rows:
-                ordered.append(pro[pi])
-                pi += 1
-        if di < len(dis) and len(ordered) < args.max_rows:
-            ordered.append(dis[di])
-            di += 1
-        if pi >= len(pro) and di >= len(dis):
-            break
+    if args.keep_all_train_rows:
+        ordered = list(train_items[: args.max_rows])
+    else:
+        # Balance PROVED & DISPROVED cleanly across training prompts
+        pro = [x for x in train_items if x["ground_truth"] == "PROVED"]
+        dis = [x for x in train_items if x["ground_truth"] == "DISPROVED"]
+        ordered = []
+        pi, di = 0, 0
+        while len(ordered) < min(args.max_rows, len(train_items)):
+            for _ in range(2):
+                if pi < len(pro) and len(ordered) < args.max_rows:
+                    ordered.append(pro[pi])
+                    pi += 1
+            if di < len(dis) and len(ordered) < args.max_rows:
+                ordered.append(dis[di])
+                di += 1
+            if pi >= len(pro) and di >= len(dis):
+                break
 
     rl_rows = [build_rl_prompt_row(x) for x in ordered]
     run_tag = f"{args.run_name}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
@@ -354,7 +372,7 @@ def main() -> int:
         resolved_rows_offset=0 if args.init_from_checkpoint else None,
         log_path=str(out_dir),
         metrics_file=str(out_dir / "metrics.jsonl"),
-        dcp_save_interval=4,
+        dcp_save_interval=args.dcp_save_interval,
         save_final_checkpoint=True,
         training_tier="free",
         wandb=WandBConfig(project=None),

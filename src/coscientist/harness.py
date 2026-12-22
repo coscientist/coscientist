@@ -179,7 +179,7 @@ SYSTEM_PROMPT_PERSISTENT = (
 
 
 _TEMP_PATH_RE = re.compile(r"(?:/private)?/(?:var/folders|tmp)/[^\s:]+/(Candidate\.lean):")
-_UNKNOWN_IDENT_RE = re.compile(r"Unknown identifier `([^`]+)`")
+_UNKNOWN_IDENT_RE = re.compile(r"Unknown (?:identifier|constant) `([^`]+)`")
 _LEMMA_SUGGEST_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
 _REPO_ROOT_HARNESS = Path(__file__).resolve().parents[2]
 
@@ -774,8 +774,8 @@ class OrchestrationHarness:
             if cleaned_stderr:
                 obstruction += f"\nLean stderr:\n{cleaned_stderr}"
             suggestions = ""
-            if cleaned_stderr and "Unknown identifier" in cleaned_stderr and (deadline_s - time.monotonic()) > 15.0:
-                suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=8.0)
+            if cleaned_stderr and ("Unknown identifier" in cleaned_stderr or "Unknown constant" in cleaned_stderr) and (deadline_s - time.monotonic()) > 25.0:
+                suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=20.0)
             memory.exact_obstructions.append(f"Turn {turns_used} ({extraction.claim_mode}): {obstruction[:600]}")
             memory.failed_approaches.append(
                 f"Turn {turns_used}: {extraction.claim_mode} attempt rejected ({grade.outcome})."

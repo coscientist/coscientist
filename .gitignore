@@ -11,6 +11,9 @@ lean/.lake/
 runs/
 fireworks-training-runs/
 .DS_Store
+.vercel/
+.env.local
 site/.vercel/
 site/.env.local
-site/.gitignore
+site/.next/
+site/node_modules/

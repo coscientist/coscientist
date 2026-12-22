@@ -1,0 +1,16 @@
+/.venv
+/.git
+/.pytest_cache
+/.env
+/.env.local
+/lean
+/fireworks-training-runs
+/runs
+/data
+/src
+/tests
+/scripts
+/docs
+/site/node_modules
+/site/.next
+/site/.env.local

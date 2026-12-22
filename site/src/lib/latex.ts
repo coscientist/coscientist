@@ -73,6 +73,9 @@ function replaceBalancedCall(
 function formatBinder(varsRaw: string, tyRaw: string): string {
   const vars = varsRaw.trim().split(/\s+/).join(", ");
   const ty = tyRaw.trim();
+  // A set of reals is a subset of ℝ, not an element of "Set ℝ".
+  const subset = ty.match(/^Set\s+(\S+)$/);
+  if (subset) return `${vars} \\subseteq ${subset[1]}`;
   if (ty.includes("→") || ty.includes("\\to")) {
     const fnTy = ty.replace(/→/g, "\\to ");
     return `${vars} : ${fnTy}`;
@@ -128,6 +131,13 @@ export function leanToLatex(statement: string): string {
   s = s.replace(/\bComplex\.re\b/g, "\\operatorname{Re}");
   s = s.replace(/\(\s*(\d+)\s*:\s*[ℝℕℤℚℂ]\s*\)/g, "$1");
   s = s.replace(/\bx0\b/g, "x_0");
+  s = s.replace(/\bReal\b(?!\.)/g, "ℝ");
+  s = s.replace(/\bfun\s+([A-Za-z0-9_ ]+?)\s*(?:=>|↦)\s*/g, "$1 ↦ ");
+  // Prefix Iff (A) (B) reads as A ↔ B; keep the parentheses only around compound sides.
+  s = s.replace(/\bIff\s+\(([^()]*)\)\s+\(([^()]*)\)/g, (_, a: string, b: string) => {
+    const side = (x: string) => (/[→↔∧∨∀∃]/.test(x) ? `(${x})` : x);
+    return `${side(a)} ↔ ${side(b)}`;
+  });
 
   // Intervals (parenthesized or bare).
   s = s.replace(/\(\s*(?:Set\.)?Icc\s+([^\s()]+)\s+([^\s()]+)\s*\)/g, "[$1, $2]");
@@ -152,7 +162,10 @@ export function leanToLatex(statement: string): string {
   s = s.replace(/\bConvexOn\s+ℝ\s+Set\.univ\s+([a-zA-Z])\b/g, "$1 \\text{ convex on } \\mathbb{R}");
   s = s.replace(/\bContinuousOn\s+([a-zA-Z])\s+(\([^)]+\)|\[[^\]]+\])/g, "$1 \\text{ continuous on } $2");
   s = s.replace(/\bContinuous\s+([a-zA-Z])\b/g, "$1 \\text{ continuous}");
-  s = s.replace(/\bDifferentiable\s+ℝ\s+([^\s,→]+)\b/g, "$1 \\text{ differentiable}");
+  s = s.replace(/\bDifferentiable\s+ℝ\s+(\\operatorname\{\w+\}|[^\s,→]+\b)/g, "$1 \\text{ differentiable}");
+  s = s.replace(/\bMonotone\s+([a-zA-Z])\b/g, "$1 \\text{ monotone}");
+  s = s.replace(/\bConvex\s+ℝ\s+([a-zA-Z])\b/g, "$1 \\text{ convex}");
+  s = s.replace(/\bIsPreconnected\s+([a-zA-Z])\b/g, "$1 \\text{ preconnected}");
   s = s.replace(/\bStrictMono\s+([a-zA-Z])\b/g, "$1 \\text{ strictly increasing}");
   s = s.replace(/\bInjective\s+([a-zA-Z])\b/g, "$1 \\text{ injective}");
   s = s.replace(/\bSet\.univ\b/g, "\\mathbb{R}");
@@ -222,6 +235,7 @@ export function leanToLatex(statement: string): string {
     ["ℂ", "\\mathbb{C}"],
     ["↔", "\\iff "],
     ["→", "\\implies "],
+    ["↦", "\\mapsto "],
     ["≤", "\\le "],
     ["≥", "\\ge "],
     ["≠", "\\neq "],
@@ -258,6 +272,12 @@ export function leanToLatex(statement: string): string {
   for (const op of KNOWN_OPERATORS) {
     s = s.replace(new RegExp(`\\b${op}\\b`, "g"), `\\operatorname{${op}} `);
   }
+
+  // Any Lean name still left is set upright; in math italics "Isometry" would read as a product of letters.
+  s = s.replace(
+    /\\(?:text|operatorname|mathbb)\{[^{}]*\}|\\[A-Za-z]+|\b[A-Za-z]{2,}[A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*\b/g,
+    (token) => (token.startsWith("\\") ? token : `\\operatorname{${token}}\\;`),
+  );
 
   return s.replace(/\s+/g, " ").trim();
 }

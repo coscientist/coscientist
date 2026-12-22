@@ -596,10 +596,6 @@ def main() -> int:
             progress("session_started", session=session_name, run=run_id)
             print(f"[cloud] Active free run: run_id={run_id} client_sid={client_sid}", flush=True)
 
-            if args.resume_dcp:
-                print(f"[cloud] Loading prior DCP checkpoint: {args.resume_dcp}", flush=True)
-                future_result_once(tc.load_state(args.resume_dcp), 180.0)
-
             probe = build_active_free_session_probe(
                 cfg=cfg,
                 fw=fw,
@@ -659,6 +655,10 @@ def main() -> int:
                 )
                 print(f"[eval-b0] SUMMARY: {json.dumps(summary['b0_eval'])}", flush=True)
                 _write_json_atomic(summary_path, summary)
+
+            if args.resume_dcp:
+                print(f"[cloud] Loading prior DCP checkpoint: {args.resume_dcp}", flush=True)
+                future_result_once(tc.load_state(args.resume_dcp), 180.0)
 
             active_sampler_path: str | None = None
 
@@ -802,8 +802,11 @@ def main() -> int:
                         max_tokens=args.max_tokens,
                         max_completion_cap=args.max_completion_cap,
                         max_wall_clock_s=args.max_wall_clock_s,
-                        temperature=0.0,
+                        temperature=args.eval_temperature,
                         out_jsonl=out_dir / f"eval_{args.run_name}.jsonl",
+                        all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
+                        eval_concurrency=args.eval_concurrency,
+                        independent_resample=args.independent_resample,
                         progress_fn=progress,
                     )
                     progress(
@@ -817,6 +820,9 @@ def main() -> int:
                         },
                     )
                     print(f"[eval-dcp] SUMMARY: {json.dumps(summary['sft_eval'])}", flush=True)
+                    if summary["b0_eval"] is not None:
+                        summary["paired_delta"] = _paired_delta(summary["b0_eval"], summary["sft_eval"])
+                        print(f"[paired] b0 vs {args.run_name}: {json.dumps(summary['paired_delta'])}", flush=True)
                     _write_json_atomic(summary_path, summary)
 
             # Optional Expert-Iteration Rollout Harvesting on a DISJOINT training pool at $0!

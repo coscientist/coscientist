@@ -114,16 +114,23 @@ def grade_turn_and_build_feedback(
 ) -> dict[str, Any]:
     """Grade one turn with the trusted Lean 4.36.0 kernel and build exact compiler feedback on rejection."""
     if not parse_ok or not completion_text or not completion_text.strip():
+        reason = "Malformed or truncated completion." if not parse_ok else "Empty completion."
         return {
             "verified": False,
             "reward": 0.0,
-            "stop_episode": True,
+            "drop_rollout": False,
+            "stop_episode": False,
             "extraction_status": "parse_failed" if not parse_ok else "empty",
             "claim_mode": None,
             "grade_outcome": None,
-            "grade_error": "Malformed or empty completion.",
+            "grade_error": reason,
             "compiler_stderr": "",
-            "feedback": "",
+            "feedback": (
+                f"Previous attempt failed formatting ({reason}).\n"
+                "Keep reasoning concise and submit one complete ```lean code block starting with `import Spec` "
+                "defining either `theorem Submission.proof : Spec.TargetStatement` or "
+                "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
+            ),
         }
 
     extraction = extract_lean_submission(completion_text)
@@ -132,6 +139,7 @@ def grade_turn_and_build_feedback(
         return {
             "verified": False,
             "reward": 0.0,
+            "drop_rollout": False,
             "stop_episode": False,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode) if extraction.claim_mode else None,
@@ -154,6 +162,19 @@ def grade_turn_and_build_feedback(
         spec_provenance_reviewed=True,
     )
     res = grader.grade(spec=spec, candidate_code=extraction.code, mode=extraction.claim_mode)
+    if res.infrastructure_failure:
+        return {
+            "verified": False,
+            "reward": 0.0,
+            "drop_rollout": True,
+            "stop_episode": True,
+            "extraction_status": str(extraction.status),
+            "claim_mode": str(extraction.claim_mode),
+            "grade_outcome": str(res.outcome),
+            "grade_error": res.error,
+            "compiler_stderr": "",
+            "feedback": "",
+        }
     gt = str(row["ground_truth"]).strip().upper()
     verified_match = (
         (gt == "PROVED" and res.verified and res.outcome == GradeOutcome.PROVED)
@@ -163,6 +184,7 @@ def grade_turn_and_build_feedback(
         return {
             "verified": True,
             "reward": 1.0,
+            "drop_rollout": False,
             "stop_episode": True,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode),
@@ -202,6 +224,7 @@ def grade_turn_and_build_feedback(
     return {
         "verified": False,
         "reward": 0.0,
+        "drop_rollout": False,
         "stop_episode": False,
         "extraction_status": str(extraction.status),
         "claim_mode": str(extraction.claim_mode),
@@ -452,6 +475,9 @@ def make_multiturn_tito_rollout_fn(
             chat_history.append(parsed_msg)
             running_prompt_ids.extend(out_tokens)
 
+            if grade_info.get("drop_rollout"):
+                return None
+
             if grade_info["verified"]:
                 final_reward = 1.0
                 break
@@ -505,7 +531,7 @@ def make_multiturn_tito_rollout_fn(
                         fh.write(json.dumps(log_payload, default=str) + "\n")
                         fh.flush()
 
-        return RolloutRun(samples=[sample], reward=final_reward)
+        return RolloutRun(segments=[sample], metadata={"turns_used": len(turn_records)})
 
     return rollout_fn
 
@@ -569,8 +595,12 @@ def run_offline_self_test() -> int:
     gap_start = len(p0) + len(comp1)
     assert sample.loss_mask[gap_start : gap_start + len(gap1)] == [0] * len(gap1)
     assert len(sample.routing_matrices) == len(sample.tokens) - 1
+    from training.utils.rl.rollout.types import RolloutRun, count_trainable_tokens
+
+    run = RolloutRun(segments=[sample], metadata={"turns_used": 2})
+    assert count_trainable_tokens(run) == len(comp1) + len(comp2)
     print(
-        f"TITO SELF-TEST PASSED: len={len(sample.tokens)}, trainable={sum(sample.loss_mask)}, "
+        f"TITO SELF-TEST PASSED: len={len(sample.tokens)}, trainable={count_trainable_tokens(run)}, "
         f"gap_masked={len(gap1)}, effort_headers={effort_count}, R3_len={len(sample.routing_matrices)}"
     )
     return 0

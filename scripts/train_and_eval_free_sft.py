@@ -617,7 +617,7 @@ def main() -> int:
 
             # Optional step-0 b0 baseline evaluation in the SAME $0 session
             if args.eval_b0:
-                b0_res = future_result_once(tc.save_weights_for_sampler("b0"), 180.0)
+                b0_res = future_result_once(tc.save_weights_for_sampler("b0"), 600.0)
                 b0_path = guard.register_sampler_checkpoint("b0", b0_res.path)
                 progress("evaluation_started", step=0)
                 print(f"[eval-b0] Evaluating base b0 ({b0_path}) on {len(eval_items)} held-out problems...", flush=True)
@@ -658,7 +658,7 @@ def main() -> int:
 
             if args.resume_dcp:
                 print(f"[cloud] Loading prior DCP checkpoint: {args.resume_dcp}", flush=True)
-                future_result_once(tc.load_state(args.resume_dcp), 180.0)
+                future_result_once(tc.load_state(args.resume_dcp), 600.0)
 
             active_sampler_path: str | None = None
 
@@ -728,10 +728,10 @@ def main() -> int:
 
                 # Save DCP (for future continuation!) + Sampler checkpoint (`s1`) for immediate $0 eval!
                 progress("checkpoint_saving", step=global_step)
-                d_res = future_result_once(tc.save_state("d1"), 240.0)
+                d_res = future_result_once(tc.save_state("d1"), 600.0)
                 summary["dcp_checkpoint"] = guard.register_dcp_checkpoint("d1", d_res.path)
                 progress("checkpoint_saved", step=global_step, ref=summary["dcp_checkpoint"])
-                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 240.0)
+                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 600.0)
                 s1_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = s1_path
                 active_sampler_path = s1_path
@@ -780,7 +780,7 @@ def main() -> int:
                     print(f"[paired] b0 vs {args.run_name}: {json.dumps(summary['paired_delta'])}", flush=True)
                 _write_json_atomic(summary_path, summary)
             elif args.resume_dcp:
-                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 240.0)
+                s_res = future_result_once(tc.save_weights_for_sampler("s1"), 600.0)
                 active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = active_sampler_path
                 if eval_items:

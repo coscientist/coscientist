@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -148,12 +149,13 @@ def main() -> int:
     sampler: Any = None
 
     try:
-        sid = f"cosci-latex-{int(time.time())}"
-        reserved = fw.reserve_training_session(sid, display_name=sid)
+        sid = f"ts-{uuid.uuid4().hex}"
+        marker = f"cosci-latex-{int(time.time())}"
+        reserved = fw.reserve_training_session(sid, display_name=marker)
         session_name = str(reserved.get("name") or f"accounts/{cfg.account_id}/trainingSessions/{sid}")
         service = FiretitanServiceClient.from_reserved_training_session(
             session_name,
-            expected_display_name=sid,
+            expected_display_name=marker,
             api_key=api_key,
         )
         tc = service.create_lora_training_client(
@@ -165,8 +167,8 @@ def main() -> int:
         )
         if args.resume_dcp:
             print(f"[latex] Loading DCP: {args.resume_dcp}", flush=True)
-            future_result_once(tc.load_state(args.resume_dcp), 180.0)
-        s_res = future_result_once(tc.save_weights_for_sampler("latex-probe"), 180.0)
+            future_result_once(tc.load_state(args.resume_dcp), 600.0)
+        s_res = future_result_once(tc.save_weights_for_sampler("latex-probe"), 600.0)
         ckpt_path = s_res.path
         sampler = service.create_sampling_client(model_path=ckpt_path)
 

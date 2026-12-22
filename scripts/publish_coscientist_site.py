@@ -282,7 +282,10 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
             except Exception:
                 sm = {}
             if sm.get("sft_eval") is not None:
-                for ef in sorted(ed.glob("eval_*.jsonl")):
+                eval_files = [
+                    ef for ef in sorted(ed.glob("eval_*.jsonl")) if ef.name != "eval_b0.jsonl"
+                ]
+                for ef in eval_files:
                     eval_summary = _load_eval_summary(ef)
                     if eval_summary:
                         break
@@ -340,6 +343,10 @@ def _load_sft_or_base(ver_id: str, label: str, method: str, run_dir: Path | None
 
 def build_site_payload() -> dict[str, Any]:
     versions: list[dict[str, Any]] = []
+
+    v6_dir = _latest_dir("rlvr-v6-*")
+    if v6_dir:
+        versions.append(_load_rl_version("v6", "v6", v6_dir, eval_glob="eval-v6-*"))
 
     v5_dir = _latest_dir("rlvr-v5-*")
     if v5_dir:

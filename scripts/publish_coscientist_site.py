@@ -239,6 +239,8 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
             "''",
         )
         seen_stmts: set[str] = set()
+        proved_recent: list[dict[str, Any]] = []
+        disproved_recent: list[dict[str, Any]] = []
         for wr in reversed(win_rows):
             stmt = _clean_text(str(wr.get("target_statement", "")))
             if not stmt or stmt in seen_stmts:
@@ -246,15 +248,24 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
             if len(stmt) > 90 or any(tok in stmt for tok in noise_tokens):
                 continue
             seen_stmts.add(stmt)
-            recent_wins.append(
-                {
-                    "outcome": str(wr.get("ground_truth", "PROVED")),
-                    "domain": _domain_tag(wr),
-                    "statement": stmt,
-                }
-            )
-            if len(recent_wins) >= 12:
+            entry = {
+                "outcome": str(wr.get("ground_truth", "PROVED")),
+                "domain": _domain_tag(wr),
+                "statement": stmt,
+            }
+            if entry["outcome"] == "DISPROVED":
+                if len(disproved_recent) < 6:
+                    disproved_recent.append(entry)
+            else:
+                if len(proved_recent) < 6:
+                    proved_recent.append(entry)
+            if len(proved_recent) >= 6 and len(disproved_recent) >= 6:
                 break
+        for i in range(max(len(proved_recent), len(disproved_recent))):
+            if i < len(proved_recent):
+                recent_wins.append(proved_recent[i])
+            if i < len(disproved_recent):
+                recent_wins.append(disproved_recent[i])
 
     fin = next((e for e in reversed(raw_events) if e.get("event") == "run_finished"), None)
     stop = next((e for e in reversed(raw_events) if e.get("event") == "stopped"), None)

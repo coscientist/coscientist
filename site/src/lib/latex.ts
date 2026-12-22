@@ -125,9 +125,11 @@ export function leanToLatex(statement: string): string {
   }
 
   s = s.replace(/\bFunction\.(Injective|Surjective|Bijective)\b/g, "$1");
-  s = s.replace(/\bSet\.univ\b/g, "\\mathbb{R}");
+  s = s.replace(/\bComplex\.re\b/g, "\\operatorname{Re}");
+  s = s.replace(/\(\s*(\d+)\s*:\s*[ℝℕℤℚℂ]\s*\)/g, "$1");
+  s = s.replace(/\bx0\b/g, "x_0");
 
-  // Intervals.
+  // Intervals (parenthesized or bare).
   s = s.replace(/\(\s*(?:Set\.)?Icc\s+([^\s()]+)\s+([^\s()]+)\s*\)/g, "[$1, $2]");
   s = s.replace(/\(\s*(?:Set\.)?Ioo\s+([^\s()]+)\s+([^\s()]+)\s*\)/g, "($1, $2)");
   s = s.replace(/\(\s*(?:Set\.)?Ico\s+([^\s()]+)\s+([^\s()]+)\s*\)/g, "[$1, $2)");
@@ -136,6 +138,24 @@ export function leanToLatex(statement: string): string {
   s = s.replace(/\(\s*(?:Set\.)?Ici\s+([^\s()]+)\s*\)/g, "[$1, \\infty)");
   s = s.replace(/\(\s*(?:Set\.)?Iio\s+([^\s()]+)\s*\)/g, "(-\\infty, $1)");
   s = s.replace(/\(\s*(?:Set\.)?Iic\s+([^\s()]+)\s*\)/g, "(-\\infty, $1]");
+  s = s.replace(/\bSet\.Icc\s+([^\s(),]+)\s+([^\s(),]+)/g, "[$1, $2]");
+  s = s.replace(/\bSet\.Ioo\s+([^\s(),]+)\s+([^\s(),]+)/g, "($1, $2)");
+  s = s.replace(/\bSet\.Ico\s+([^\s(),]+)\s+([^\s(),]+)/g, "[$1, $2)");
+  s = s.replace(/\bSet\.Ioc\s+([^\s(),]+)\s+([^\s(),]+)/g, "($1, $2]");
+  s = s.replace(/\bSet\.Ioi\s+([^\s(),]+)/g, "($1, \\infty)");
+  s = s.replace(/\bSet\.Ici\s+([^\s(),]+)/g, "[$1, \\infty)");
+  s = s.replace(/\bSet\.Iio\s+([^\s(),]+)/g, "(-\\infty, $1)");
+  s = s.replace(/\bSet\.Iic\s+([^\s(),]+)/g, "(-\\infty, $1]");
+
+  // Human-readable analysis predicates instead of raw Lean identifiers.
+  s = s.replace(/\bStrictConvexOn\s+ℝ\s+Set\.univ\s+([a-zA-Z])\b/g, "$1 \\text{ strictly convex on } \\mathbb{R}");
+  s = s.replace(/\bConvexOn\s+ℝ\s+Set\.univ\s+([a-zA-Z])\b/g, "$1 \\text{ convex on } \\mathbb{R}");
+  s = s.replace(/\bContinuousOn\s+([a-zA-Z])\s+(\([^)]+\)|\[[^\]]+\])/g, "$1 \\text{ continuous on } $2");
+  s = s.replace(/\bContinuous\s+([a-zA-Z])\b/g, "$1 \\text{ continuous}");
+  s = s.replace(/\bDifferentiable\s+ℝ\s+([^\s,→]+)\b/g, "$1 \\text{ differentiable}");
+  s = s.replace(/\bStrictMono\s+([a-zA-Z])\b/g, "$1 \\text{ strictly increasing}");
+  s = s.replace(/\bInjective\s+([a-zA-Z])\b/g, "$1 \\text{ injective}");
+  s = s.replace(/\bSet\.univ\b/g, "\\mathbb{R}");
 
   // Parenthesized quantifier chains: ∀ (f : ℝ → ℝ) (a : ℝ), ...
   s = s.replace(

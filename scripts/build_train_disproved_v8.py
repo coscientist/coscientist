@@ -54,6 +54,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
       have habs : |z| < 1 := by
         have : (|z| : ℝ) < (1 : ℝ) := by simpa using hcast
         exact_mod_cast this
+      rcases abs_lt.mp habs with ⟨h1', h2'⟩
       omega
     · rintro rfl
       norm_num
@@ -86,13 +87,13 @@ theorem disproof : Spec.NegatedTargetStatement := by
   · rw [mem_interior] at hL
     rcases hL with ⟨U, hUs, hUo, h0U⟩
     rcases Metric.isOpen_iff.mp hUo 0 h0U with ⟨ε, hε, hball⟩
-    have hin : ε / 2 ∈ U := hball (by simp [Metric.mem_ball, Real.dist_eq, abs_of_pos (half_pos hε)]; linarith)
+    have hin : ε / 2 ∈ U := hball (by simp [Metric.mem_ball, Real.dist_eq, abs_of_pos hε]; linarith)
     have hle : ε / 2 ≤ 0 := hUs hin
     linarith
   · rw [mem_interior] at hR
     rcases hR with ⟨U, hUs, hUo, h0U⟩
     rcases Metric.isOpen_iff.mp hUo 0 h0U with ⟨ε, hε, hball⟩
-    have hin : -(ε / 2) ∈ U := hball (by simp [Metric.mem_ball, Real.dist_eq, abs_of_pos (half_pos hε)]; linarith)
+    have hin : -(ε / 2) ∈ U := hball (by simp [Metric.mem_ball, Real.dist_eq, abs_of_pos hε]; linarith)
     have hge : (0 : ℝ) ≤ -(ε / 2) := hUs hin
     linarith
 end Submission
@@ -227,7 +228,7 @@ end Submission
 namespace Submission
 theorem disproof : Spec.NegatedTargetStatement := by
   intro h
-  have hopen : IsOpen (Set.range ((↑) : ℚ → ℝ)) := h Rat.denseRange_cast
+  have hopen : IsOpen (Set.range ((↑) : ℚ → ℝ)) := h (Set.range ((↑) : ℚ → ℝ)) Rat.denseRange_cast
   rcases Metric.isOpen_iff.mp hopen 0 ⟨0, by norm_num⟩ with ⟨ε, hε, hball⟩
   rcases exists_irrational_btwn (show (0 : ℝ) < ε / 2 by linarith) with ⟨x, hirr, hx0, hx1⟩
   have hin : x ∈ Set.range ((↑) : ℚ → ℝ) := by
@@ -256,7 +257,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
       (fun x _ => (Real.hasDerivAt_exp x).differentiableAt.differentiableWithinAt)
       (fun x _ => by rw [Real.deriv_exp]; exact (Real.hasDerivAt_exp x).differentiableAt.differentiableWithinAt) ?_
     intro x _
-    rw [Real.deriv_exp, Real.deriv_exp]
+    simp [Function.iterate_succ_apply', Real.deriv_exp]
     exact le_of_lt (Real.exp_pos x)
   have hex : ∃ x0, ∀ x, Real.exp x0 ≤ Real.exp x :=
     h Real.exp hconv ⟨0, fun x => le_of_lt (Real.exp_pos x)⟩
@@ -278,14 +279,14 @@ end Submission
 namespace Submission
 theorem disproof : Spec.NegatedTargetStatement := by
   intro h
-  have hc : Convex ℝ ({(0 : ℝ)} ∪ {(2 : ℝ)}) :=
-    h {(0 : ℝ)} {(2 : ℝ)} (convex_singleton 0) (convex_singleton 2)
-  have hmid := hc (Or.inl rfl) (Or.inr rfl) (a := (1 / 2 : ℝ)) (b := (1 / 2 : ℝ))
+  have hc : Convex ℝ (({(0 : ℝ)} : Set ℝ) ∪ ({(2 : ℝ)} : Set ℝ)) :=
+    h ({(0 : ℝ)} : Set ℝ) ({(2 : ℝ)} : Set ℝ) (convex_singleton 0) (convex_singleton 2)
+  have hmid := hc (Set.mem_union_left _ rfl) (Set.mem_union_right _ rfl) (a := (1 / 2 : ℝ)) (b := (1 / 2 : ℝ))
     (by norm_num) (by norm_num) (by norm_num)
-  simp only [smul_eq_mul, mul_zero, zero_add] at hmid
-  have h1 : (1 : ℝ) ∈ ({(0 : ℝ)} ∪ {(2 : ℝ)}) := by
-    convert hmid using 1; norm_num
-  rcases h1 with h0 | h2 <;> norm_num at h0 h2
+  have h1 : (1 : ℝ) ∈ (({(0 : ℝ)} : Set ℝ) ∪ ({(2 : ℝ)} : Set ℝ)) := by
+    convert hmid using 1
+    norm_num
+  rcases h1 with h0 | h2 <;> simp at h0 h2 <;> norm_num at h0 h2
 end Submission
 """,
     },
@@ -511,14 +512,17 @@ theorem disproof : Spec.NegatedTargetStatement := by
     let M : ℝ := max |y| 2 + 1
     have hM2 : 2 ≤ M := by linarith [le_max_right |y| 2]
     have hMy : |y| ≤ M := by linarith [le_max_left |y| 2]
+    have hMsq : 4 ≤ M ^ 2 := by nlinarith
+    have hMcube : M ≤ M ^ 3 - M := by nlinarith
     have hlow : f (-M) ≤ y := by
       dsimp [f]
       have h1 : y ≥ -|y| := neg_abs_le y
-      nlinarith
+      have hneg : (-M) ^ 3 - (-M) = -(M ^ 3 - M) := by ring
+      linarith
     have hhigh : y ≤ f M := by
       dsimp [f]
       have h1 : y ≤ |y| := le_abs_self y
-      nlinarith
+      linarith
     have hmem : y ∈ Set.Icc (f (-M)) (f M) := ⟨hlow, hhigh⟩
     have hivt := intermediate_value_Icc (show -M ≤ M by linarith) hcont.continuousOn hmem
     rcases hivt with ⟨x, _, hfx⟩
@@ -599,7 +603,7 @@ namespace Submission
 theorem disproof : Spec.NegatedTargetStatement := by
   intro h
   have hb : IsBounded (Real.sin ⁻¹' Icc (-1 : ℝ) 1) :=
-    h Real.sin Real.continuous_sin (Icc (-1) 1) Metric.isBounded_Icc
+    h Real.sin Real.continuous_sin (Icc (-1 : ℝ) 1) (Metric.isBounded_Icc (-1 : ℝ) 1)
   have huniv : Real.sin ⁻¹' Icc (-1 : ℝ) 1 = univ := by
     ext x
     simp [Real.neg_one_le_sin, Real.sin_le_one]
@@ -625,7 +629,7 @@ namespace Submission
 theorem disproof : Spec.NegatedTargetStatement := by
   intro h
   have hlim : Tendsto (fun n : ℕ => (1 : ℝ) * (1 / ((n : ℝ) + 1))) atTop (nhds 0) := by
-    simpa using tendsto_one_div_add_atTop_nhds_zero_nat
+    simpa using (tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ))
   have hne : ∀ n : ℕ, (1 / ((n : ℝ) + 1)) ≠ 0 := fun n => by positivity
   have h1 := h (fun _ => 1) (fun n => 1 / ((n : ℝ) + 1)) hne hlim
   have heq : (1 : ℝ) = 0 := tendsto_nhds_unique tendsto_const_nhds h1
@@ -657,7 +661,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
     linarith
   have h0 := h a hpos hanti
   have h1 : Tendsto a atTop (nhds 1) := by
-    simpa using tendsto_const_nhds.add tendsto_one_div_add_atTop_nhds_zero_nat
+    simpa using tendsto_const_nhds.add (tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ))
   have heq : (1 : ℝ) = 0 := tendsto_nhds_unique h1 h0
   norm_num at heq
 end Submission
@@ -686,7 +690,8 @@ theorem disproof : Spec.NegatedTargetStatement := by
       have hmul : Real.sqrt ((n : ℝ) + 1) * Real.sqrt ((n : ℝ) + 1) = (n : ℝ) + 1 :=
         Real.mul_self_sqrt (by positivity)
       nlinarith
-    · have hinv := tendsto_one_div_add_atTop_nhds_zero_nat
+    · have hinv : Tendsto (fun n : ℕ => (1 : ℝ) / ((n : ℝ) + 1)) atTop (nhds 0) :=
+        tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ)
       have hsqrt := (Real.continuous_sqrt.tendsto 0).comp hinv
       simp only [Real.sqrt_zero, Function.comp_def, Real.sqrt_div (by norm_num : (0 : ℝ) ≤ 1), Real.sqrt_one] at hsqrt
       exact hsqrt
@@ -720,30 +725,32 @@ theorem disproof : Spec.NegatedTargetStatement := by
   intro h
   let a : ℕ → ℝ := fun n => ((-1 : ℝ) ^ n) / ((n : ℝ) + 1)
   have hlim : Tendsto a atTop (nhds 0) := by
-    refine squeeze_zero_norm (fun n => ?_) tendsto_one_div_add_atTop_nhds_zero_nat
+    refine squeeze_zero_norm (fun n => ?_) (tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ))
     dsimp [a]
-    rw [Real.norm_eq_abs, abs_div, abs_pow, abs_neg, abs_one, one_pow, abs_of_pos (by positivity)]
+    rw [abs_div, abs_pow, abs_neg, abs_one, one_pow, abs_of_pos (by positivity)]
   rcases h a ⟨0, hlim⟩ with ⟨N, hinc | hdec⟩
   · have hstep := hinc (2 * N) (by omega)
-    dsimp [a] at hstep
-    have heven : (-1 : ℝ) ^ (2 * N) = 1 := by simp [pow_mul]
-    have hodd : (-1 : ℝ) ^ (2 * N + 1) = -1 := by simp [pow_succ, heven]
-    rw [heven, hodd] at hstep
-    have hpos : (0 : ℝ) < 1 / ((2 * N : ℝ) + 1) := by positivity
-    have hneg : (-1 : ℝ) / (((2 * N + 1 : ℕ) : ℝ) + 1) < 0 := by
-      have : (0 : ℝ) < (((2 * N + 1 : ℕ) : ℝ) + 1) := by positivity
-      exact div_neg_of_neg_of_pos (by norm_num) this
+    have hpos : (0 : ℝ) < a (2 * N) := by
+      dsimp [a]
+      rw [show (-1 : ℝ) ^ (2 * N) = 1 by simp [pow_mul]]
+      positivity
+    have hneg : a (2 * N + 1) < 0 := by
+      dsimp [a]
+      rw [show (-1 : ℝ) ^ (2 * N + 1) = -1 by simp [pow_succ, pow_mul]]
+      exact div_neg_of_neg_of_pos (by norm_num) (by positivity)
     linarith
   · have hstep := hdec (2 * N + 1) (by omega)
-    dsimp [a] at hstep
-    have heven : (-1 : ℝ) ^ (2 * N) = 1 := by simp [pow_mul]
-    have hodd : (-1 : ℝ) ^ (2 * N + 1) = -1 := by simp [pow_succ, heven]
-    have heven2 : (-1 : ℝ) ^ (2 * N + 1 + 1) = 1 := by simp [pow_succ, hodd]
-    rw [hodd, heven2] at hstep
-    have hpos : (0 : ℝ) < 1 / ((((2 * N + 1 + 1 : ℕ) : ℝ)) + 1) := by positivity
-    have hneg : (-1 : ℝ) / ((((2 * N + 1 : ℕ) : ℝ)) + 1) < 0 := by
-      have : (0 : ℝ) < ((((2 * N + 1 : ℕ) : ℝ)) + 1) := by positivity
-      exact div_neg_of_neg_of_pos (by norm_num) this
+    have hneg : a (2 * N + 1) < 0 := by
+      dsimp [a]
+      rw [show (-1 : ℝ) ^ (2 * N + 1) = -1 by simp [pow_succ, pow_mul]]
+      exact div_neg_of_neg_of_pos (by norm_num) (by positivity)
+    have hpos : (0 : ℝ) < a (2 * N + 1 + 1) := by
+      dsimp [a]
+      have h2 : (-1 : ℝ) ^ (2 * N + 1 + 1) = 1 := by
+        rw [show 2 * N + 1 + 1 = 2 * (N + 1) by omega]
+        simp [pow_mul]
+      rw [h2]
+      positivity
     linarith
 end Submission
 """,
@@ -826,8 +833,9 @@ theorem disproof : Spec.NegatedTargetStatement := by
   have hsq : Real.sqrt 2 ≤ 1 := by
     convert h02 using 1 <;> norm_num
   have h2 : (2 : ℝ) ≤ 1 := by
-    have := mul_self_le_mul_self (Real.sqrt_nonneg 2) hsq
-    rwa [Real.mul_self_sqrt (by norm_num)] at this
+    have hmul := mul_self_le_mul_self (Real.sqrt_nonneg 2) hsq
+    rw [Real.mul_self_sqrt (by norm_num)] at hmul
+    linarith
   norm_num at h2
 end Submission
 """,

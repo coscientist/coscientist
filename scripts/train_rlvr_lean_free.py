@@ -104,7 +104,7 @@ def lean_rlvr_reward(completion: str, row: dict[str, Any], grader: TrustedGrader
         return 1.0
 
     # Small shaping bonus (+0.10) only when claim direction matches ground truth and imports Spec cleanly
-    expected_mode = ClaimMode.PROOF if gt == "PROVED" else ClaimMode.DISPROVED
+    expected_mode = ClaimMode.PROOF if gt == "PROVED" else ClaimMode.DISPROOF
     if extraction.claim_mode == expected_mode and "import Spec" in extraction.code:
         return 0.10
     return 0.0

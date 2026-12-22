@@ -116,6 +116,7 @@ def make_lean_rollout_fn(
     grader: TrustedGrader,
     max_lean_concurrency: int = 8,
     renderer_name: str = INKLING_RENDERER,
+    wins_jsonl: Path | None = None,
 ) -> Any:
     from training.renderer import get_text_content
     from training.utils.rl.rollout.single_turn import single_turn_renderer_rollout
@@ -124,11 +125,32 @@ def make_lean_rollout_fn(
     renderer = build_renderer(setup.tokenizer, setup.tokenizer_id, renderer_name, load_image_processor=False)
     sampler = setup.sampler
     sem = asyncio.Semaphore(max(1, max_lean_concurrency))
+    win_lock = asyncio.Lock()
 
     async def grade(row: dict[str, Any], message: Any, parse_success: bool) -> float:
         text = get_text_content(message)
         async with sem:
-            return await asyncio.to_thread(lean_rlvr_reward, text, row, grader, bool(parse_success))
+            reward = await asyncio.to_thread(lean_rlvr_reward, text, row, grader, bool(parse_success))
+        if reward >= 0.99 and wins_jsonl is not None:
+            async with win_lock:
+                with wins_jsonl.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "problem_id": row["problem_id"],
+                                "ground_truth": row["ground_truth"],
+                                "imports": row["imports"],
+                                "prelude_code": row["prelude_code"],
+                                "target_statement": row["target_statement"],
+                                "reward": reward,
+                                "messages": row["messages"] + [message],
+                            },
+                            default=str,
+                        )
+                        + "\n"
+                    )
+                    fh.flush()
+        return reward
 
     async def rollout_fn(row: dict[str, Any]) -> Any:
         return await single_turn_renderer_rollout(
@@ -272,6 +294,7 @@ def main() -> int:
                     grader=grader,
                     max_lean_concurrency=args.max_concurrency,
                     renderer_name=INKLING_RENDERER,
+                    wins_jsonl=out_dir / "harvested_wins.jsonl",
                 ),
                 advantage_fn=compute_advantages,
                 dynamic_filter_fn=has_reward_variance,

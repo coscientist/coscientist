@@ -252,8 +252,8 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <Card size="sm">
             <CardContent className="space-y-2">
-              <div className="font-mono text-xs text-muted-foreground">step</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">step</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {activeRL.done_steps}/{activeRL.total_steps}
               </div>
               <Progress value={progressPct} />
@@ -261,55 +261,55 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="font-mono text-xs text-muted-foreground">raw reward</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">raw reward</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {fmtNum(lastRL?.raw_reward)}
               </div>
-              <div className="font-mono text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 group {fmtNum(lastRL?.filtered_reward)}
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="font-mono text-xs text-muted-foreground">verified wins</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">verified wins</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {activeRL.totals.verified_wins ?? 0}
               </div>
-              <div className="font-mono text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 {activeRL.totals.proved_wins ?? 0}P / {activeRL.totals.disproved_wins ?? 0}D
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="font-mono text-xs text-muted-foreground">trained tokens</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">trained tokens</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {fmtCompact(activeRL.totals.trained_tokens)}
               </div>
-              <div className="font-mono text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 {activeRL.totals.raw_samples ?? 0} rollouts
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="font-mono text-xs text-muted-foreground">truncation</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">truncation</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {fmtPct(lastRL?.truncated_ratio)}
               </div>
-              <div className="font-mono text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 mean {fmtCompact(lastRL?.completion_tokens_mean)} tok
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="font-mono text-xs text-muted-foreground">elapsed</div>
-              <div className="font-mono text-2xl font-semibold tabular-nums">
+              <div className="text-xs text-muted-foreground">elapsed</div>
+              <div className="text-2xl font-semibold tabular-nums">
                 {fmtDur(elapsedSec)}
               </div>
-              <div className="font-mono text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 step {fmtDur(activeRL.totals.avg_step_s)}
               </div>
             </CardContent>
@@ -449,33 +449,33 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
                 const e = v.eval;
                 return (
                   <TableRow key={v.id}>
-                    <TableCell className="font-mono font-medium">{v.label}</TableCell>
-                    <TableCell className="font-mono text-muted-foreground">{v.method}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="font-medium">{v.label}</TableCell>
+                    <TableCell className="text-muted-foreground">{v.method}</TableCell>
+                    <TableCell className="text-right tabular-nums">
                       {v.total_steps > 0 ? `${v.done_steps}/${v.total_steps}` : "0"}
                     </TableCell>
-                    <TableCell className="text-right font-mono font-medium tabular-nums">
+                    <TableCell className="text-right font-medium tabular-nums">
                       {e ? `${e.solved}/${e.n} (${fmtPct(e.solve_rate)})` : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? `${e.proved_ok}/${e.proved_n}` : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? `${e.disproved_ok}/${e.disproved_n}` : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? `${e.mathlib5_ok}/${e.mathlib5_n}` : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? String(e.sycophancy) : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? `${e.malformed_turns}/${e.total_turns}` : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? fmtCompact(e.avg_tokens) : "-"}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">
+                    <TableCell className="text-right tabular-nums">
                       {e ? `${e.avg_wall_s}s` : "-"}
                     </TableCell>
                   </TableRow>
@@ -511,20 +511,20 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
               <TableBody>
                 {rlSteps.map((s) => (
                   <TableRow key={s.step}>
-                    <TableCell className="font-mono font-medium tabular-nums">{s.step}</TableCell>
-                    <TableCell className="text-right font-mono font-medium tabular-nums">{fmtNum(s.raw_reward)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtNum(s.filtered_reward)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtPct(s.filter_ratio)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtPct(s.truncated_ratio)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtCompact(s.completion_tokens_mean)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtCompact(s.target_tokens)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtNum(s.grad_norm, 4)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtNum(s.ppo_kl, 4)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtPct(s.ppo_clip_frac)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtNum(s.inference_k3, 4)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtDur(s.step_time_s)}</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{s.sampler_latency_mean_s}s</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{fmtPct(s.prompt_cache_hit_ratio)}</TableCell>
+                    <TableCell className="font-medium tabular-nums">{s.step}</TableCell>
+                    <TableCell className="text-right font-medium tabular-nums">{fmtNum(s.raw_reward)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtNum(s.filtered_reward)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtPct(s.filter_ratio)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtPct(s.truncated_ratio)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtCompact(s.completion_tokens_mean)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtCompact(s.target_tokens)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtNum(s.grad_norm, 4)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtNum(s.ppo_kl, 4)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtPct(s.ppo_clip_frac)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtNum(s.inference_k3, 4)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtDur(s.step_time_s)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{s.sampler_latency_mean_s}s</TableCell>
+                    <TableCell className="text-right tabular-nums">{fmtPct(s.prompt_cache_hit_ratio)}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -546,36 +546,36 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
                 </TableHeader>
                 <TableBody>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">phase</TableCell>
-                    <TableCell className="text-right font-mono">{activeRL.live_phase || "-"}</TableCell>
+                    <TableCell className="text-muted-foreground">phase</TableCell>
+                    <TableCell className="text-right">{activeRL.live_phase || "-"}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">policy version</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">v{producer.published_version ?? activeRL.done_steps}</TableCell>
+                    <TableCell className="text-muted-foreground">policy version</TableCell>
+                    <TableCell className="text-right tabular-nums">v{producer.published_version ?? activeRL.done_steps}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">in flight</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{producer.in_flight_samples ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">in flight</TableCell>
+                    <TableCell className="text-right tabular-nums">{producer.in_flight_samples ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">buffered groups</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{producer.buffered_groups ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">buffered groups</TableCell>
+                    <TableCell className="text-right tabular-nums">{producer.buffered_groups ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">rows submitted</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{producer.rows_submitted ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">rows submitted</TableCell>
+                    <TableCell className="text-right tabular-nums">{producer.rows_submitted ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">rows completed</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{producer.rows_completed ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">rows completed</TableCell>
+                    <TableCell className="text-right tabular-nums">{producer.rows_completed ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">rows filtered</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{producer.rows_rejected ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">rows filtered</TableCell>
+                    <TableCell className="text-right tabular-nums">{producer.rows_rejected ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="font-mono text-muted-foreground">sampler errors</TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{lastRL?.sampler_errors ?? 0}</TableCell>
+                    <TableCell className="text-muted-foreground">sampler errors</TableCell>
+                    <TableCell className="text-right tabular-nums">{lastRL?.sampler_errors ?? 0}</TableCell>
                   </TableRow>
                 </TableBody>
               </Table>
@@ -595,11 +595,11 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
                 <TableBody>
                   {domains.map((d) => (
                     <TableRow key={d.domain}>
-                      <TableCell className="font-mono">{d.domain}</TableCell>
+                      <TableCell>{d.domain}</TableCell>
                       <TableCell className="w-1/2">
                         <Progress value={Math.round((d.count / maxDom) * 100)} />
                       </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">{d.count}</TableCell>
+                      <TableCell className="text-right tabular-nums">{d.count}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
@@ -623,8 +623,8 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
               <TableBody>
                 {activeRL.recent_wins.map((w, idx) => (
                   <TableRow key={idx}>
-                    <TableCell className="font-mono">{w.outcome}</TableCell>
-                    <TableCell className="font-mono text-muted-foreground">{w.domain}</TableCell>
+                    <TableCell>{w.outcome}</TableCell>
+                    <TableCell className="text-muted-foreground">{w.domain}</TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground whitespace-normal break-words">
                       {w.statement}
                     </TableCell>

@@ -23,6 +23,10 @@ from coscientist.fireworks_guard import (
 )
 from coscientist.harness import ModelTurnOutput
 
+# Serializes non-thread-safe HuggingFace Rust tokenizer mutations inside Inkling2Renderer
+# (`split_special_tokens` / `Already borrowed`) whenever callers share a renderer across threads.
+_DEFAULT_RENDERER_LOCK = threading.RLock()
+
 
 class GuardedFreeSessionSolver:
     """
@@ -51,12 +55,14 @@ class GuardedFreeSessionSolver:
         get_text_content_fn: Any,
         temperature: float = 0.0,
         max_completion_cap: int = 4096,
+        renderer_lock: Any | None = None,
     ) -> None:
         self.guard = guard
         self.service = service
         self.checkpoint_path = checkpoint_path
         self.tokenizer = tokenizer
         self.renderer = renderer
+        self._renderer_lock = renderer_lock if renderer_lock is not None else _DEFAULT_RENDERER_LOCK
         self._tinker = tinker_module
         self._get_text_content = get_text_content_fn
         self.temperature = temperature
@@ -222,7 +228,8 @@ class GuardedFreeSessionSolver:
         return chosen
 
     def count_prompt_tokens(self, messages: list[dict[str, str]]) -> int:
-        prompt = self.renderer.build_generation_prompt(messages)
+        with self._renderer_lock:
+            prompt = self.renderer.build_generation_prompt(messages)
         if hasattr(prompt, "length"):
             return int(prompt.length)
         if hasattr(prompt, "to_ints"):
@@ -292,7 +299,8 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired after sampler initialization.")
 
-            prompt = self.renderer.build_generation_prompt(messages)
+            with self._renderer_lock:
+                prompt = self.renderer.build_generation_prompt(messages)
             prompt_token_ids: list[int] | None = None
             if hasattr(prompt, "to_ints"):
                 prompt_token_ids = list(prompt.to_ints())
@@ -307,7 +315,8 @@ class GuardedFreeSessionSolver:
             # Pre-compute stop sequences & SamplingParams BEFORE admission probe and check deadline (Astra Pass 6 H4)!
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired before constructing sampling params.")
-            stop_seqs = self.renderer.get_stop_sequences()
+            with self._renderer_lock:
+                stop_seqs = self.renderer.get_stop_sequences()
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired while fetching stop sequences.")
             eff_temp = self.temperature
@@ -406,7 +415,8 @@ class GuardedFreeSessionSolver:
                         raise ValueError(f"Sampler returned non-finite logprob at index {idx}: {lp!r}")
                     comp_logprobs.append(float(lp))
 
-            msg, term = self.renderer.parse_response(comp_tokens)
+            with self._renderer_lock:
+                msg, term = self.renderer.parse_response(comp_tokens)
             text = self._get_text_content(msg)
             term_clean = is_clean_parse_termination(term)
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import json
 import math
 import os
@@ -129,6 +130,7 @@ def _evaluate_checkpoint(
     all_traces_jsonl: Path | None = None,
     eval_concurrency: int = 8,
     independent_resample: bool = False,
+    renderer_factory: Any = None,
     progress_fn: Any = None,
 ) -> dict[str, Any]:
     budget = ComputeBudget(
@@ -161,13 +163,39 @@ def _evaluate_checkpoint(
         "solved_by_id": {},
     }
 
+    workers = max(1, min(int(eval_concurrency), max(1, total)))
+    clone_lock = threading.Lock()
+    shared_renderer_lock = threading.RLock()
+    thread_local = threading.local()
+
+    def _get_worker_tok_and_renderer() -> tuple[Any, Any, threading.RLock]:
+        if workers <= 1 or renderer_factory is None:
+            return tok, renderer, shared_renderer_lock
+        cached = getattr(thread_local, "bundle", None)
+        if cached is not None:
+            return cached
+        with clone_lock:
+            try:
+                w_tok = copy.deepcopy(tok)
+                w_renderer = renderer_factory(w_tok)
+                w_lock = threading.RLock()
+            except Exception:
+                w_tok = tok
+                w_renderer = renderer
+                w_lock = shared_renderer_lock
+        bundle = (w_tok, w_renderer, w_lock)
+        thread_local.bundle = bundle
+        return bundle
+
     def _run_one(item: dict[str, Any]) -> None:
+        w_tok, w_renderer, w_rlock = _get_worker_tok_and_renderer()
         solver = GuardedFreeSessionSolver(
             guard=guard,
             service=service,
             checkpoint_path=checkpoint_path,
-            tokenizer=tok,
-            renderer=renderer,
+            tokenizer=w_tok,
+            renderer=w_renderer,
+            renderer_lock=w_rlock,
             tinker_module=tinker,
             get_text_content_fn=get_text_content,
             temperature=temperature,
@@ -297,7 +325,6 @@ def _evaluate_checkpoint(
         finally:
             solver.close(timeout_s=20.0)
 
-    workers = max(1, min(int(eval_concurrency), max(1, total)))
     if workers == 1:
         for it in eval_items:
             _run_one(it)
@@ -382,6 +409,12 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument(
+        "--train-unembed",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable LoRA on unembed/lm_head (set --train-unembed when loading async_rl_loop_serverless RLVR DCP checkpoints).",
+    )
     ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--max-completion-cap", type=int, default=4096)
@@ -418,7 +451,7 @@ def main() -> int:
         training_tier="free",
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
-        train_unembed=False,
+        train_unembed=args.train_unembed,
         max_seq_len=args.max_seq_len,
         output_model_id=args.promote_model_id,
     )
@@ -468,7 +501,8 @@ def main() -> int:
                 raise RuntimeError(f"Spec failed local preflight for {pid}: {err}")
 
     tok = load_tokenizer(cfg.tokenizer_model)
-    renderer = _build_ink2_renderer(tok, cfg, build_renderer, args.reasoning_effort)
+    renderer_factory = lambda t: _build_ink2_renderer(t, cfg, build_renderer, args.reasoning_effort)
+    renderer = renderer_factory(tok)
 
     datums: list[Any] = []
     if args.train_jsonl is not None:
@@ -525,6 +559,7 @@ def main() -> int:
         "max_completion_cap": args.max_completion_cap,
         "lora_rank": cfg.lora_rank,
         "lora_alpha": cfg.lora_alpha,
+        "train_unembed": cfg.train_unembed,
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "base_lr": args.lr,
@@ -642,6 +677,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / "all_traces_b0.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    renderer_factory=renderer_factory,
                     progress_fn=progress,
                 )
                 progress(
@@ -762,6 +798,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    renderer_factory=renderer_factory,
                     progress_fn=progress,
                 )
                 progress(
@@ -807,6 +844,7 @@ def main() -> int:
                         all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
                         eval_concurrency=args.eval_concurrency,
                         independent_resample=args.independent_resample,
+                        renderer_factory=renderer_factory,
                         progress_fn=progress,
                     )
                     progress(
@@ -854,6 +892,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / f"all_rollout_traces_{args.run_name}.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    renderer_factory=renderer_factory,
                 )
                 print(f"[rollout] SUMMARY: {json.dumps(summary['rollout_harvest'])}", flush=True)
                 _write_json_atomic(summary_path, summary)

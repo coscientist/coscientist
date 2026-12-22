@@ -122,6 +122,12 @@ def main() -> int:
     ap.add_argument("--resume-dcp", default=None, help="Optional DCP checkpoint to test (default: base Inkling-2-Small).")
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument(
+        "--train-unembed",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable LoRA on unembed/lm_head (set --train-unembed when loading RLVR DCP checkpoints trained with train_unembed=True).",
+    )
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--account-id", default=os.environ.get("FIREWORKS_ACCOUNT_ID", "sunghyuncho"))
@@ -138,6 +144,7 @@ def main() -> int:
         account_id=args.account_id,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
+        train_unembed=args.train_unembed,
     )
     tok = load_tokenizer(cfg.tokenizer_model)
     renderer = Inkling2Renderer(tok, reasoning_effort=args.reasoning_effort)
@@ -162,7 +169,7 @@ def main() -> int:
             base_model=cfg.base_model,
             rank=cfg.lora_rank,
             alpha=cfg.lora_alpha,
-            train_unembed=False,
+            train_unembed=cfg.train_unembed,
             training_tier="free",
         )
         if args.resume_dcp:
@@ -216,6 +223,7 @@ def main() -> int:
 
         summary = {
             "checkpoint": args.resume_dcp or "base",
+            "train_unembed": cfg.train_unembed,
             "passed": sum(1 for r in results if r["passed"]),
             "total": len(results),
             "total_math_blocks": sum(r["math_blocks"] for r in results),

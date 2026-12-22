@@ -676,3 +676,100 @@ def test_pass11_l112_settled_sample_timeout_preserved() -> None:
     with pytest.raises(TimeoutError, match="custom immediate sampler timeout"):
         solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16, deadline_s=time.monotonic() + 10.0)
     solver.close()
+
+
+def test_guarded_solver_serializes_non_reentrant_shared_renderer_across_threads() -> None:
+    """Regression for Inkling2Renderer Rust tokenizer `Already borrowed` race across concurrent eval workers."""
+    import concurrent.futures
+    import threading
+    import time
+
+    cfg = FireworksRunConfig(account_id="sunghyuncho")
+    run_id = "run-0123456789abcdef0123456789abcdef"
+    client_sid = "1234abcd"
+    session_name = "accounts/sunghyuncho/trainingSessions/ts-rborrow"
+    guard = FreeSessionGuard(
+        config=cfg,
+        training_session_name=session_name,
+        run_id=run_id,
+        client_session_id=client_sid,
+        session_active_probe=lambda: True,
+    )
+    b0 = guard.register_sampler_checkpoint("b0", f"sunghyuncho/{run_id}/b0-{client_sid}")
+
+    class _NonReentrantRenderer:
+        def __init__(self) -> None:
+            self._busy_lock = threading.Lock()
+            self.calls = 0
+
+        def _enter(self) -> None:
+            if not self._busy_lock.acquire(blocking=False):
+                raise RuntimeError("Already borrowed")
+            self.calls += 1
+
+        def _exit(self) -> None:
+            self._busy_lock.release()
+
+        def build_generation_prompt(self, messages):
+            self._enter()
+            try:
+                time.sleep(0.002)
+                return SimpleNamespace(to_ints=lambda: [1, 2, 3])
+            finally:
+                self._exit()
+
+        def get_stop_sequences(self):
+            self._enter()
+            try:
+                time.sleep(0.001)
+                return [200006]
+            finally:
+                self._exit()
+
+        def parse_response(self, tokens):
+            self._enter()
+            try:
+                time.sleep(0.002)
+                return ({"content": "ok"}, SimpleNamespace(is_clean=True))
+            finally:
+                self._exit()
+
+    class _FastSampler:
+        def __init__(self, route: str) -> None:
+            self.deployment_sampler = SimpleNamespace(model=route)
+
+        def sample(self, **kw):
+            seq = SimpleNamespace(tokens=[10, 11, 200006], logprobs=[-0.1, -0.2, -0.05])
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[seq]))
+
+        def close(self) -> None:
+            pass
+
+    class _Svc:
+        def create_sampling_client(self, *, model_path, tokenizer):
+            return _FastSampler(f"{session_name}/checkpoints/{model_path}")
+
+    shared_renderer = _NonReentrantRenderer()
+    shared_tok = object()
+
+    def _worker(_idx: int) -> str:
+        solver = GuardedFreeSessionSolver(
+            guard=guard,
+            service=_Svc(),
+            checkpoint_path=b0,
+            tokenizer=shared_tok,
+            renderer=shared_renderer,
+            tinker_module=SimpleNamespace(SamplingParams=lambda **kw: kw),
+            get_text_content_fn=lambda m: m["content"],
+        )
+        try:
+            assert solver.count_prompt_tokens([{"role": "user", "content": "hi"}]) == 3
+            out = solver.generate([{"role": "user", "content": "hi"}], remaining_tokens=16)
+            return out.text
+        finally:
+            solver.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_worker, range(24)))
+    assert results == ["ok"] * 24
+    assert shared_renderer.calls == 24 * 4

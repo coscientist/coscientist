@@ -89,11 +89,15 @@ theorem disproof : Spec.NegatedTargetStatement := by
   have hf : HasDerivAt f 1 0 := by
     simpa [f] using (hasDerivAt_id (0 : ℝ)).add_const 1
   have hg : HasDerivAt g 1 0 := hf
+  have hg0 : g 0 ≠ 0 := by show (0 : ℝ) + 1 ≠ 0; norm_num
+  have hdg : deriv g 0 ≠ 0 := by rw [hg.deriv]; norm_num
   have hq : HasDerivAt (fun x : ℝ => f x / g x) ((1 * g 0 - f 0 * 1) / (g 0) ^ 2) 0 :=
-    HasDerivAt.div hf hg (by dsimp [g]; norm_num)
-  have heq := h f g hf.differentiableAt hg.differentiableAt (by dsimp [g]; norm_num) (by rw [hg.deriv]; norm_num)
+    HasDerivAt.div hf hg hg0
+  have heq := h f g hf.differentiableAt hg.differentiableAt hg0 hdg
   rw [hq.deriv, hf.deriv, hg.deriv] at heq
-  dsimp [f, g] at heq
+  have hgv : g 0 = 1 := by show (0 : ℝ) + 1 = 1; norm_num
+  have hfv : f 0 = 1 := hgv
+  rw [hgv, hfv] at heq
   norm_num at heq
 end Submission
 """,

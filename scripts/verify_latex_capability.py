@@ -127,42 +127,41 @@ def main() -> int:
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
 
-    from fireworks.training.sdk import FireworksClient, FiretitanServiceClient, tinker
+    from fireworks.training import tinker
+    from fireworks.training.sdk import FireworksClient, FiretitanServiceClient
     from training.renderer import get_text_content
     from training.renderer.inkling2 import Inkling2Renderer
-    from transformers import AutoTokenizer
+    from training.utils.tokenizers import load_tokenizer
 
     cfg = FireworksRunConfig(
         account_id=args.account_id,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
     )
-    tok = AutoTokenizer.from_pretrained(cfg.tokenizer_model)
+    tok = load_tokenizer(cfg.tokenizer_model)
     renderer = Inkling2Renderer(tok, reasoning_effort=args.reasoning_effort)
 
-    fw = FireworksClient(api_key=os.environ["FIREWORKS_API_KEY"], account_id=cfg.account_id)
+    api_key = os.environ["FIREWORKS_API_KEY"]
+    fw = FireworksClient(api_key=api_key)
     service: Any = None
     session_name: str | None = None
     sampler: Any = None
 
     try:
-        res = fw.create_training_session(
+        sid = f"cosci-latex-{int(time.time())}"
+        reserved = fw.reserve_training_session(sid, display_name=sid)
+        session_name = str(reserved.get("name") or f"accounts/{cfg.account_id}/trainingSessions/{sid}")
+        service = FiretitanServiceClient.from_reserved_training_session(
+            session_name,
+            expected_display_name=sid,
+            api_key=api_key,
+        )
+        tc = service.create_lora_training_client(
             base_model=cfg.base_model,
+            rank=cfg.lora_rank,
+            alpha=cfg.lora_alpha,
+            train_unembed=False,
             training_tier="free",
-            max_lora_rank=cfg.lora_rank,
-            max_batch_size=4,
-            max_seq_len=cfg.max_seq_len,
-            hot_load_deployment_accelerator_type=cfg.hot_load_deployment_accelerator_type,
-        )
-        session_name = res.name
-        service = FiretitanServiceClient.from_reserved(
-            session_name=session_name,
-            api_key=os.environ["FIREWORKS_API_KEY"],
-            account_id=cfg.account_id,
-        )
-        tc = future_result_once(
-            service.create_lora_training_client_async(rank=cfg.lora_rank, alpha=cfg.lora_alpha),
-            180.0,
         )
         if args.resume_dcp:
             print(f"[latex] Loading DCP: {args.resume_dcp}", flush=True)

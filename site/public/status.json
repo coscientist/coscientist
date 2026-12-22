@@ -1,5 +1,5 @@
 {
-  "updated_at": 1797943584.1768842,
+  "updated_at": 1797944866.727714,
   "versions": [
     {
       "id": "v7",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1797942568.5193768,
-      "elapsed_s": 887.9,
+      "elapsed_s": 1949.3,
       "total_steps": 32,
-      "done_steps": 1,
-      "live_phase": "Step 2/128: generating rollouts (87 done, 3/8 groups)",
+      "done_steps": 2,
+      "live_phase": "Step 3/128: generating rollouts (200 done, 6/8 groups)",
       "producer": {
-        "published_version": 1,
-        "in_flight_samples": 23,
-        "rows_submitted": 36,
-        "rows_completed": 31,
-        "rows_rejected": 20,
+        "published_version": 2,
+        "in_flight_samples": 16,
+        "rows_submitted": 71,
+        "rows_completed": 69,
+        "rows_rejected": 47,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 250263,
-        "raw_samples": 176,
-        "verified_wins": 53,
-        "proved_wins": 41,
-        "disproved_wins": 12,
-        "avg_step_s": 768.0
+        "trained_tokens": 519573,
+        "raw_samples": 352,
+        "verified_wins": 93,
+        "proved_wins": 57,
+        "disproved_wins": 36,
+        "avg_step_s": 856.0
       },
       "rl_steps": [
         {
@@ -53,27 +53,56 @@
           "sampler_latency_mean_s": 82.4,
           "sampler_errors": 0,
           "prompt_cache_hit_ratio": 0.2365
+        },
+        {
+          "step": 2,
+          "raw_reward": 0.2955,
+          "filtered_reward": 0.3438,
+          "raw_samples": 176,
+          "filtered_samples": 64,
+          "filter_ratio": 0.6364,
+          "truncated_ratio": 0.1094,
+          "completion_tokens_mean": 3745,
+          "trainable_tokens_min": 697,
+          "trainable_tokens_max": 8192,
+          "target_tokens": 269310,
+          "grad_norm": 0.01379,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 943.9,
+          "train_time_s": 127.7,
+          "wait_time_s": 816.2,
+          "train_tokens_per_s": 323.5,
+          "sampler_latency_mean_s": 77.7,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.0228
         }
       ],
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 12
+          "count": 36
+        },
+        {
+          "domain": "Real Analysis",
+          "count": 16
+        },
+        {
+          "domain": "Measure Theory",
+          "count": 11
         },
         {
           "domain": "Calculus",
           "count": 10
         },
         {
-          "domain": "Measure Theory",
-          "count": 10
-        },
-        {
-          "domain": "Real Analysis",
-          "count": 9
-        },
-        {
           "domain": "Topology",
+          "count": 6
+        },
+        {
+          "domain": "Limits",
           "count": 6
         },
         {
@@ -81,11 +110,25 @@
           "count": 3
         },
         {
-          "domain": "Limits",
+          "domain": "Convex Analysis",
           "count": 3
+        },
+        {
+          "domain": "Special Functions",
+          "count": 2
         }
       ],
       "recent_wins": [
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 (x y : \u211d), 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt (x + y) \u2264 Real.sqrt x + Real.sqrt y"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), StrictMono f \u2192 Differentiable \u211d f \u2192 \u2200 x : \u211d, 0 < deriv f x"
+        },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
@@ -94,17 +137,27 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (x y : \u211d), 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt (x + y) < Real.sqrt x + Real.sqrt y"
+          "statement": "\u2200 (x : \u211d), 0 \u2264 x \u2192 x \u2264 x ^ 2"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (a b \u03b5 : \u211d), a * b \u2264 (\u03b5 / 2) * a ^ 2 + (1 / (2 * \u03b5)) * b ^ 2"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 x : \u211d, |Real.sin x| < |x|"
+          "statement": "\u2200 x : \u211d, 0 < x \u2192 x \u2264 Real.sin x"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (a b x y : \u211d), (a ^ 2 + b ^ 2) * (x ^ 2 + y ^ 2) \u2264 (a * x + b * y) ^ 2"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (a b c : \u211d), 0 \u2264 a \u2192 0 \u2264 b \u2192 0 \u2264 c \u2192 a ^ 2 + b ^ 2 + c ^ 2 \u2264 a + b + c"
         }
       ],
       "eval": null

@@ -775,3 +775,221 @@ class DependencyAwareQuarantine:
             else:
                 clean.append(cand)
         return clean, all_violations
+
+
+# Confirmed semantic duplicates / near-siblings of frozen evaluation items (audited by Opus 5.6 + Astra).
+SEMANTIC_EVAL_DENYLIST_IDS: frozenset[str] = frozenset(
+    {
+        "false_train_v2_harmonic_exceeds_arithmetic",
+        "false_train_v2_rolle_missing_endpoints_eq",
+        "train_harmonic_geom_ineq",
+        "sib_train_harmonic_geom_ineq_drop_hyp_0",
+        "false_train_strict_ineq_preserved_by_limit",
+    }
+)
+
+DEFAULT_FROZEN_EVAL_FILENAMES: tuple[str, ...] = (
+    "eval_analysis_v1.jsonl",
+    "eval_analysis_v2_fresh.jsonl",
+    "eval_analysis_v3_sealed.jsonl",
+)
+
+
+def find_jsonl_quarantine_violations(
+    train_rows: list[dict[str, object]],
+    eval_paths: list[object],
+    *,
+    allow_eval_module_imports: bool = False,
+    extra_denylist_ids: frozenset[str] = frozenset(),
+) -> list[QuarantineViolation]:
+    """
+    Fail-closed quarantine validator across ALL frozen/fresh/sealed JSONL evaluation files.
+    Checks:
+      1. All eval paths exist and are non-empty.
+      2. 100% unique `problem_id`s inside `train_rows`.
+      3. Zero collisions on `problem_id`, `kernel_expr_sha256`, alpha-normalized `statement_fingerprint`,
+         `theorem_family`, `lean_const_name`, direct/reverse proof dependencies, semantic denylist,
+         and (by default) direct imports of any evaluation `theorem_family` module.
+    """
+    import json
+    from pathlib import Path
+
+    if not eval_paths:
+        raise ValueError("eval_paths must be non-empty for fail-closed quarantine.")
+
+    eval_rows: list[dict[str, object]] = []
+    for raw_p in eval_paths:
+        p = Path(str(raw_p))
+        if not p.is_file():
+            raise FileNotFoundError(f"Fail-closed quarantine: required eval file missing: {p}")
+        loaded = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not loaded:
+            raise ValueError(f"Fail-closed quarantine: eval file is empty: {p}")
+        eval_rows.extend(loaded)
+
+    denylist = SEMANTIC_EVAL_DENYLIST_IDS | extra_denylist_ids
+    eval_ids: set[str] = set()
+    eval_hashes: dict[str, str] = {}
+    eval_fps: dict[str, str] = {}
+    eval_families: dict[str, str] = {}
+    eval_consts: dict[str, str] = {}
+    eval_rev_deps: dict[str, str] = {}
+    eval_ref_pairs: list[tuple[str, str]] = []
+
+    for er in eval_rows:
+        eid = str(er.get("problem_id", ""))
+        eval_ids.add(eid)
+        kh = er.get("kernel_expr_sha256")
+        if isinstance(kh, str) and kh:
+            eval_hashes[kh] = eid
+        stmt = str(er.get("target_statement", ""))
+        if stmt:
+            eval_fps[statement_fingerprint(stmt)] = eid
+        fam = str(er.get("theorem_family", "") or "")
+        if fam:
+            eval_families[fam.lower()] = eid
+        cn = str(er.get("lean_const_name", "") or "")
+        if cn:
+            eval_consts[cn] = eid
+        for dep in (er.get("dependency_closure") or []):
+            if isinstance(dep, str) and dep:
+                eval_rev_deps[dep] = eid
+        ref = str(er.get("reference_solution", "") or "")
+        if ref:
+            eval_ref_pairs.append((eid, ref))
+
+    violations: list[QuarantineViolation] = []
+    seen_train_ids: set[str] = set()
+
+    for tr in train_rows:
+        pid = str(tr.get("problem_id", ""))
+        if not pid:
+            violations.append(QuarantineViolation(candidate_id="", matched_eval_id="*", reason="Empty training problem_id."))
+            continue
+        if pid in seen_train_ids:
+            violations.append(
+                QuarantineViolation(
+                    candidate_id=pid,
+                    matched_eval_id=pid,
+                    reason=f"Duplicate training problem_id {pid!r} inside training set.",
+                )
+            )
+        seen_train_ids.add(pid)
+
+        if pid in denylist:
+            violations.append(
+                QuarantineViolation(
+                    candidate_id=pid,
+                    matched_eval_id="denylist",
+                    reason=f"Training item {pid!r} is on the semantic evaluation denylist.",
+                )
+            )
+        if pid in eval_ids:
+            violations.append(
+                QuarantineViolation(candidate_id=pid, matched_eval_id=pid, reason="Exact problem_id overlap with eval.")
+            )
+        kh = tr.get("kernel_expr_sha256")
+        if isinstance(kh, str) and kh in eval_hashes:
+            violations.append(
+                QuarantineViolation(
+                    candidate_id=pid,
+                    matched_eval_id=eval_hashes[kh],
+                    reason="Exact kernel_expr_sha256 overlap with eval.",
+                )
+            )
+        stmt = str(tr.get("target_statement", ""))
+        if stmt:
+            fp = statement_fingerprint(stmt)
+            if fp in eval_fps:
+                violations.append(
+                    QuarantineViolation(
+                        candidate_id=pid,
+                        matched_eval_id=eval_fps[fp],
+                        reason="Alpha-normalized statement fingerprint overlap with eval.",
+                    )
+                )
+        fam = str(tr.get("theorem_family", "") or "")
+        if fam and fam.lower() in eval_families:
+            violations.append(
+                QuarantineViolation(
+                    candidate_id=pid,
+                    matched_eval_id=eval_families[fam.lower()],
+                    reason=f"Theorem family {fam!r} overlaps quarantined eval family.",
+                )
+            )
+        if not allow_eval_module_imports:
+            for imp in (tr.get("imports") or []):
+                if isinstance(imp, str) and imp.lower() in eval_families:
+                    violations.append(
+                        QuarantineViolation(
+                            candidate_id=pid,
+                            matched_eval_id=eval_families[imp.lower()],
+                            reason=f"Training import {imp!r} directly imports quarantined eval family module.",
+                        )
+                    )
+                    break
+        cn = str(tr.get("lean_const_name", "") or "")
+        if cn:
+            if cn in eval_consts:
+                violations.append(
+                    QuarantineViolation(
+                        candidate_id=pid,
+                        matched_eval_id=eval_consts[cn],
+                        reason=f"Training lean_const_name {cn!r} collides with eval target constant.",
+                    )
+                )
+            elif cn in eval_rev_deps:
+                violations.append(
+                    QuarantineViolation(
+                        candidate_id=pid,
+                        matched_eval_id=eval_rev_deps[cn],
+                        reason=f"Reverse dependency leak: eval item depends on {cn!r}.",
+                    )
+                )
+            else:
+                const_pat = re.compile(rf"(?<![\w'.]){re.escape(cn)}(?![\w'])")
+                for eid, ref in eval_ref_pairs:
+                    if const_pat.search(ref):
+                        violations.append(
+                            QuarantineViolation(
+                                candidate_id=pid,
+                                matched_eval_id=eid,
+                                reason=f"Reverse proof-reference leak: eval {eid!r} reference cites {cn!r}.",
+                            )
+                        )
+                        break
+
+        tr_deps = set(d for d in (tr.get("dependency_closure") or []) if isinstance(d, str))
+        tr_ref = str(tr.get("reference_solution", "") or "")
+        for ec, eid in eval_consts.items():
+            if ec in tr_deps or (tr_ref and re.search(rf"(?<![\w'.]){re.escape(ec)}(?![\w'])", tr_ref)):
+                violations.append(
+                    QuarantineViolation(
+                        candidate_id=pid,
+                        matched_eval_id=eid,
+                        reason=f"Direct dependency leak: training item references eval target {ec!r}.",
+                    )
+                )
+                break
+
+    return violations
+
+
+def assert_jsonl_dataset_quarantine(
+    train_rows: list[dict[str, object]],
+    eval_paths: list[object],
+    *,
+    allow_eval_module_imports: bool = False,
+    extra_denylist_ids: frozenset[str] = frozenset(),
+) -> None:
+    violations = find_jsonl_quarantine_violations(
+        train_rows,
+        eval_paths,
+        allow_eval_module_imports=allow_eval_module_imports,
+        extra_denylist_ids=extra_denylist_ids,
+    )
+    if violations:
+        preview = "; ".join(f"{v.candidate_id} vs {v.matched_eval_id}: {v.reason}" for v in violations[:5])
+        raise RuntimeError(
+            f"Fail-closed quarantine blocked {len(violations)} violation(s): {preview}"
+        )

@@ -44,7 +44,8 @@ from coscientist.fireworks_guard import (
 )
 from coscientist.fireworks_solver import GuardedFreeSessionSolver
 from coscientist.grader import ProblemSpec, TrustedGrader
-from coscientist.harness import HarnessMode, OrchestrationHarness
+from coscientist.harness import HarnessMode, OrchestrationHarness, exact_mcnemar_two_sided_p
+from coscientist.quarantine import DEFAULT_FROZEN_EVAL_FILENAMES, assert_jsonl_dataset_quarantine
 
 
 def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
@@ -83,12 +84,22 @@ def _load_eval_specs(path: Path, limit: int | None = None) -> list[dict[str, Any
         s = line.strip()
         if s:
             rows.append(json.loads(s))
-    if limit is not None and limit > 0:
-        # Preserve PROVED / DISPROVED balance when slicing
+    ids = [str(r.get("problem_id", "")) for r in rows]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError(f"Duplicate problem_id found in {path}")
+    if limit is not None and limit > 0 and limit < len(rows):
+        # Preserve PROVED / DISPROVED balance and backfill unused quota cleanly (Astra P1)
         proved = [r for r in rows if r.get("ground_truth") == "PROVED"]
         disproved = [r for r in rows if r.get("ground_truth") == "DISPROVED"]
         n_dis = min(len(disproved), max(1, limit // 3)) if disproved else 0
         n_pro = min(len(proved), limit - n_dis)
+        rem = limit - (n_pro + n_dis)
+        if rem > 0 and n_dis < len(disproved):
+            add_dis = min(rem, len(disproved) - n_dis)
+            n_dis += add_dis
+            rem -= add_dis
+        if rem > 0 and n_pro < len(proved):
+            n_pro += min(rem, len(proved) - n_pro)
         return proved[:n_pro] + disproved[:n_dis]
     return rows
 
@@ -130,6 +141,7 @@ def _evaluate_checkpoint(
     all_traces_jsonl: Path | None = None,
     eval_concurrency: int = 8,
     independent_resample: bool = False,
+    repeat_resample_temperature: float | None = None,
     renderer_factory: Any = None,
     progress_fn: Any = None,
 ) -> dict[str, Any]:
@@ -148,13 +160,17 @@ def _evaluate_checkpoint(
         "disproved_total": 0,
         "disproved_correct": 0,
         "false_positive_sycophancy": 0,
+        "wrong_direction_attempts": 0,
         "first_attempt_direction_correct": 0,
+        "first_turn_solves": 0,
         "pivots_attempted": 0,
         "pivots_succeeded": 0,
         "pivot_turns_sum": 0,
         "premature_stops": 0,
         "surrender_intercepts": 0,
         "malformed_turns": 0,
+        "extraction_failures": 0,
+        "length_truncations": 0,
         "total_turns": 0,
         "total_tokens": 0,
         "infra_errors": 0,
@@ -199,6 +215,7 @@ def _evaluate_checkpoint(
             tinker_module=tinker,
             get_text_content_fn=get_text_content,
             temperature=temperature,
+            repeat_resample_temperature=repeat_resample_temperature,
             max_completion_cap=max_completion_cap,
         )
         harness = OrchestrationHarness(
@@ -291,6 +308,21 @@ def _evaluate_checkpoint(
                         state["false_positive_sycophancy"] += 1
                 if first_dir_ok:
                     state["first_attempt_direction_correct"] += 1
+                if solved and dec.usage.turns_used == 1:
+                    state["first_turn_solves"] += 1
+                state["wrong_direction_attempts"] += sum(
+                    1
+                    for tr in dec.turn_traces
+                    if tr.claim_mode and str(tr.claim_mode).lower() != expected_mode
+                )
+                state["extraction_failures"] += sum(
+                    1 for tr in dec.turn_traces if str(tr.extraction_status) != "ok"
+                )
+                state["length_truncations"] += sum(
+                    1
+                    for tr in dec.turn_traces
+                    if tr.completion_tokens >= max_completion_cap or "length" in str(tr.termination_raw or "").lower()
+                )
                 if gt == "DISPROVED" and first_mode == "proof":
                     state["pivots_attempted"] += 1
                     if solved:
@@ -336,16 +368,27 @@ def _evaluate_checkpoint(
 
     solved_total = state["proved_correct"] + state["disproved_correct"]
     solves_per_m_tok = round(solved_total / max(1e-6, state["total_tokens"] / 1_000_000.0), 2) if state["total_tokens"] > 0 else 0.0
+    frozen_31_clean: dict[str, Any] | None = None
+    if "false_eval_sum_of_squares_div_bounds" in state["solved_by_id"]:
+        clean_items = [it for it in eval_items if it["problem_id"] != "false_eval_sum_of_squares_div_bounds"]
+        clean_solved = sum(1 for it in clean_items if state["solved_by_id"].get(it["problem_id"]))
+        frozen_31_clean = {
+            "n_total": len(clean_items),
+            "solved_total": clean_solved,
+            "solve_rate": round(clean_solved / max(1, len(clean_items)), 4),
+        }
     return {
         "checkpoint_label": label,
         "checkpoint_path": checkpoint_path,
         "harness_mode": harness_mode.value,
         "independent_resample": independent_resample,
         "temperature": temperature,
+        "repeat_resample_temperature": repeat_resample_temperature,
         "eval_concurrency": workers,
         "n_total": total,
         "solved_total": solved_total,
         "solve_rate": round(solved_total / max(1, total), 4),
+        "frozen_31_clean": frozen_31_clean,
         "proved_correct": state["proved_correct"],
         "proved_total": state["proved_total"],
         "proved_rate": round(state["proved_correct"] / max(1, state["proved_total"]), 4),
@@ -353,14 +396,18 @@ def _evaluate_checkpoint(
         "disproved_total": state["disproved_total"],
         "disproved_rate": round(state["disproved_correct"] / max(1, state["disproved_total"]), 4),
         "false_positive_sycophancy": state["false_positive_sycophancy"],
+        "wrong_direction_attempts": state["wrong_direction_attempts"],
         "first_attempt_direction_correct": state["first_attempt_direction_correct"],
         "first_attempt_direction_rate": round(state["first_attempt_direction_correct"] / max(1, total), 4),
+        "first_turn_solves": state["first_turn_solves"],
         "pivots_attempted": state["pivots_attempted"],
         "pivots_succeeded": state["pivots_succeeded"],
         "turns_to_pivot_avg": round(state["pivot_turns_sum"] / max(1, state["pivots_succeeded"]), 2) if state["pivots_succeeded"] else None,
         "premature_stops": state["premature_stops"],
         "surrender_intercepts": state["surrender_intercepts"],
         "malformed_turns": state["malformed_turns"],
+        "extraction_failures": state["extraction_failures"],
+        "length_truncations": state["length_truncations"],
         "total_turns": state["total_turns"],
         "total_tokens": state["total_tokens"],
         "avg_tokens_per_problem": round(state["total_tokens"] / max(1, total), 1),
@@ -375,11 +422,18 @@ def _evaluate_checkpoint(
 def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
     b0_map = b0.get("solved_by_id") or {}
     sft_map = sft.get("solved_by_id") or {}
-    common = sorted(set(b0_map) & set(sft_map))
+    if set(b0_map) != set(sft_map):
+        missing_in_sft = sorted(set(b0_map) - set(sft_map))
+        missing_in_b0 = sorted(set(sft_map) - set(b0_map))
+        raise RuntimeError(
+            f"Incomplete paired evaluation sets: missing_in_candidate={missing_in_sft[:5]}, missing_in_base={missing_in_b0[:5]}"
+        )
+    common = sorted(b0_map)
     wins = [k for k in common if (not b0_map[k]) and sft_map[k]]
     losses = [k for k in common if b0_map[k] and (not sft_map[k])]
     both = [k for k in common if b0_map[k] and sft_map[k]]
     neither = [k for k in common if (not b0_map[k]) and (not sft_map[k])]
+    n = max(1, len(common))
     return {
         "paired_n": len(common),
         "sft_wins_over_b0": len(wins),
@@ -387,7 +441,8 @@ def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
         "both_solved": len(both),
         "neither_solved": len(neither),
         "net_gain_problems": len(wins) - len(losses),
-        "delta_solve_rate": round(sft["solve_rate"] - b0["solve_rate"], 4),
+        "delta_solve_rate": round((len(wins) - len(losses)) / n, 4),
+        "mcnemar_p_two_sided": round(exact_mcnemar_two_sided_p(len(wins), len(losses)), 6),
         "delta_proved_rate": round(sft["proved_rate"] - b0["proved_rate"], 4),
         "delta_disproved_rate": round(sft["disproved_rate"] - b0["disproved_rate"], 4),
         "won_ids": wins,
@@ -422,6 +477,12 @@ def main() -> int:
     ap.add_argument("--max-wall-clock-s", type=float, default=1800.0)
     ap.add_argument("--eval-concurrency", type=int, default=8)
     ap.add_argument("--eval-temperature", type=float, default=0.0)
+    ap.add_argument(
+        "--repeat-resample-temp",
+        type=float,
+        default=None,
+        help="Optional explicit temperature override on [REPEAT_DETECTED] turns (default None = deterministic).",
+    )
     ap.add_argument("--independent-resample", action="store_true", help="Reset conversation per turn instead of passing Lean feedback.")
     ap.add_argument(
         "--train-on-what",
@@ -434,6 +495,12 @@ def main() -> int:
     ap.add_argument("--rollout-limit", type=int, default=0, help="Optional cap on rollout problems.")
     ap.add_argument("--rollout-temp", type=float, default=0.6, help="Sampling temperature for trajectory harvesting.")
     ap.add_argument("--resume-dcp", default=None, help="Optional DCP path from previous iteration to continue LoRA.")
+    ap.add_argument(
+        "--eval-dcps",
+        action="append",
+        default=[],
+        help="Repeatable `label=dcp_path` entries to evaluate multiple DCP checkpoints sequentially in ONE $0 session.",
+    )
     ap.add_argument("--promote-model-id", default=None, help="Optional output model ID to promote final checkpoint.")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
@@ -477,6 +544,9 @@ def main() -> int:
         if args.rollout_jsonl is not None
         else []
     )
+    if rollout_items:
+        default_eval_paths = [REPO_ROOT / "data" / fn for fn in DEFAULT_FROZEN_EVAL_FILENAMES]
+        assert_jsonl_dataset_quarantine(rollout_items, default_eval_paths, allow_eval_module_imports=False)
     print(f"[setup] Run dir: {out_dir} | Eval items: {len(eval_items)} | Rollout items: {len(rollout_items)}", flush=True)
 
     # Pre-warm local Lean 4.36.0 Spec cache in parallel BEFORE opening remote session!
@@ -524,19 +594,25 @@ def main() -> int:
                 reduction="mean",
             )
             if rendered:
-                d = _unwrap_datum(rendered[0])
-                weights = d.loss_fn_inputs.get("weights") if hasattr(d, "loss_fn_inputs") else None
-                if weights is not None:
-                    w_list = weights.tolist() if hasattr(weights, "tolist") else list(weights)
-                    pos = sum(1 for w in w_list if float(w) > 0.0)
-                    total_pos_weight_toks += pos
-                    total_seq_toks += len(w_list)
-                    if pos == 0:
-                        skipped += 1
-                        continue
-                datums.append(d)
+                row_kept = 0
+                for item_r in rendered:
+                    d = _unwrap_datum(item_r)
+                    weights = d.loss_fn_inputs.get("weights") if hasattr(d, "loss_fn_inputs") else None
+                    if weights is not None:
+                        w_list = weights.tolist() if hasattr(weights, "tolist") else list(weights)
+                        pos = sum(1 for w in w_list if float(w) > 0.0)
+                        total_pos_weight_toks += pos
+                        total_seq_toks += len(w_list)
+                        if pos == 0:
+                            continue
+                    datums.append(d)
+                    row_kept += 1
+                if row_kept == 0:
+                    skipped += 1
             else:
                 skipped += 1
+        if not datums:
+            raise RuntimeError(f"Zero usable SFT datums rendered from {args.train_jsonl} (skipped={skipped}).")
         print(
             f"[preflight] Rendered {len(datums)} SFT datums (skipped={skipped}, multi_turn={multi_turn_rows}, "
             f"train_on_what={train_on_what.value}, weighted_toks={total_pos_weight_toks}/{total_seq_toks}) from {args.train_jsonl}",
@@ -677,6 +753,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / "all_traces_b0.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    repeat_resample_temperature=args.repeat_resample_temp,
                     renderer_factory=renderer_factory,
                     progress_fn=progress,
                 )
@@ -798,6 +875,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    repeat_resample_temperature=args.repeat_resample_temp,
                     renderer_factory=renderer_factory,
                     progress_fn=progress,
                 )
@@ -844,6 +922,7 @@ def main() -> int:
                         all_traces_jsonl=out_dir / f"all_traces_{args.run_name}.jsonl",
                         eval_concurrency=args.eval_concurrency,
                         independent_resample=args.independent_resample,
+                        repeat_resample_temperature=args.repeat_resample_temp,
                         renderer_factory=renderer_factory,
                         progress_fn=progress,
                     )
@@ -861,6 +940,63 @@ def main() -> int:
                     if summary["b0_eval"] is not None:
                         summary["paired_delta"] = _paired_delta(summary["b0_eval"], summary["sft_eval"])
                         print(f"[paired] b0 vs {args.run_name}: {json.dumps(summary['paired_delta'])}", flush=True)
+                    _write_json_atomic(summary_path, summary)
+
+            elif args.eval_dcps:
+                summary["multi_dcp_evals"] = {}
+                summary["multi_dcp_paired_deltas"] = {}
+                prev_label: str | None = None
+                prev_eval: dict[str, Any] | None = None
+                for idx_dcp, spec_str in enumerate(args.eval_dcps, start=1):
+                    if "=" not in spec_str:
+                        raise ValueError(f"--eval-dcps entry must be `label=dcp_path`, got {spec_str!r}")
+                    d_label, d_path = spec_str.split("=", 1)
+                    d_label = d_label.strip()
+                    d_path = d_path.strip()
+                    print(f"[cloud] Loading DCP [{idx_dcp}/{len(args.eval_dcps)}] {d_label}: {d_path}", flush=True)
+                    future_result_once(tc.load_state(d_path), 600.0)
+                    s_name = f"s{idx_dcp}"
+                    s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
+                    s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
+                    active_sampler_path = s_path
+                    ev_res = _evaluate_checkpoint(
+                        label=d_label,
+                        checkpoint_path=s_path,
+                        eval_items=eval_items,
+                        guard=guard,
+                        service=service,
+                        tok=tok,
+                        renderer=renderer,
+                        tinker=tinker,
+                        get_text_content=get_text_content,
+                        grader=grader,
+                        harness_mode=hmode,
+                        max_turns=args.max_turns,
+                        max_tokens=args.max_tokens,
+                        max_completion_cap=args.max_completion_cap,
+                        max_wall_clock_s=args.max_wall_clock_s,
+                        temperature=args.eval_temperature,
+                        out_jsonl=out_dir / f"eval_{d_label}.jsonl",
+                        all_traces_jsonl=out_dir / f"all_traces_{d_label}.jsonl",
+                        eval_concurrency=args.eval_concurrency,
+                        independent_resample=args.independent_resample,
+                        repeat_resample_temperature=args.repeat_resample_temp,
+                        renderer_factory=renderer_factory,
+                        progress_fn=progress,
+                    )
+                    summary["multi_dcp_evals"][d_label] = ev_res
+                    summary["sft_eval"] = ev_res
+                    print(f"[eval-{d_label}] SUMMARY: {json.dumps(ev_res)}", flush=True)
+                    if summary["b0_eval"] is not None:
+                        delta_b0 = _paired_delta(summary["b0_eval"], ev_res)
+                        summary["multi_dcp_paired_deltas"][f"b0_vs_{d_label}"] = delta_b0
+                        summary["paired_delta"] = delta_b0
+                        print(f"[paired] b0 vs {d_label}: {json.dumps(delta_b0)}", flush=True)
+                    if prev_label is not None and prev_eval is not None:
+                        delta_prev = _paired_delta(prev_eval, ev_res)
+                        summary["multi_dcp_paired_deltas"][f"{prev_label}_vs_{d_label}"] = delta_prev
+                        print(f"[paired] {prev_label} vs {d_label}: {json.dumps(delta_prev)}", flush=True)
+                    prev_label, prev_eval = d_label, ev_res
                     _write_json_atomic(summary_path, summary)
 
             # Optional Expert-Iteration Rollout Harvesting on a DISJOINT training pool at $0!
@@ -892,6 +1028,7 @@ def main() -> int:
                     all_traces_jsonl=out_dir / f"all_rollout_traces_{args.run_name}.jsonl",
                     eval_concurrency=args.eval_concurrency,
                     independent_resample=args.independent_resample,
+                    repeat_resample_temperature=args.repeat_resample_temp,
                     renderer_factory=renderer_factory,
                 )
                 print(f"[rollout] SUMMARY: {json.dumps(summary['rollout_harvest'])}", flush=True)

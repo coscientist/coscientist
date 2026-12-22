@@ -56,6 +56,7 @@ class GuardedFreeSessionSolver:
         temperature: float = 0.0,
         max_completion_cap: int = 4096,
         renderer_lock: Any | None = None,
+        repeat_resample_temperature: float | None = None,
     ) -> None:
         self.guard = guard
         self.service = service
@@ -66,6 +67,7 @@ class GuardedFreeSessionSolver:
         self._tinker = tinker_module
         self._get_text_content = get_text_content_fn
         self.temperature = temperature
+        self.repeat_resample_temperature = repeat_resample_temperature
         self.max_completion_cap = max_completion_cap
         self._sampler: Any = None
         self._closed_samplers: list[Any] = []
@@ -320,10 +322,10 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired while fetching stop sequences.")
             eff_temp = self.temperature
-            if eff_temp == 0.0 and messages:
+            if self.repeat_resample_temperature is not None and eff_temp == 0.0 and messages:
                 last_content = str(messages[-1].get("content", ""))
                 if "[REPEAT_DETECTED]" in last_content:
-                    eff_temp = 0.7
+                    eff_temp = float(self.repeat_resample_temperature)
             sampling_params = self._tinker.SamplingParams(
                 max_tokens=max_tokens,
                 temperature=eff_temp,

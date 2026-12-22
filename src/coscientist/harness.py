@@ -106,12 +106,17 @@ class ExternalProofMemory:
 
 _LEAN_BLOCK_RE = re.compile(r"```lean4?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _UNFENCED_IMPORT_SPEC_RE = re.compile(r"(?m)^[ \t]*import[ \t]+Spec\b")
-_UNFENCED_END_SUBMISSION_RE = re.compile(r"(?m)^[ \t]*end[ \t]+(?:Submission|«Submission»)\b[^\n]*")
+_UNFENCED_END_SUBMISSION_RE = re.compile(r"(?m)^[ \t]*end[ \t]+(?:Submission\b|«Submission»)(?![\w'])[^\n]*")
 # Allow attributes, modifiers, `_root_.Submission.`, and French-guillemet names `«proof»`/`«disproof»` (Astra M5).
 _DECL_PREFIX = r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma)\s+"
+_QUALIFIED_NS_PREFIX = r"(?:_root_\.)?(?:Submission|«Submission»)\."
 _NS_PREFIX = r"(?:(?:_root_\.)?(?:Submission|«Submission»)\.)?"
 _PROOF_DECL_RE = re.compile(_DECL_PREFIX + _NS_PREFIX + r"(?:proof\b|«proof»)", re.MULTILINE)
 _DISPROOF_DECL_RE = re.compile(_DECL_PREFIX + _NS_PREFIX + r"(?:disproof\b|«disproof»)", re.MULTILINE)
+_QUALIFIED_DECL_RE = re.compile(
+    _DECL_PREFIX + _QUALIFIED_NS_PREFIX + r"(?:proof\b|«proof»|disproof\b|«disproof»)",
+    re.MULTILINE,
+)
 
 
 def classify_lean_code(code: str) -> ExtractedSubmission:
@@ -154,6 +159,9 @@ def extract_lean_submission(text: str) -> ExtractedSubmission:
         if end_matches:
             candidate = tail[: end_matches[-1].end()].strip()
             return classify_lean_code(candidate)
+        # Also accept valid top-level unfenced `import Spec ... theorem Submission.proof/disproof` without `end Submission`.
+        if _QUALIFIED_DECL_RE.search(strip_lean_comments_and_strings(tail)):
+            return classify_lean_code(tail)
     return ExtractedSubmission(status=ExtractionStatus.NO_CODE_BLOCK, reason="No fenced ```lean block found.")
 
 

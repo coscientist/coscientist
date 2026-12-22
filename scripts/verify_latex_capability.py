@@ -23,8 +23,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from coscientist.fireworks_guard import (
-    FireworksFreeSessionGuard,
     FireworksRunConfig,
+    close_rest_client_synchronously,
+    close_sampler_synchronously,
+    close_service_synchronously,
     future_result_once,
 )
 
@@ -136,7 +138,6 @@ def main() -> int:
     )
     tok = AutoTokenizer.from_pretrained(cfg.tokenizer_model)
     renderer = Inkling2Renderer(tok, reasoning_effort=args.reasoning_effort)
-    guard = FireworksFreeSessionGuard(cfg)
 
     fw = FireworksClient(api_key=os.environ["FIREWORKS_API_KEY"], account_id=cfg.account_id)
     service: Any = None
@@ -153,7 +154,6 @@ def main() -> int:
             hot_load_deployment_accelerator_type=cfg.hot_load_deployment_accelerator_type,
         )
         session_name = res.name
-        guard.bind_session(session_name)
         service = FiretitanServiceClient.from_reserved(
             session_name=session_name,
             api_key=os.environ["FIREWORKS_API_KEY"],
@@ -228,12 +228,12 @@ def main() -> int:
     finally:
         if sampler is not None:
             try:
-                sampler.close()
+                close_sampler_synchronously(sampler)
             except Exception:
                 pass
         if service is not None:
             try:
-                service.close()
+                close_service_synchronously(service)
             except Exception:
                 pass
         if session_name:
@@ -243,7 +243,7 @@ def main() -> int:
             except Exception as exc:
                 print(f"[cleanup] Failed deleting {session_name}: {exc}", flush=True)
         try:
-            fw.close()
+            close_rest_client_synchronously(fw)
         except Exception:
             pass
 

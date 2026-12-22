@@ -288,7 +288,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
     norm_num
   rcases h1 with h0 | h2
   · simp at h0
-  · simp at h2; norm_num at h2
+  · simp at h2
 end Submission
 """,
     },

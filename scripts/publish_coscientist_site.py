@@ -222,14 +222,30 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
             else:
                 proved_wins += 1
             domain_counts[_domain_tag(wr)] += 1
+        noise_tokens = (
+            "inst",
+            "HAdd",
+            "HMul",
+            "HSub",
+            "HPow",
+            "OfNat",
+            "OrderHom",
+            "qParam",
+            "UniqueDiff",
+            "HasFDeriv",
+            "HasStrictDeriv",
+            "atTop",
+            "sSup",
+            "''",
+        )
         seen_stmts: set[str] = set()
         for wr in reversed(win_rows):
             stmt = _clean_text(str(wr.get("target_statement", "")))
             if not stmt or stmt in seen_stmts:
                 continue
+            if len(stmt) > 90 or any(tok in stmt for tok in noise_tokens):
+                continue
             seen_stmts.add(stmt)
-            if len(stmt) > 220:
-                stmt = stmt[:217] + "..."
             recent_wins.append(
                 {
                     "outcome": str(wr.get("ground_truth", "PROVED")),
@@ -272,7 +288,7 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
         "elapsed_s": raw_events[-1].get("elapsed_s", 0) if raw_events else 0,
         "total_steps": total_steps,
         "done_steps": done_steps,
-        "live_phase": "complete" if finished else _clean_text(live_raw.get("status")),
+        "live_phase": "Complete" if finished else _clean_text(live_raw.get("status")),
         "producer": producer,
         "totals": {
             "trained_tokens": sum(s["target_tokens"] for s in steps),
@@ -323,10 +339,10 @@ def build_site_payload() -> dict[str, Any]:
         versions.append(_load_rl_version("v4", "v4", v4_dir, eval_glob="eval-v4-*"))
 
     for args in (
-        ("base-clean", "base clean", "Base", _latest_dir("b0-clean-e06-*"), "eval_b0.jsonl"),
+        ("base-clean", "Base Clean", "Base", _latest_dir("b0-clean-e06-*"), "eval_b0.jsonl"),
         ("v2", "v2", "SFT", _latest_dir("sft-v2-*"), "eval_sft-v2.jsonl"),
         ("v1", "v1", "SFT", _latest_dir("sft-v1-20261221T222627Z-*") or _latest_dir("sft-v1-*"), "eval_sft-v1.jsonl"),
-        ("base-v0", "base v0", "Base", _latest_dir("b0-eval-v1-*"), "eval_b0.jsonl"),
+        ("base-v0", "Base v0", "Base", _latest_dir("b0-eval-v1-*"), "eval_b0.jsonl"),
     ):
         v = _load_sft_or_base(*args)
         if v:

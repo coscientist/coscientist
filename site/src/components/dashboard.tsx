@@ -68,36 +68,36 @@ const OUTCOME_SUCCESS_BADGE_CLASS =
   "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
 
 const rewardChartConfig = {
-  raw_reward: { label: "raw reward", color: "var(--chart-1)" },
-  filtered_reward: { label: "group reward", color: "var(--chart-2)" },
+  raw_reward: { label: "Raw Reward", color: "var(--chart-1)" },
+  filtered_reward: { label: "Group Reward", color: "var(--chart-2)" },
 } satisfies ChartConfig;
 
 const policyChartConfig = {
-  grad_norm: { label: "grad norm", color: "var(--chart-1)" },
-  ppo_clip_frac: { label: "ppo clip", color: "var(--chart-3)" },
-  ppo_kl: { label: "ppo kl", color: "var(--chart-4)" },
+  grad_norm: { label: "Grad Norm", color: "var(--chart-1)" },
+  ppo_clip_frac: { label: "PPO Clip", color: "var(--chart-3)" },
+  ppo_kl: { label: "PPO KL", color: "var(--chart-4)" },
 } satisfies ChartConfig;
 
 const tokenChartConfig = {
-  completion_tokens_mean: { label: "mean tokens", color: "var(--chart-1)" },
-  trainable_tokens_min: { label: "min tokens", color: "var(--chart-2)" },
+  completion_tokens_mean: { label: "Mean Tokens", color: "var(--chart-1)" },
+  trainable_tokens_min: { label: "Min Tokens", color: "var(--chart-2)" },
 } satisfies ChartConfig;
 
 const timingChartConfig = {
-  step_time_s: { label: "step s", color: "var(--chart-1)" },
-  train_time_s: { label: "train s", color: "var(--chart-2)" },
-  train_tokens_per_s: { label: "tok/s", color: "var(--chart-3)" },
+  step_time_s: { label: "Step Time (s)", color: "var(--chart-1)" },
+  train_time_s: { label: "Train Time (s)", color: "var(--chart-2)" },
+  train_tokens_per_s: { label: "Tokens / s", color: "var(--chart-3)" },
 } satisfies ChartConfig;
 
 const benchChartConfig = {
-  solve_rate: { label: "solved", color: "var(--chart-1)" },
-  proved_rate: { label: "proved", color: "var(--chart-2)" },
-  disproved_rate: { label: "disproved", color: "var(--chart-3)" },
+  solve_rate: { label: "Solved", color: "var(--chart-1)" },
+  proved_rate: { label: "Proved", color: "var(--chart-2)" },
+  disproved_rate: { label: "Disproved", color: "var(--chart-3)" },
 } satisfies ChartConfig;
 
 const sftChartConfig = {
-  v1: { label: "v1 loss", color: "var(--chart-1)" },
-  v2: { label: "v2 loss", color: "var(--chart-2)" },
+  v1: { label: "v1 Loss", color: "var(--chart-1)" },
+  v2: { label: "v2 Loss", color: "var(--chart-2)" },
 } satisfies ChartConfig;
 
 export function Dashboard({ initialData }: { initialData: SitePayload }) {
@@ -171,7 +171,7 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <Card size="sm">
             <CardContent className="space-y-2">
-              <div className="text-xs text-muted-foreground">step</div>
+              <div className="text-xs text-muted-foreground">Step</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {activeRL.done_steps}/{activeRL.total_steps}
               </div>
@@ -180,18 +180,18 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="text-xs text-muted-foreground">raw reward</div>
+              <div className="text-xs text-muted-foreground">Raw Reward</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {fmtNum(lastRL?.raw_reward)}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                group {fmtNum(lastRL?.filtered_reward)}
+                Group {fmtNum(lastRL?.filtered_reward)}
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="text-xs text-muted-foreground">verified wins</div>
+              <div className="text-xs text-muted-foreground">Verified Wins</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {activeRL.totals.verified_wins ?? 0}
               </div>
@@ -202,34 +202,34 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="text-xs text-muted-foreground">trained tokens</div>
+              <div className="text-xs text-muted-foreground">Trained Tokens</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {fmtCompact(activeRL.totals.trained_tokens)}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                {activeRL.totals.raw_samples ?? 0} rollouts
+                {activeRL.totals.raw_samples ?? 0} Rollouts
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="text-xs text-muted-foreground">truncation</div>
+              <div className="text-xs text-muted-foreground">Truncation</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {fmtPct(lastRL?.truncated_ratio)}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                mean {fmtCompact(lastRL?.completion_tokens_mean)} tok
+                Mean {fmtCompact(lastRL?.completion_tokens_mean)} Tokens
               </div>
             </CardContent>
           </Card>
           <Card size="sm">
             <CardContent className="space-y-1">
-              <div className="text-xs text-muted-foreground">elapsed</div>
+              <div className="text-xs text-muted-foreground">Elapsed</div>
               <div className="text-2xl font-semibold tabular-nums">
                 {fmtDur(elapsedSec)}
               </div>
               <div className="text-xs text-muted-foreground tabular-nums">
-                step {fmtDur(activeRL.totals.avg_step_s)}
+                Avg Step {fmtDur(activeRL.totals.avg_step_s)}
               </div>
             </CardContent>
           </Card>
@@ -350,17 +350,17 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>version</TableHead>
-                <TableHead>method</TableHead>
-                <TableHead className="text-right">steps</TableHead>
-                <TableHead className="text-right">solved</TableHead>
-                <TableHead className="text-right">proved</TableHead>
-                <TableHead className="text-right">disproved</TableHead>
-                <TableHead className="text-right">mathlib5</TableHead>
-                <TableHead className="text-right">sycophancy</TableHead>
-                <TableHead className="text-right">malformed</TableHead>
-                <TableHead className="text-right">avg tok</TableHead>
-                <TableHead className="text-right">avg wall</TableHead>
+                <TableHead>Version</TableHead>
+                <TableHead>Method</TableHead>
+                <TableHead className="text-right">Steps</TableHead>
+                <TableHead className="text-right">Solved</TableHead>
+                <TableHead className="text-right">Proved</TableHead>
+                <TableHead className="text-right">Disproved</TableHead>
+                <TableHead className="text-right">Mathlib-5</TableHead>
+                <TableHead className="text-right">Sycophancy</TableHead>
+                <TableHead className="text-right">Malformed</TableHead>
+                <TableHead className="text-right">Avg Tokens</TableHead>
+                <TableHead className="text-right">Avg Wall</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -411,20 +411,20 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>step</TableHead>
-                  <TableHead className="text-right">raw</TableHead>
-                  <TableHead className="text-right">group</TableHead>
-                  <TableHead className="text-right">filter</TableHead>
-                  <TableHead className="text-right">trunc</TableHead>
-                  <TableHead className="text-right">avg tok</TableHead>
-                  <TableHead className="text-right">trained</TableHead>
-                  <TableHead className="text-right">grad</TableHead>
-                  <TableHead className="text-right">kl</TableHead>
-                  <TableHead className="text-right">clip</TableHead>
-                  <TableHead className="text-right">k3</TableHead>
-                  <TableHead className="text-right">time</TableHead>
-                  <TableHead className="text-right">lat</TableHead>
-                  <TableHead className="text-right">cache</TableHead>
+                  <TableHead>Step</TableHead>
+                  <TableHead className="text-right">Raw</TableHead>
+                  <TableHead className="text-right">Group</TableHead>
+                  <TableHead className="text-right">Filter</TableHead>
+                  <TableHead className="text-right">Truncated</TableHead>
+                  <TableHead className="text-right">Avg Tokens</TableHead>
+                  <TableHead className="text-right">Trained</TableHead>
+                  <TableHead className="text-right">Grad</TableHead>
+                  <TableHead className="text-right">KL</TableHead>
+                  <TableHead className="text-right">Clip</TableHead>
+                  <TableHead className="text-right">K3</TableHead>
+                  <TableHead className="text-right">Time</TableHead>
+                  <TableHead className="text-right">Latency</TableHead>
+                  <TableHead className="text-right">Cache</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -459,41 +459,41 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>metric</TableHead>
-                    <TableHead className="text-right">value</TableHead>
+                    <TableHead>Metric</TableHead>
+                    <TableHead className="text-right">Value</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">phase</TableCell>
+                    <TableCell className="text-muted-foreground">Phase</TableCell>
                     <TableCell className="text-right">{activeRL.live_phase || "-"}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">policy version</TableCell>
+                    <TableCell className="text-muted-foreground">Policy Version</TableCell>
                     <TableCell className="text-right tabular-nums">v{producer.published_version ?? activeRL.done_steps}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">in flight</TableCell>
+                    <TableCell className="text-muted-foreground">In Flight</TableCell>
                     <TableCell className="text-right tabular-nums">{producer.in_flight_samples ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">buffered groups</TableCell>
+                    <TableCell className="text-muted-foreground">Buffered Groups</TableCell>
                     <TableCell className="text-right tabular-nums">{producer.buffered_groups ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">rows submitted</TableCell>
+                    <TableCell className="text-muted-foreground">Rows Submitted</TableCell>
                     <TableCell className="text-right tabular-nums">{producer.rows_submitted ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">rows completed</TableCell>
+                    <TableCell className="text-muted-foreground">Rows Completed</TableCell>
                     <TableCell className="text-right tabular-nums">{producer.rows_completed ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">rows filtered</TableCell>
+                    <TableCell className="text-muted-foreground">Rows Filtered</TableCell>
                     <TableCell className="text-right tabular-nums">{producer.rows_rejected ?? 0}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell className="text-muted-foreground">sampler errors</TableCell>
+                    <TableCell className="text-muted-foreground">Sampler Errors</TableCell>
                     <TableCell className="text-right tabular-nums">{lastRL?.sampler_errors ?? 0}</TableCell>
                   </TableRow>
                 </TableBody>
@@ -506,9 +506,9 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>domain</TableHead>
-                    <TableHead>share</TableHead>
-                    <TableHead className="text-right">wins</TableHead>
+                    <TableHead>Domain</TableHead>
+                    <TableHead>Share</TableHead>
+                    <TableHead className="text-right">Wins</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -534,9 +534,9 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>outcome</TableHead>
-                  <TableHead>domain</TableHead>
-                  <TableHead>statement</TableHead>
+                  <TableHead>Outcome</TableHead>
+                  <TableHead>Domain</TableHead>
+                  <TableHead>Statement</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -548,7 +548,7 @@ export function Dashboard({ initialData }: { initialData: SitePayload }) {
                       </Badge>
                     </TableCell>
                     <TableCell className="text-muted-foreground">{w.domain}</TableCell>
-                    <TableCell className="whitespace-normal break-words">
+                    <TableCell className="max-w-0 w-full overflow-x-auto whitespace-nowrap">
                       <Latex
                         tex={w.latex ?? leanToLatex(w.statement)}
                         title={w.statement}

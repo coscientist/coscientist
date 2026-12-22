@@ -70,54 +70,62 @@ function replaceBalancedCall(
   return out;
 }
 
+function formatBinder(varsRaw: string, tyRaw: string): string {
+  const vars = varsRaw.trim().split(/\s+/).join(", ");
+  const ty = tyRaw.trim();
+  if (ty.includes("→") || ty.includes("\\to")) {
+    const fnTy = ty.replace(/→/g, "\\to ");
+    return `${vars} : ${fnTy}`;
+  }
+  return `${vars} \\in ${ty}`;
+}
+
+const SUBSCRIPT_MAP: Record<string, string> = {
+  "₀": "_0",
+  "₁": "_1",
+  "₂": "_2",
+  "₃": "_3",
+  "₄": "_4",
+  "₅": "_5",
+  "₆": "_6",
+  "₇": "_7",
+  "₈": "_8",
+  "₉": "_9",
+};
+
 const KNOWN_OPERATORS = [
-  "UniqueDiffWithinAt",
-  "UniqueDiffOn",
   "ContinuousOn",
   "ContinuousAt",
   "Continuous",
-  "DifferentiableWithinAt",
   "DifferentiableAt",
   "DifferentiableOn",
   "Differentiable",
-  "HasDerivAt",
-  "HasDerivWithinAt",
   "StrictMono",
   "StrictAnti",
   "MonotoneOn",
   "Monotone",
-  "Antitone",
   "ConvexOn",
   "StrictConvexOn",
   "ConcaveOn",
-  "Tendsto",
-  "IsLittleO",
-  "IsBigO",
-  "BddAbove",
-  "BddBelow",
   "IsCompact",
   "IsClosed",
   "IsOpen",
   "Injective",
   "Surjective",
   "Bijective",
-  "Summable",
-  "Integrable",
-  "Measurable",
-  "CauchySeq",
 ];
 
 export function leanToLatex(statement: string): string {
   let s = statement.trim();
   if (!s) return "";
 
-  // Clean Lean typeclass noise from extracted Mathlib terms.
-  s = s.replace(/\bSet\.instMembership\.mem\s+/g, "");
-  s = s.replace(/\bReal\.instLT\.lt\s+/g, "");
-  s = s.replace(/\bComplex\.instNorm\.norm\s+([A-Za-z0-9_]+)/g, "\\|$1\\|");
-  s = s.replace(/\bFilter\.Tendsto\b/g, "Tendsto");
-  s = s.replace(/\bFilter\.atTop\b/g, "\\infty");
+  // Unicode subscripts first so variables become L_1, x_0, etc.
+  for (const [sub, repl] of Object.entries(SUBSCRIPT_MAP)) {
+    s = s.split(sub).join(repl);
+  }
+
   s = s.replace(/\bFunction\.(Injective|Surjective|Bijective)\b/g, "$1");
+  s = s.replace(/\bSet\.univ\b/g, "\\mathbb{R}");
 
   // Intervals.
   s = s.replace(/\(\s*(?:Set\.)?Icc\s+([^\s()]+)\s+([^\s()]+)\s*\)/g, "[$1, $2]");
@@ -129,40 +137,61 @@ export function leanToLatex(statement: string): string {
   s = s.replace(/\(\s*(?:Set\.)?Iio\s+([^\s()]+)\s*\)/g, "(-\\infty, $1)");
   s = s.replace(/\(\s*(?:Set\.)?Iic\s+([^\s()]+)\s*\)/g, "(-\\infty, $1]");
 
-  // Square roots and elementary real functions.
+  // Parenthesized quantifier chains: ∀ (f : ℝ → ℝ) (a : ℝ), ...
+  s = s.replace(
+    /([∀∃])\s*((?:[({][^(){}]+:[^{}()]+[})]\s*)+),/g,
+    (_, q: string, groups: string) => {
+      const parts: string[] = [];
+      for (const m of groups.matchAll(/[({]\s*([^:(){}]+?)\s*:\s*([^(){}]+?)\s*[})]/g)) {
+        parts.push(formatBinder(m[1], m[2]));
+      }
+      return `${q} ${parts.join(",\\; ")},\\;`;
+    },
+  );
+
+  // Unparenthesized quantifiers: ∀ x y : ℝ, or ∃ δ : ℝ,
+  s = s.replace(
+    /([∀∃])\s+([A-Za-z0-9_α-ωΑ-Ω ]+?)\s*:\s*(ℝ|ℕ|ℤ|ℚ|ℂ)\s*,/g,
+    (_, q: string, vars: string, ty: string) => `${q} ${formatBinder(vars, ty)},\\;`,
+  );
+
+  // Derivatives: deriv f 0 -> f'(0), deriv f x -> f'(x)
+  s = s.replace(/\bderiv\s+([a-zA-Z])\s+([a-zA-Z0-9_]+)\b/g, "$1'($2)");
+
+  // Elementary real functions.
   s = replaceBalancedCall(s, "Real.sqrt", (arg) => `\\sqrt{${arg}}`);
   s = s.replace(/\bReal\.sqrt\s+([A-Za-z0-9_]+)/g, "\\sqrt{$1}");
-  s = s.replace(/\bReal\.(exp|log|sin|cos|tan|sinh|cosh|tanh)\b/g, "\\$1 ");
+  s = replaceBalancedCall(s, "Real.exp", (arg) => `e^{${arg}}`);
+  s = s.replace(/\bReal\.exp\s+([A-Za-z0-9_]+)/g, "e^{$1}");
+  s = replaceBalancedCall(s, "Real.log", (arg) => `\\ln(${arg})`);
+  s = s.replace(/\bReal\.log\s+([A-Za-z0-9_]+)/g, "\\ln $1");
+  s = replaceBalancedCall(s, "Real.sin", (arg) => `\\sin(${arg})`);
+  s = s.replace(/\bReal\.sin\s+([A-Za-z0-9_]+)/g, "\\sin $1");
+  s = replaceBalancedCall(s, "Real.cos", (arg) => `\\cos(${arg})`);
+  s = s.replace(/\bReal\.cos\s+([A-Za-z0-9_]+)/g, "\\cos $1");
   s = s.replace(/\bReal\.pi\b/g, "\\pi");
-  s = s.replace(/\bReal\b/g, "\\mathbb{R}");
-  s = s.replace(/\bComplex\b/g, "\\mathbb{C}");
-  s = s.replace(/\bNat\b/g, "\\mathbb{N}");
-  s = s.replace(/\bInt\b/g, "\\mathbb{Z}");
-  s = s.replace(/\bRat\b/g, "\\mathbb{Q}");
 
-  // Quantifier binders: ∀ (x y : ℝ), ... or ∀ {a b t : ℝ}, ...
-  s = s.replace(
-    /([∀∃])\s*[({]([A-Za-z0-9_ ]+)\s*:\s*([^)}]+)[})]\s*,/g,
-    (_, q: string, vars: string, ty: string) => {
-      const joined = vars.trim().split(/\s+/).join(", ");
-      return `${q} ${joined} \\in ${ty.trim()},\\;`;
-    },
-  );
-  s = s.replace(
-    /([∀∃])\s*[({]([A-Za-z0-9_ ]+)\s*:\s*([^)}]+)[})]\s*\(([A-Za-z0-9_]+)\s*:\s*([^)]+)\)\s*,/g,
-    (_, q: string, vars: string, ty: string, _h: string, prop: string) => {
-      const joined = vars.trim().split(/\s+/).join(", ");
-      return `${q} ${joined} \\in ${ty.trim()},\\; ${prop.trim()} \\to `;
-    },
-  );
+  // Clean Lean function applications: f x -> f(x), f 0 -> f(0), g y -> g(y), u n -> u_n
+  s = s.replace(/\b([fg])\s+([xyzab0])\b/g, "$1($2)");
+  s = s.replace(/\b([uv])\s+([nk])\b/g, "$1_$2");
 
-  // Powers & exponents.
-  s = s.replace(/\^\s*(\d+)/g, "^{$1}");
+  // Powers before fractions.
+  s = s.replace(/\s*\^\s*(\d+)/g, "^{$1}");
   s = s.replace(/⁻¹/g, "^{-1}");
   s = s.replace(/²/g, "^{2}");
   s = s.replace(/³/g, "^{3}");
 
-  // Unicode operators & symbols.
+  // Clean simple fractions: (x + y) / 2 -> \frac{x + y}{2}, 4 / (a + b) -> \frac{4}{a + b}, x / y -> \frac{x}{y}
+  s = s.replace(/\(([^()]+)\)\s*\/\s*\(([^()]+)\)/g, "\\frac{$1}{$2}");
+  s = s.replace(/\(([^()]+)\)\s*\/\s*([A-Za-z0-9_]+)/g, "\\frac{$1}{$2}");
+  s = s.replace(/([A-Za-z0-9_]+)\s*\/\s*\(([^()]+)\)/g, "\\frac{$1}{$2}");
+  s = s.replace(/\b([A-Za-z0-9_]+)\s*\/\s*([A-Za-z0-9_]+)\b/g, "\\frac{$1}{$2}");
+  s = s.replace(/\(\\frac\{([^{}]+)\}\{([^{}]+)\}\)/g, "\\left(\\frac{$1}{$2}\\right)");
+
+  // Multiplication cleanup: 2 * x * y -> 2xy, (a) * (b) -> (a)(b)
+  s = s.replace(/\s*\*\s*/g, " ");
+
+  // Unicode math operators.
   const replacements: [string, string][] = [
     ["∀", "\\forall "],
     ["∃", "\\exists "],
@@ -171,8 +200,8 @@ export function leanToLatex(statement: string): string {
     ["ℤ", "\\mathbb{Z}"],
     ["ℚ", "\\mathbb{Q}"],
     ["ℂ", "\\mathbb{C}"],
-    ["↔", "\\leftrightarrow "],
-    ["→", "\\to "],
+    ["↔", "\\iff "],
+    ["→", "\\implies "],
     ["≤", "\\le "],
     ["≥", "\\ge "],
     ["≠", "\\neq "],
@@ -201,28 +230,13 @@ export function leanToLatex(statement: string): string {
     ["σ", "\\sigma"],
     ["φ", "\\varphi"],
     ["ω", "\\omega"],
-    ["...", "\\ldots"],
   ];
   for (const [from, to] of replacements) {
     s = s.split(from).join(to);
   }
 
-  // Known Mathlib predicate/operator names rendered upright.
   for (const op of KNOWN_OPERATORS) {
     s = s.replace(new RegExp(`\\b${op}\\b`, "g"), `\\operatorname{${op}} `);
-  }
-
-  // Escape any remaining unescaped underscores inside Lean identifiers.
-  s = s.replace(/([A-Za-z0-9])_([A-Za-z0-9])/g, "$1\\_$2");
-
-  // Balance stray braces so KaTeX renders cleanly even if a long statement was truncated.
-  let openBraces = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "{" && s[i - 1] !== "\\") openBraces++;
-    else if (s[i] === "}" && s[i - 1] !== "\\") openBraces--;
-  }
-  if (openBraces > 0) {
-    s += "}".repeat(openBraces);
   }
 
   return s.replace(/\s+/g, " ").trim();

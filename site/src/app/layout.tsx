@@ -19,6 +19,13 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           rel="stylesheet"
           href="https://cdn.jsdelivr.net/gh/anaclumos/sunghyun-sans@v1.2.0/dist/web/css/sunghyun-sans-dynamic-subset.min.css"
         />
+        <link rel="api-catalog" href="/.well-known/api-catalog" />
+        <link
+          rel="describedby"
+          href="/.well-known/ai-catalog.json"
+          type="application/ai-catalog+json"
+        />
+        <script src="/mcp?webmcp-script" async />
       </head>
       <body className="min-h-full bg-background text-foreground font-sans">
         {children}

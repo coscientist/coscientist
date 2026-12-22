@@ -286,7 +286,9 @@ theorem disproof : Spec.NegatedTargetStatement := by
   have h1 : (1 : ℝ) ∈ (({(0 : ℝ)} : Set ℝ) ∪ ({(2 : ℝ)} : Set ℝ)) := by
     convert hmid using 1
     norm_num
-  rcases h1 with h0 | h2 <;> simp at h0 h2 <;> norm_num at h0 h2
+  rcases h1 with h0 | h2
+  · simp at h0
+  · simp at h2; norm_num at h2
 end Submission
 """,
     },
@@ -661,7 +663,7 @@ theorem disproof : Spec.NegatedTargetStatement := by
     linarith
   have h0 := h a hpos hanti
   have h1 : Tendsto a atTop (nhds 1) := by
-    simpa using tendsto_const_nhds.add (tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ))
+    simpa [a] using (tendsto_const_nhds (x := (1 : ℝ))).add (tendsto_one_div_add_atTop_nhds_zero_nat (𝕜 := ℝ))
   have heq : (1 : ℝ) = 0 := tendsto_nhds_unique h1 h0
   norm_num at heq
 end Submission

@@ -73,7 +73,7 @@ def main() -> int:
         train_v5.extend(r for r in extra_dis if r["problem_id"] not in seen_t5)
     all_quarantine_targets = eval_paths + [probe_v8_path]
     viols = find_jsonl_quarantine_violations(train_v5, all_quarantine_targets, allow_eval_module_imports=False)
-    bad_ids = {v.train_problem_id for v in viols}
+    bad_ids = {v.candidate_id for v in viols}
     train_v6 = [r for r in train_v5 if r["problem_id"] not in bad_ids]
 
     # Fail-closed verify ZERO remaining violations against all 4 eval suites AND probe_v8_28!

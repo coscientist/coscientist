@@ -1,16 +1,16 @@
 {
-  "updated_at": 1798058252.8116887,
+  "updated_at": 1798058682.2635362,
   "versions": [
     {
       "id": "v10",
       "label": "v10",
       "method": "RLVR",
       "running": true,
-      "started_at": null,
-      "elapsed_s": 0,
-      "total_steps": 16,
+      "started_at": 1798058667.0977483,
+      "elapsed_s": 5.4,
+      "total_steps": 32,
       "done_steps": 0,
-      "live_phase": "",
+      "live_phase": "Starting a serverless training session for inkling-2-small",
       "producer": {},
       "totals": {
         "trained_tokens": 0,

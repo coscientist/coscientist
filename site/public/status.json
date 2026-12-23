@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798066180.3478293,
+  "updated_at": 1798066484.5817213,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 7204.5,
+      "elapsed_s": 7559.2,
       "total_steps": 32,
       "done_steps": 3,
-      "live_phase": "Step 4/73: generating rollouts (26 done)",
+      "live_phase": "Step 4/73: generating rollouts (72 done, 3/8 groups)",
       "producer": {
         "published_version": 3,
-        "in_flight_samples": 14,
-        "rows_submitted": 53,
-        "rows_completed": 51,
-        "rows_rejected": 27,
+        "in_flight_samples": 18,
+        "rows_submitted": 59,
+        "rows_completed": 56,
+        "rows_rejected": 29,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 1586339,
         "raw_samples": 384,
-        "verified_wins": 120,
-        "proved_wins": 63,
+        "verified_wins": 128,
+        "proved_wins": 71,
         "disproved_wins": 57,
         "avg_step_s": 2367.5
       },
@@ -111,20 +111,20 @@
           "count": 57
         },
         {
+          "domain": "Measure Theory",
+          "count": 20
+        },
+        {
+          "domain": "Calculus",
+          "count": 15
+        },
+        {
           "domain": "Special Functions",
           "count": 15
         },
         {
           "domain": "Topology",
           "count": 14
-        },
-        {
-          "domain": "Measure Theory",
-          "count": 14
-        },
-        {
-          "domain": "Calculus",
-          "count": 13
         },
         {
           "domain": "Normed Spaces",

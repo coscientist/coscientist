@@ -57,6 +57,8 @@ class GuardedFreeSessionSolver:
         max_completion_cap: int = 4096,
         renderer_lock: Any | None = None,
         repeat_resample_temperature: float | None = None,
+        truncation_recovery_effort: float | None = None,
+        recovery_renderer_factory: Any | None = None,
     ) -> None:
         self.guard = guard
         self.service = service
@@ -68,6 +70,9 @@ class GuardedFreeSessionSolver:
         self._get_text_content = get_text_content_fn
         self.temperature = temperature
         self.repeat_resample_temperature = repeat_resample_temperature
+        self.truncation_recovery_effort = truncation_recovery_effort
+        self._recovery_renderer_factory = recovery_renderer_factory
+        self._effort_renderers: dict[float, Any] = {}
         self.max_completion_cap = max_completion_cap
         self._sampler: Any = None
         self._closed_samplers: list[Any] = []
@@ -229,9 +234,29 @@ class GuardedFreeSessionSolver:
             raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed during sampler initialization.")
         return chosen
 
+    def _select_renderer_for_messages(self, messages: list[dict[str, str]]) -> Any:
+        if self.truncation_recovery_effort is not None and messages:
+            last_content = str(messages[-1].get("content", ""))
+            if "[LENGTH_TRUNCATED]" in last_content:
+                eff = float(self.truncation_recovery_effort)
+                with self._renderer_lock:
+                    cached = self._effort_renderers.get(eff)
+                    if cached is not None:
+                        return cached
+                    if self._recovery_renderer_factory is not None:
+                        built = self._recovery_renderer_factory(self.tokenizer, eff)
+                    else:
+                        from training.renderer.inkling2 import Inkling2Renderer
+
+                        built = Inkling2Renderer(self.tokenizer, reasoning_effort=eff)
+                    self._effort_renderers[eff] = built
+                    return built
+        return self.renderer
+
     def count_prompt_tokens(self, messages: list[dict[str, str]]) -> int:
+        active_renderer = self._select_renderer_for_messages(messages)
         with self._renderer_lock:
-            prompt = self.renderer.build_generation_prompt(messages)
+            prompt = active_renderer.build_generation_prompt(messages)
         if hasattr(prompt, "length"):
             return int(prompt.length)
         if hasattr(prompt, "to_ints"):
@@ -301,8 +326,9 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired after sampler initialization.")
 
+            active_renderer = self._select_renderer_for_messages(messages)
             with self._renderer_lock:
-                prompt = self.renderer.build_generation_prompt(messages)
+                prompt = active_renderer.build_generation_prompt(messages)
             prompt_token_ids: list[int] | None = None
             if hasattr(prompt, "to_ints"):
                 prompt_token_ids = list(prompt.to_ints())
@@ -318,7 +344,7 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired before constructing sampling params.")
             with self._renderer_lock:
-                stop_seqs = self.renderer.get_stop_sequences()
+                stop_seqs = active_renderer.get_stop_sequences()
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired while fetching stop sequences.")
             eff_temp = self.temperature
@@ -418,9 +444,16 @@ class GuardedFreeSessionSolver:
                     comp_logprobs.append(float(lp))
 
             with self._renderer_lock:
-                msg, term = self.renderer.parse_response(comp_tokens)
+                msg, term = active_renderer.parse_response(comp_tokens)
             text = self._get_text_content(msg)
             term_clean = is_clean_parse_termination(term)
+            raw_text: str | None = None
+            if (not term_clean or not text.strip()) and comp_tokens and hasattr(self.tokenizer, "decode"):
+                try:
+                    with self._renderer_lock:
+                        raw_text = str(self.tokenizer.decode(comp_tokens, skip_special_tokens=True))
+                except Exception:
+                    raw_text = None
 
             return ModelTurnOutput(
                 text=text,
@@ -431,6 +464,7 @@ class GuardedFreeSessionSolver:
                 completion_logprobs=comp_logprobs,
                 termination_clean=term_clean,
                 termination_raw=str(term),
+                raw_text=raw_text,
             )
         finally:
             with self._lock:

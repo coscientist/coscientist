@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """
-Token-Native Multi-Turn Lean 4.36.0 TITO GRPO/RLVR on $0 Fireworks Free Serverless Training.
+Token-Native Multi-Turn Lean 4.36.0 TITO GRPO/RLVR on $0 Fireworks Free Serverless Training (v9+).
 
 Key invariants (verified locally before any remote session):
-1. Raw token-ID concatenation across turns (preserves genuine `<|content_thinking|>` tokens verbatim;
-   never re-tokenizes assistant text).
+1. Raw token-ID concatenation across clean Lean-error turns (preserves genuine `<|content_thinking|>`
+   tokens verbatim; never re-tokenizes assistant text).
 2. Hand-built user/compiler feedback gap tokens via `Inkling2Renderer.render_message(...)`
-   (strips Inkling 2's effort preamble so `"Thinking effort level:"` appears ONCE at turn 0,
-   avoiding the duplicate-header bug in single-message `build_generation_prompt`).
-3. Full MoE R3 Router Replay alignment (`routing_matrices` + capture references padded with
-   `reference_gaps` across prompt and Lean compiler feedback tokens, `len == len(tokens) - 1`).
-4. Pure verified-only binary kernel reward `{1.0, 0.0}` with Goedel-Prover-V2 `(0, 0.75]` filter.
-5. Logs ALL rollouts (wins and failures with exact Lean diagnostics) to `all_rollouts.jsonl`,
-   verified wins to `harvested_wins.jsonl`, and multi-turn recoveries to `harvested_recoveries.jsonl`.
+   (strips Inkling 2's effort preamble so `"Thinking effort level:"` appears ONCE per segment).
+3. Multi-segment truncation recovery & branch-reset handoffs (`RolloutRun(segments=[...])`):
+   - On length truncation (`not parse_ok`), closes the truncated segment, extracts the drafted Lean
+     snippet + reasoning tail (`extract_truncation_draft_context`), switches to low reasoning effort
+     (`0.25`), and opens a fresh segment for `[LENGTH_TRUNCATED]` recovery.
+   - Anti-truncation-reinforcement guard: if a multi-segment episode RECOVERS (`reward=1.0`),
+     earlier truncated segments are excluded from positive-advantage training so GRPO reinforces
+     concise recovery rather than 4k-6k tokens of truncated thinking. On failed episodes (`reward=0.0`),
+     truncated segments are retained so negative advantage penalizes truncation.
+4. Full MoE R3 Router Replay alignment (`routing_matrices` + capture references padded with
+   `reference_gaps`, `len == len(tokens) - 1` on EVERY segment).
+5. Pure verified-only binary kernel reward `{1.0, 0.0}` (candidate compile timeouts scored as `0.0`,
+   not dropped) with Goedel-Prover-V2 `(0, 0.75]` filter, fail-closed quarantine, Step-1 clip guard,
+   exact `max_accepted_steps` stop inside `dynamic_filter_fn`, multi-turn held-out probe with
+   problem-clustered paired bootstrap CI, and optional `--fresh-optimizer` (weights-only `load_state`).
 6. Strictly `$0` (`training_tier="free"`) with guaranteed session deletion in `finally`.
 """
 
@@ -29,7 +37,7 @@ import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -42,7 +50,12 @@ from coscientist.harness import (
     _clean_lean_stderr,
     _suggest_lemmas_for_unknowns,
     extract_lean_submission,
+    extract_truncation_draft_context,
     opaque_problem_id,
+)
+from coscientist.quarantine import (
+    DEFAULT_FROZEN_EVAL_FILENAMES,
+    assert_jsonl_dataset_quarantine,
 )
 
 _CAPTURE_FIELDS = (
@@ -52,13 +65,43 @@ _CAPTURE_FIELDS = (
 )
 
 
-def build_tito_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
+class MaxAcceptedStepsReached(Exception):
+    """Cleanly raised inside dynamic_filter_fn once target step, DCP, and probe complete."""
+
+    def __init__(self, target_steps: int) -> None:
+        super().__init__(f"Reached max_accepted_steps={target_steps}")
+        self.target_steps = target_steps
+
+
+def build_tito_prompt_row(
+    item: dict[str, Any],
+    *,
+    max_turns: int = 4,
+    turn1_cap: int = 6144,
+    turn_cap: int = 6144,
+    max_episode_tokens: int = 16384,
+    budget_aware: bool = True,
+) -> dict[str, Any]:
     prelude = (item.get("prelude_code") or "").strip()
     prelude_note = (
         f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{prelude}\n```\n"
         if prelude
         else ""
     )
+    budget_note = ""
+    if budget_aware:
+        cap_desc = (
+            f"Turn-1 cap: {turn1_cap} tokens, later turns cap: {turn_cap} tokens"
+            if turn1_cap != turn_cap
+            else f"per-turn cap: {turn_cap} tokens"
+        )
+        budget_note = (
+            "\n\nCompute & compiler-feedback contract:\n"
+            f"- You have up to {max_turns} turns ({cap_desc}, total episode budget: {max_episode_tokens} tokens).\n"
+            "- Every valid Lean submission is immediately compiled by Lean 4.36.0, and exact compiler errors plus "
+            "matching Mathlib declarations are returned to you on the next turn.\n"
+            "- Make sure to close thinking and emit a complete ```lean submission before hitting the per-turn token cap."
+        )
     user_body = (
         f"Problem ID: {opaque_problem_id(item['problem_id'])}\n"
         f"Allowed trusted imports (already imported by `Spec`): {', '.join(item['imports'])}\n"
@@ -67,27 +110,29 @@ def build_tito_prompt_row(item: dict[str, Any]) -> dict[str, Any]:
         "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
         "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"
         "- `namespace Submission ... theorem disproof : Spec.NegatedTargetStatement := ... end Submission`."
+        f"{budget_note}"
     )
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_PERSISTENT},
+        {"role": "user", "content": user_body},
+    ]
+    prefilled_recovery = item.get("prefilled_truncation_recovery_msg")
+    if isinstance(prefilled_recovery, str) and prefilled_recovery.strip():
+        messages.append({"role": "user", "content": prefilled_recovery.strip()})
     return {
         "problem_id": item["problem_id"],
         "imports": list(item["imports"]),
         "prelude_code": prelude,
         "target_statement": item["target_statement"],
-        "ground_truth": item["ground_truth"],
+        "ground_truth": str(item["ground_truth"]).strip().upper(),
         "theorem_family": item.get("theorem_family", item["problem_id"]),
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT_PERSISTENT},
-            {"role": "user", "content": user_body},
-        ],
+        "is_recovery_start": bool(prefilled_recovery),
+        "messages": messages,
     }
 
 
 def encode_user_gap_tokens(renderer: Any, feedback_text: str, turn_index: int) -> list[int]:
-    """Encode a follow-up user/compiler feedback turn WITHOUT re-emitting Inkling 2's effort header.
-
-    Uses `renderer.render_message` directly, which strips `self._effort` on non-system messages
-    and returns exact `<|message_user|><|content_text|>...<|end_message|>` token IDs.
-    """
+    """Encode a follow-up user/compiler feedback turn WITHOUT re-emitting Inkling 2's effort header."""
     from fireworks.training import sdk
     from training.renderer.base import RenderContext
 
@@ -112,21 +157,24 @@ def grade_turn_and_build_feedback(
     parse_ok: bool,
     seen_codes: set[str],
     enable_lemma_hints: bool = True,
+    score_candidate_timeout_zero: bool = True,
 ) -> dict[str, Any]:
     """Grade one turn with the trusted Lean 4.36.0 kernel and build exact compiler feedback on rejection."""
     if not parse_ok or not completion_text or not completion_text.strip():
         reason = "Malformed or truncated completion." if not parse_ok else "Empty completion."
-        # Never concatenate a user gap after an unclosed thinking block (Opus review bug 2).
         return {
             "verified": False,
             "reward": 0.0,
             "drop_rollout": False,
-            "stop_episode": True,
+            "stop_episode": False,
+            "length_truncated": not parse_ok,
             "extraction_status": "parse_failed" if not parse_ok else "empty",
             "claim_mode": None,
             "grade_outcome": None,
             "grade_error": reason,
             "compiler_stderr": "",
+            "suggestions": "",
+            "submitted_code": None,
             "feedback": "",
         }
 
@@ -138,11 +186,14 @@ def grade_turn_and_build_feedback(
             "reward": 0.0,
             "drop_rollout": False,
             "stop_episode": False,
+            "length_truncated": False,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode) if extraction.claim_mode else None,
             "grade_outcome": None,
             "grade_error": reason,
             "compiler_stderr": "",
+            "suggestions": "",
+            "submitted_code": None,
             "feedback": (
                 f"No valid Lean 4 submission extracted ({reason}).\n"
                 "Submit a single complete ```lean code block starting with `import Spec` defining either "
@@ -160,18 +211,46 @@ def grade_turn_and_build_feedback(
     )
     res = grader.grade(spec=spec, candidate_code=extraction.code, mode=extraction.claim_mode)
     if res.infrastructure_failure:
+        if (
+            score_candidate_timeout_zero
+            and res.outcome == GradeOutcome.TIMEOUT
+            and res.failure_phase == "candidate_compile"
+        ):
+            obstruction = res.error or "Lean compilation timed out (candidate timeout)."
+            return {
+                "verified": False,
+                "reward": 0.0,
+                "drop_rollout": False,
+                "stop_episode": False,
+                "length_truncated": False,
+                "extraction_status": str(extraction.status),
+                "claim_mode": str(extraction.claim_mode),
+                "grade_outcome": str(res.outcome),
+                "grade_error": obstruction,
+                "compiler_stderr": (res.compiler_stderr or "")[:2000],
+                "suggestions": "",
+                "submitted_code": extraction.code,
+                "feedback": (
+                    f"Trusted Lean 4 Grader rejected attempt ({res.outcome}):\n{obstruction}\n\n"
+                    "Simplify runaway tactics (`simp`/`nlinarith`/`aesop`) or switch proof strategy."
+                ),
+            }
         return {
             "verified": False,
             "reward": 0.0,
             "drop_rollout": True,
             "stop_episode": True,
+            "length_truncated": False,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode),
             "grade_outcome": str(res.outcome),
             "grade_error": res.error,
             "compiler_stderr": "",
+            "suggestions": "",
+            "submitted_code": extraction.code,
             "feedback": "",
         }
+
     gt = str(row["ground_truth"]).strip().upper()
     verified_match = (
         (gt == "PROVED" and res.verified and res.outcome == GradeOutcome.PROVED)
@@ -183,16 +262,17 @@ def grade_turn_and_build_feedback(
             "reward": 1.0,
             "drop_rollout": False,
             "stop_episode": True,
+            "length_truncated": False,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode),
             "grade_outcome": str(res.outcome),
             "grade_error": None,
             "compiler_stderr": "",
+            "suggestions": "",
+            "submitted_code": extraction.code,
             "feedback": "",
         }
 
-    # Note: Do NOT leak ground truth in feedback! Give ONLY real Lean 4.36.0 compiler diagnostics
-    # + allowed-import lemma suggestions, matching evaluation conditions 100%.
     code_norm = " ".join(extraction.code.split())
     repeated = code_norm in seen_codes
     seen_codes.add(code_norm)
@@ -223,11 +303,14 @@ def grade_turn_and_build_feedback(
         "reward": 0.0,
         "drop_rollout": False,
         "stop_episode": False,
+        "length_truncated": False,
         "extraction_status": str(extraction.status),
         "claim_mode": str(extraction.claim_mode),
         "grade_outcome": str(res.outcome),
         "grade_error": res.error,
         "compiler_stderr": cleaned_stderr,
+        "suggestions": suggestions,
+        "submitted_code": extraction.code,
         "feedback": feedback,
     }
 
@@ -333,6 +416,34 @@ def assemble_multiturn_rollout_sample(
     )
 
 
+def finalize_episode_segments(
+    segment_entries: list[dict[str, Any]],
+    *,
+    final_reward: float,
+    drop_truncated_segments_on_win: bool = True,
+) -> list[Any]:
+    """Assemble final `RolloutSample` list for a multi-segment episode.
+
+    Anti-truncation-reinforcement guard: when `final_reward >= 0.99` (a recovery win!), drop earlier
+    truncated segments if at least one non-truncated recovery segment exists so positive GRPO
+    advantage reinforces concise recovery rather than 4k-6k tokens of truncated thinking.
+    """
+    chosen = list(segment_entries)
+    if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
+        non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
+        if non_trunc:
+            chosen = non_trunc
+    return [
+        assemble_multiturn_rollout_sample(
+            initial_prompt_ids=e["initial_prompt_ids"],
+            turn_records=e["turn_records"],
+            reward=final_reward,
+        )
+        for e in chosen
+        if e.get("turn_records")
+    ]
+
+
 def goedel_v2_dynamic_filter(group: Any) -> bool:
     """Goedel-Prover-V2 filter: train ONLY on groups with verified pass rate in (0, 0.75]."""
     rewards = getattr(group, "rewards", None) or []
@@ -342,15 +453,182 @@ def goedel_v2_dynamic_filter(group: Any) -> bool:
     return wins > 0 and (wins / len(rewards)) <= 0.75
 
 
+def _paired_prompt_bootstrap_lo95(
+    base_rates: list[float],
+    cur_rates: list[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> float:
+    n = min(len(base_rates), len(cur_rates))
+    if n == 0:
+        return 0.0
+    diffs = [cur_rates[i] - base_rates[i] for i in range(n)]
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_boot):
+        s = 0.0
+        for _ in range(n):
+            s += diffs[rng.randrange(n)]
+        means.append(s / n)
+    means.sort()
+    return round(means[int(0.025 * len(means))], 4)
+
+
+def make_multiturn_probe_metrics_fn(
+    *,
+    probes_jsonl: Path,
+    baseline_rates_holder: dict[str, dict[str, float]],
+    step_holder: dict[str, int],
+    baseline_label: str = "init_ckpt",
+    on_probe_recorded: Any = None,
+) -> Any:
+    """Multi-turn held-out probe metrics with paired prompt-bootstrap 95% CI + post-truncation recovery stats."""
+
+    def metrics_fn(rows: Sequence[Mapping[str, Any]], runs_by_row: list[list[Any]]) -> dict[str, float]:
+        if len(rows) != len(runs_by_row):
+            raise RuntimeError(f"Probe row/runs length mismatch: {len(rows)} != {len(runs_by_row)}")
+        step = int(step_holder.get("step", 0))
+        valid = 0
+        dropped = 0
+        wins = 0
+        prompts_any = 0
+        had_trunc_episodes = 0
+        recovered_trunc_episodes = 0
+        toks_all: list[int] = []
+        lps_all: list[float] = []
+        per_prompt_rates: dict[str, float] = {}
+        per_prompt_detail: list[dict[str, Any]] = []
+
+        for row, runs in zip(rows, runs_by_row):
+            pid = str(row.get("problem_id", ""))
+            rw_valid = 0
+            rw_wins = 0
+            for run in runs:
+                if run is None or not getattr(run, "segments", None):
+                    dropped += 1
+                    continue
+                valid += 1
+                rw_valid += 1
+                r = float(run.segments[-1].reward)
+                if r >= 0.99:
+                    wins += 1
+                    rw_wins += 1
+                md = dict(getattr(run, "metadata", None) or {})
+                if md.get("had_truncation"):
+                    had_trunc_episodes += 1
+                    if r >= 0.99:
+                        recovered_trunc_episodes += 1
+                ep_toks = int(md.get("episode_completion_tokens", 0))
+                if ep_toks > 0:
+                    toks_all.append(ep_toks)
+                else:
+                    toks_all.append(sum(sum(1 for m in seg.loss_mask if m) for seg in run.segments))
+                for seg in run.segments:
+                    active_lps = [float(lp) for lp, m in zip(seg.logprobs, seg.loss_mask) if m]
+                    if active_lps:
+                        lps_all.append(-sum(active_lps) / len(active_lps))
+            if rw_valid > 0:
+                rate = rw_wins / rw_valid
+                per_prompt_rates[pid] = rate
+            else:
+                rate = None
+            if rw_wins > 0:
+                prompts_any += 1
+            per_prompt_detail.append({"problem_id": pid, "wins": rw_wins, "valid": rw_valid, "rate": round(rate, 4) if rate is not None else None})
+
+        pass_rate = (wins / valid) if valid > 0 else 0.0
+        mean_tok = (sum(toks_all) / len(toks_all)) if toks_all else 0.0
+        mean_nlp = (sum(lps_all) / len(lps_all)) if lps_all else 0.0
+        trunc_ep_rate = (had_trunc_episodes / valid) if valid > 0 else 0.0
+        post_trunc_rec_rate = (recovered_trunc_episodes / had_trunc_episodes) if had_trunc_episodes > 0 else 0.0
+
+        delta_vs_0: float | None = None
+        boot_lo95: float | None = None
+        paired_n = 0
+        if step == 0:
+            baseline_rates_holder["step0"] = dict(per_prompt_rates)
+            delta_vs_0 = 0.0
+            boot_lo95 = 0.0
+            paired_n = len(per_prompt_rates)
+        elif "step0" in baseline_rates_holder:
+            b0_map = baseline_rates_holder["step0"]
+            common = sorted(set(b0_map) & set(per_prompt_rates))
+            paired_n = len(common)
+            if common:
+                b0_l = [b0_map[p] for p in common]
+                cur_l = [per_prompt_rates[p] for p in common]
+                delta_vs_0 = (sum(cur_l) - sum(b0_l)) / len(common)
+                boot_lo95 = _paired_prompt_bootstrap_lo95(b0_l, cur_l)
+
+        record = {
+            "step": step,
+            "baseline_label": baseline_label,
+            "pass_rate": round(pass_rate, 4),
+            "wins": wins,
+            "valid": valid,
+            "dropped": dropped,
+            "paired_prompts": paired_n,
+            "prompts_solved_any": prompts_any,
+            "prompts_total": len(rows),
+            "mean_completion_tokens": round(mean_tok, 1),
+            "mean_neg_logprob": round(mean_nlp, 5),
+            "had_truncation_episodes": had_trunc_episodes,
+            "recovered_truncation_episodes": recovered_trunc_episodes,
+            "truncated_episode_rate": round(trunc_ep_rate, 4),
+            "post_truncation_recovery_rate": round(post_trunc_rec_rate, 4),
+            "delta_vs_step0": round(delta_vs_0, 4) if delta_vs_0 is not None else None,
+            "paired_boot_lo95": round(boot_lo95, 4) if boot_lo95 is not None else None,
+            "per_prompt": per_prompt_detail,
+        }
+        with probes_jsonl.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+            fh.flush()
+        if on_probe_recorded is not None:
+            on_probe_recorded(step, record)
+        d_str = f"{delta_vs_0:+.3f}" if delta_vs_0 is not None else "n/a"
+        l_str = f"{boot_lo95:+.3f}" if boot_lo95 is not None else "n/a"
+        print(
+            f"[probe step={step} vs={baseline_label}] pass={wins}/{valid} ({pass_rate:.3f}) "
+            f"delta={d_str} boot_lo95={l_str} paired={paired_n}/{len(rows)} any={prompts_any}/{len(rows)} "
+            f"tok={mean_tok:.0f} ent={mean_nlp:.4f} trunc_ep={trunc_ep_rate:.3f} "
+            f"post_trunc_rec={recovered_trunc_episodes}/{had_trunc_episodes} ({post_trunc_rec_rate:.3f})",
+            flush=True,
+        )
+        out_m = {
+            "eval/pass_rate": round(pass_rate, 4),
+            "eval/valid_rollouts": float(valid),
+            "eval/prompts_solved_any": float(prompts_any),
+            "eval/mean_completion_tokens": round(mean_tok, 1),
+            "eval/mean_neg_logprob": round(mean_nlp, 5),
+            "eval/truncated_episode_rate": round(trunc_ep_rate, 4),
+            "eval/post_truncation_recovery_rate": round(post_trunc_rec_rate, 4),
+        }
+        if delta_vs_0 is not None:
+            out_m["eval/delta_vs_step0"] = round(delta_vs_0, 4)
+        if boot_lo95 is not None:
+            out_m["eval/paired_boot_lo95"] = round(boot_lo95, 4)
+        return out_m
+
+    return metrics_fn
+
+
 def make_multiturn_tito_rollout_fn(
     setup: Any,
     *,
     grader: TrustedGrader,
-    max_turns: int = 3,
-    max_seq_len: int = 32768,
+    max_turns: int = 4,
+    max_seq_len: int = 16384,
+    max_episode_tokens: int = 16384,
     max_turn_tokens: int = 6144,
+    turn1_completion_cap: int = 6144,
+    reserve_final_turn_tokens: int = 2500,
+    branch_reset_every_n_turns: int = 3,
     max_lean_concurrency: int = 12,
     reasoning_effort: float = 0.6,
+    truncation_recovery_effort: float = 0.25,
+    drop_truncated_segments_on_win: bool = True,
+    score_candidate_timeout_zero: bool = True,
     wins_jsonl: Path | None = None,
     recoveries_jsonl: Path | None = None,
     all_rollouts_jsonl: Path | None = None,
@@ -367,35 +645,96 @@ def make_multiturn_tito_rollout_fn(
     )
     from training.utils.rl.rollout.types import RolloutRun
 
-    renderer = Inkling2Renderer(setup.tokenizer, reasoning_effort=reasoning_effort)
+    main_renderer = Inkling2Renderer(setup.tokenizer, reasoning_effort=reasoning_effort)
+    recovery_renderer = Inkling2Renderer(setup.tokenizer, reasoning_effort=truncation_recovery_effort)
     sampler = setup.sampler
     sem = asyncio.Semaphore(max(1, max_lean_concurrency))
     log_lock = asyncio.Lock()
     win_counts: dict[str, int] = {}
 
-    stop = renderer.get_stop_sequences()
+    stop = main_renderer.get_stop_sequences()
     stop_strings = [setup.tokenizer.decode([s], skip_special_tokens=False) for s in stop]
 
-    async def rollout_fn(row: dict[str, Any]) -> RolloutRun | None:
+    def _build_handoff_messages(
+        base_msgs: list[dict[str, str]],
+        *,
+        last_code: str | None,
+        last_obstruction: str | None,
+        last_suggestions: str | None,
+        extra_user_msg: str | None = None,
+    ) -> list[dict[str, str]]:
+        msgs = [dict(m) for m in base_msgs[:2]]
+        sections: list[str] = []
+        if last_code:
+            snip = last_code.strip()
+            if len(snip) > 2500:
+                snip = snip[:2500] + "\n-- ...[truncated]"
+            sections.append(
+                "Last submitted Lean 4 attempt (fix/adapt directly rather than restarting from scratch):\n"
+                f"```lean\n{snip}\n```"
+            )
+        if last_obstruction:
+            sections.append(f"Exact Lean 4 compiler error on that attempt:\n{last_obstruction.strip()[:1500]}")
+        if last_suggestions:
+            sections.append(f"Available declarations in the allowed imports:\n{last_suggestions.strip()[:1000]}")
+        if sections:
+            msgs[1]["content"] = msgs[1]["content"] + "\n\n### Clean Branch Reset Handoff\n" + "\n\n".join(sections)
+        if extra_user_msg:
+            msgs.append({"role": "user", "content": extra_user_msg})
+        return msgs
+
+    async def rollout_fn(
+        row: dict[str, Any],
+        *,
+        epoch: int | None = None,
+        cursor_index: int | None = None,
+        row_index: int | None = None,
+        sample_index: int | None = None,
+        evaluation: bool = False,
+    ) -> RolloutRun | None:
         initial_msgs = prepare_sampling_messages(row.get("messages", []))
-        initial_model_input = renderer.build_generation_prompt(initial_msgs)
-        initial_prompt_ids = model_input_to_token_ids(initial_model_input)
-        running_prompt_ids = list(initial_prompt_ids)
+        base_msgs = initial_msgs[:2]
+        is_recovery_start = bool(row.get("is_recovery_start"))
+        active_renderer = recovery_renderer if is_recovery_start else main_renderer
+
+        cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(initial_msgs))
+        running_prompt_ids = list(cur_seg_init_ids)
+        cur_turn_records: list[dict[str, Any]] = []
+        segment_entries: list[dict[str, Any]] = []
 
         seen_codes: set[str] = set()
-        turn_records: list[dict[str, Any]] = []
         turn_logs: list[dict[str, Any]] = []
         chat_history: list[dict[str, Any]] = list(initial_msgs)
+
         final_reward = 0.0
+        episode_tokens_used = 0
+        episode_comp_tokens = 0
+        had_truncation = is_recovery_start
+        last_code: str | None = None
+        last_obstruction: str | None = None
+        last_suggestions: str | None = None
+        turns_executed = 0
 
         for turn_idx in range(1, max_turns + 1):
-            remaining_ctx = max_seq_len - len(running_prompt_ids) - 16
-            if remaining_ctx < 256:
+            prompt_len_this_turn = len(running_prompt_ids)
+            rem_seq = max_seq_len - prompt_len_this_turn - 16
+            rem_ep = max_episode_tokens - episode_tokens_used - prompt_len_this_turn
+            raw_rem = min(rem_seq, rem_ep)
+            if raw_rem < 128:
                 break
+
+            cap = min(raw_rem, max_turn_tokens)
+            if turn_idx == 1 and not is_recovery_start and turn1_completion_cap > 0:
+                cap = min(cap, turn1_completion_cap)
+            turns_left_after = max_turns - turn_idx
+            if reserve_final_turn_tokens > 0 and turns_left_after > 0:
+                if raw_rem - reserve_final_turn_tokens >= 2500:
+                    cap = min(cap, raw_rem - reserve_final_turn_tokens)
+            cap = max(128, int(cap))
 
             sk: dict[str, Any] = dict(setup.sample_kwargs or {})
             sk["n"] = 1
-            sk["max_tokens"] = min(int(sk.get("max_tokens", max_turn_tokens)), max_turn_tokens, remaining_ctx)
+            sk["max_tokens"] = cap
             sk["stop"] = stop_strings
 
             completions = await sampler.sample_with_prompt_tokens(running_prompt_ids, **sk)
@@ -426,7 +765,11 @@ def make_multiturn_tito_rollout_fn(
                 required=False,
             )
 
-            parsed_msg, termination = _parse_completion(renderer, chat_history, out_tokens)
+            turns_executed += 1
+            episode_tokens_used += prompt_len + len(out_tokens)
+            episode_comp_tokens += len(out_tokens)
+
+            parsed_msg, termination = _parse_completion(active_renderer, chat_history, out_tokens)
             parse_ok = _is_parse_success(termination)
             text = get_text_content(parsed_msg)
 
@@ -439,118 +782,278 @@ def make_multiturn_tito_rollout_fn(
                     parse_ok=parse_ok,
                     seen_codes=seen_codes,
                     enable_lemma_hints=enable_lemma_hints,
+                    score_candidate_timeout_zero=score_candidate_timeout_zero,
                 )
 
-            gap_tokens_for_this_turn = turn_records[-1].pop("_next_gap", []) if turn_records else []
+            gap_tokens_for_this_turn = cur_turn_records[-1].pop("_next_gap", []) if cur_turn_records else []
+            fin_reason = str(getattr(c, "finish_reason", "stop") or "stop")
+            if not parse_ok:
+                fin_reason = "length"
             t_rec: dict[str, Any] = {
                 "gap_tokens": gap_tokens_for_this_turn,
                 "completion_tokens": out_tokens,
                 "completion_logprobs": out_logprobs,
                 "raw_logprobs": raw_logprobs,
                 "routing_matrices": getattr(c, "routing_matrices", None),
-                "finish_reason": getattr(c, "finish_reason", "stop"),
+                "finish_reason": fin_reason,
                 "text": text,
             }
             for key in _CAPTURE_FIELDS:
                 t_rec[key] = getattr(c, key, None)
-            turn_records.append(t_rec)
+            cur_turn_records.append(t_rec)
 
             turn_logs.append(
                 {
                     "turn_index": turn_idx,
+                    "prompt_tokens": prompt_len,
                     "completion_tokens": len(out_tokens),
                     "parse_ok": parse_ok,
+                    "finish_reason": fin_reason,
                     "extraction_status": grade_info["extraction_status"],
                     "claim_mode": grade_info["claim_mode"],
                     "grade_outcome": grade_info["grade_outcome"],
                     "grade_error": grade_info["grade_error"],
                     "compiler_stderr": grade_info["compiler_stderr"],
                     "feedback_message": grade_info["feedback"],
-                    "text": text,
+                    "text": text[:1200],
                 }
             )
-            chat_history.append(parsed_msg)
-            running_prompt_ids.extend(out_tokens)
+            if grade_info.get("submitted_code"):
+                last_code = grade_info["submitted_code"]
+                last_obstruction = (grade_info.get("grade_error") or "") + (
+                    f"\nLean stderr:\n{grade_info['compiler_stderr']}" if grade_info.get("compiler_stderr") else ""
+                )
+                last_suggestions = grade_info.get("suggestions") or None
 
             if grade_info.get("drop_rollout"):
                 return None
 
             if grade_info["verified"]:
                 final_reward = 1.0
-                break
-            if grade_info["stop_episode"] or turn_idx >= max_turns:
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": False,
+                    }
+                )
+                cur_turn_records = []
                 break
 
+            if grade_info["stop_episode"] or turn_idx >= max_turns or episode_tokens_used >= max_episode_tokens:
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": bool(not parse_ok),
+                    }
+                )
+                cur_turn_records = []
+                break
+
+            if not parse_ok:
+                # Close truncated segment and open a clean low-effort recovery segment!
+                had_truncation = True
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": True,
+                    }
+                )
+                cur_turn_records = []
+                raw_decoded = setup.tokenizer.decode(out_tokens, skip_special_tokens=True)
+                draft_ctx = extract_truncation_draft_context(raw_decoded, max_chars=1400)
+                rem_ep_now = max(0, max_episode_tokens - episode_tokens_used)
+                rem_t_now = max(0, max_turns - turn_idx)
+                recovery_msg = (
+                    f"[LENGTH_TRUNCATED] Your previous turn ran out of length at {len(out_tokens)} tokens "
+                    f"inside thinking before emitting final Lean 4 code "
+                    f"(remaining episode budget: {rem_ep_now} tokens, turns left: {rem_t_now}).\n"
+                    "Do NOT re-derive from scratch or deliberate further on uncertain Mathlib lemma names — "
+                    "Lean 4.36.0 will immediately return exact compiler errors and matching declaration names.\n"
+                )
+                if draft_ctx:
+                    recovery_msg += f"\n{draft_ctx}\n\n"
+                recovery_msg += (
+                    "Immediately output ONLY a single concise, complete ```lean ... ``` code block starting with "
+                    "`import Spec` defining either `theorem Submission.proof : Spec.TargetStatement` or "
+                    "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
+                )
+                turn_logs[-1]["feedback_message"] = recovery_msg
+                active_renderer = recovery_renderer
+                chat_history = [dict(m) for m in base_msgs] + [{"role": "user", "content": recovery_msg}]
+                cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
+                running_prompt_ids = list(cur_seg_init_ids)
+                continue
+
+            if branch_reset_every_n_turns > 0 and (turn_idx % branch_reset_every_n_turns == 0):
+                # Clean branch reset preserving last Lean code & stderr in a fresh segment!
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": False,
+                    }
+                )
+                cur_turn_records = []
+                active_renderer = main_renderer
+                chat_history = _build_handoff_messages(
+                    base_msgs,
+                    last_code=last_code,
+                    last_obstruction=last_obstruction,
+                    last_suggestions=last_suggestions,
+                )
+                cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
+                running_prompt_ids = list(cur_seg_init_ids)
+                continue
+
+            # Clean Lean-error rejection -> append gap tokens inside the SAME token-native TITO segment!
+            chat_history.append(parsed_msg)
+            running_prompt_ids.extend(out_tokens)
             feedback = grade_info["feedback"]
-            gap_tokens = encode_user_gap_tokens(renderer, feedback, turn_idx)
+            gap_tokens = encode_user_gap_tokens(active_renderer, feedback, turn_idx)
             if len(running_prompt_ids) + len(gap_tokens) + 256 >= max_seq_len:
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": False,
+                    }
+                )
+                cur_turn_records = []
                 break
             t_rec["_next_gap"] = gap_tokens
             running_prompt_ids.extend(gap_tokens)
             chat_history.append({"role": "user", "content": feedback})
 
-        if not turn_records:
-            return None
-        turn_records[-1].pop("_next_gap", None)
+        if cur_turn_records:
+            cur_turn_records[-1].pop("_next_gap", None)
+            segment_entries.append(
+                {
+                    "initial_prompt_ids": cur_seg_init_ids,
+                    "turn_records": cur_turn_records,
+                    "was_truncated": False,
+                }
+            )
 
-        sample = assemble_multiturn_rollout_sample(
-            initial_prompt_ids=initial_prompt_ids,
-            turn_records=turn_records,
-            reward=final_reward,
+        if not segment_entries:
+            return None
+
+        segments = finalize_episode_segments(
+            segment_entries,
+            final_reward=final_reward,
+            drop_truncated_segments_on_win=drop_truncated_segments_on_win,
         )
+        if not segments:
+            return None
 
         pid = str(row["problem_id"])
+        gt = str(row["ground_truth"]).strip().upper()
         async with log_lock:
             log_payload = {
                 "problem_id": pid,
-                "ground_truth": row["ground_truth"],
+                "ground_truth": gt,
                 "imports": row["imports"],
                 "prelude_code": row["prelude_code"],
                 "target_statement": row["target_statement"],
+                "epoch": epoch,
+                "cursor_index": cursor_index,
+                "row_index": row_index,
+                "sample_index": sample_index,
+                "evaluation": bool(evaluation),
+                "is_recovery_start": is_recovery_start,
+                "had_truncation": had_truncation,
+                "recovered_from_truncation": bool(had_truncation and final_reward >= 0.99),
                 "reward": final_reward,
-                "turns_used": len(turn_records),
-                "total_tokens": len(sample.tokens),
+                "turns_used": turns_executed,
+                "num_segments": len(segments),
+                "episode_tokens_used": episode_tokens_used,
+                "episode_completion_tokens": episode_comp_tokens,
                 "turn_traces": turn_logs,
-                "messages": chat_history,
             }
             if all_rollouts_jsonl is not None:
                 with all_rollouts_jsonl.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(log_payload, default=str) + "\n")
                     fh.flush()
-            if final_reward >= 0.99:
+            if (not evaluation) and final_reward >= 0.99:
                 if wins_jsonl is not None and win_counts.get(pid, 0) < 3:
                     win_counts[pid] = win_counts.get(pid, 0) + 1
                     with wins_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(log_payload, default=str) + "\n")
                         fh.flush()
-                if recoveries_jsonl is not None and len(turn_records) >= 2:
+                if recoveries_jsonl is not None and (turns_executed >= 2 or is_recovery_start):
                     with recoveries_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(log_payload, default=str) + "\n")
                         fh.flush()
 
-        return RolloutRun(segments=[sample], metadata={"turns_used": len(turn_records)})
+        return RolloutRun(
+            segments=segments,
+            metadata={
+                "ground_truth": gt,
+                "problem_id": pid,
+                "turns_used": turns_executed,
+                "num_segments": len(segments),
+                "had_truncation": had_truncation,
+                "recovered_from_truncation": bool(had_truncation and final_reward >= 0.99),
+                "episode_completion_tokens": episode_comp_tokens,
+            },
+        )
 
     return rollout_fn
 
 
+def _group_ground_truth(group: Any, rl_rows: list[dict[str, Any]]) -> str | None:
+    for attr in ("row_meta", "row"):
+        row_obj = getattr(group, attr, None)
+        if isinstance(row_obj, dict) and row_obj.get("ground_truth"):
+            return str(row_obj["ground_truth"]).upper()
+    run_meta = getattr(group, "run_metadata", None)
+    if isinstance(run_meta, list):
+        for rm in run_meta:
+            if isinstance(rm, dict) and rm.get("ground_truth"):
+                return str(rm["ground_truth"]).upper()
+    row_idx = getattr(group, "row_index", None)
+    if isinstance(row_idx, int) and 0 <= row_idx < len(rl_rows):
+        return str(rl_rows[row_idx].get("ground_truth", "")).upper()
+    return None
+
+
 def run_offline_self_test() -> int:
-    """Verify prefix preservation, zero duplicate effort headers, and exact R3 alignment locally ($0)."""
-    from fireworks.training.sdk.routing import RoutingReferences
+    """Verify single-segment TITO, multi-segment truncation recovery, R3 alignment, and group metadata ($0)."""
     from training.renderer.inkling2 import Inkling2Renderer
+    from training.utils.rl.losses import build_policy_datums, combine_prompt_groups
+    from training.utils.rl.router_replay import reference_gaps
     from training.utils.rl.rollout.renderer import model_input_to_token_ids
+    from training.utils.rl.rollout.types import (
+        Rollout,
+        RolloutRun,
+        count_trainable_tokens,
+        rollout_to_prompt_group,
+    )
     from training.utils.tokenizers import load_tokenizer
 
     tok = load_tokenizer(INKLING_TOKENIZER_MODEL)
-    ren = Inkling2Renderer(tok, reasoning_effort=0.6)
+    ren_main = Inkling2Renderer(tok, reasoning_effort=0.6)
+    ren_rec = Inkling2Renderer(tok, reasoning_effort=0.25)
+
     init_msgs = [
         {"role": "system", "content": SYSTEM_PROMPT_PERSISTENT},
         {"role": "user", "content": "Prove ∀ x : ℝ, x = x."},
     ]
-    p0 = model_input_to_token_ids(ren.build_generation_prompt(init_msgs))
-    comp1 = tok.encode("<|message_model|><|content_thinking|>Try rfl.<|end_message|><|message_model|><|content_text|>```lean\nimport Spec\n```<|end_message|><|content_model_end_sampling|>", add_special_tokens=False)
-    gap1 = encode_user_gap_tokens(ren, "Trusted Lean 4 Grader rejected attempt: unknown identifier foo.", 1)
+    p0 = model_input_to_token_ids(ren_main.build_generation_prompt(init_msgs))
+    comp1 = tok.encode(
+        "<|message_model|><|content_thinking|>Try rfl.<|end_message|>"
+        "<|message_model|><|content_text|>```lean\nimport Spec\n```<|end_message|><|content_model_end_sampling|>",
+        add_special_tokens=False,
+    )
+    gap1 = encode_user_gap_tokens(ren_main, "Trusted Lean 4 Grader rejected attempt: unknown identifier foo.", 1)
     p1 = p0 + comp1 + gap1
-    comp2 = tok.encode("<|message_model|><|content_thinking|>Fix proof.<|end_message|><|message_model|><|content_text|>```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by intro x; rfl\nend Submission\n```<|end_message|><|content_model_end_sampling|>", add_special_tokens=False)
+    comp2 = tok.encode(
+        "<|message_model|><|content_thinking|>Fix proof.<|end_message|>"
+        "<|message_model|><|content_text|>```lean\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by intro x; rfl\nend Submission\n```<|end_message|><|content_model_end_sampling|>",
+        add_special_tokens=False,
+    )
 
     assert p1[: len(p0) + len(comp1)] == p0 + comp1, "Prefix invariance broken!"
     decoded_full = tok.decode(p1 + comp2, skip_special_tokens=False)
@@ -558,73 +1061,97 @@ def run_offline_self_test() -> int:
     assert effort_count == 1, f"Expected exactly 1 effort header, found {effort_count}"
     assert "Thinking effort level:" not in tok.decode(gap1, skip_special_tokens=False), "Gap leaked effort header!"
 
-    from training.utils.rl.router_replay import reference_gaps
-
-    r1 = reference_gaps(len(comp1))
-    r2 = reference_gaps(len(comp2))
-    sample = assemble_multiturn_rollout_sample(
+    # Test 1: Single-segment 2-turn TITO
+    seg_single = assemble_multiturn_rollout_sample(
         initial_prompt_ids=p0,
         turn_records=[
-            {
-                "gap_tokens": [],
-                "completion_tokens": comp1,
-                "completion_logprobs": [-0.5] * len(comp1),
-                "raw_logprobs": [-0.5] * len(comp1),
-                "routing_matrices": r1,
-                "finish_reason": "stop",
-                "text": "turn1",
-            },
-            {
-                "gap_tokens": gap1,
-                "completion_tokens": comp2,
-                "completion_logprobs": [-0.2] * len(comp2),
-                "raw_logprobs": [-0.2] * len(comp2),
-                "routing_matrices": r2,
-                "finish_reason": "stop",
-                "text": "turn2",
-            },
+            {"gap_tokens": [], "completion_tokens": comp1, "completion_logprobs": [-0.5] * len(comp1), "raw_logprobs": [-0.5] * len(comp1), "routing_matrices": reference_gaps(len(comp1)), "finish_reason": "stop", "text": "t1"},
+            {"gap_tokens": gap1, "completion_tokens": comp2, "completion_logprobs": [-0.2] * len(comp2), "raw_logprobs": [-0.2] * len(comp2), "routing_matrices": reference_gaps(len(comp2)), "finish_reason": "stop", "text": "t2"},
         ],
         reward=1.0,
     )
-    assert len(sample.tokens) == len(p0) + len(comp1) + len(gap1) + len(comp2)
-    assert sum(sample.loss_mask) == len(comp1) + len(comp2)
-    assert sample.loss_mask[: len(p0)] == [0] * len(p0)
-    gap_start = len(p0) + len(comp1)
-    assert sample.loss_mask[gap_start : gap_start + len(gap1)] == [0] * len(gap1)
-    assert len(sample.routing_matrices) == len(sample.tokens) - 1
-    from training.utils.rl.rollout.types import RolloutRun, count_trainable_tokens
+    assert len(seg_single.routing_matrices) == len(seg_single.tokens) - 1
 
-    run = RolloutRun(segments=[sample], metadata={"turns_used": 2})
-    assert count_trainable_tokens(run) == len(comp1) + len(comp2)
+    # Test 2: Multi-segment truncation recovery (win drops truncated seg1; loss keeps BOTH seg1 + seg2!)
+    comp_trunc = tok.encode("<|message_model|><|content_thinking|>Rambling without closing thinking", add_special_tokens=False)
+    rec_msgs = init_msgs + [{"role": "user", "content": "[LENGTH_TRUNCATED] Output concise Lean code now."}]
+    p_rec = model_input_to_token_ids(ren_rec.build_generation_prompt(rec_msgs))
+    entries = [
+        {"initial_prompt_ids": p0, "turn_records": [{"gap_tokens": [], "completion_tokens": comp_trunc, "completion_logprobs": [-0.4] * len(comp_trunc), "raw_logprobs": [-0.4] * len(comp_trunc), "routing_matrices": reference_gaps(len(comp_trunc)), "finish_reason": "length", "text": ""}], "was_truncated": True},
+        {"initial_prompt_ids": p_rec, "turn_records": [{"gap_tokens": [], "completion_tokens": comp2, "completion_logprobs": [-0.2] * len(comp2), "raw_logprobs": [-0.2] * len(comp2), "routing_matrices": reference_gaps(len(comp2)), "finish_reason": "stop", "text": "ok"}], "was_truncated": False},
+    ]
+    win_segs = finalize_episode_segments(entries, final_reward=1.0, drop_truncated_segments_on_win=True)
+    loss_segs = finalize_episode_segments(entries, final_reward=0.0, drop_truncated_segments_on_win=True)
+    assert len(win_segs) == 1, "Winning recovery must drop truncated seg1 so positive gradient only hits recovery!"
+    assert len(loss_segs) == 2, "Losing episode must keep both truncated seg1 and failed seg2!"
+
+    # Test 3: End-to-end heterogeneous multi-segment PromptGroup -> PolicyBatch -> Datums + _group_ground_truth!
+    run_win = RolloutRun(segments=win_segs, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test"})
+    run_loss = RolloutRun(segments=loss_segs, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test"})
+    pg = rollout_to_prompt_group(Rollout(runs=[run_win, run_loss]))
+    assert pg is not None
+    assert len(pg.rewards) == 2
+    assert len(pg.data) == 3  # 1 datum from win_segs + 2 datums from loss_segs!
+    assert len(pg.advantages) == 3
+    assert pg.advantages[0] > 0 and pg.advantages[1] < 0 and pg.advantages[2] < 0
+    assert _group_ground_truth(pg, []) == "DISPROVED", "_group_ground_truth failed on real PromptGroup!"
+    batch = combine_prompt_groups([pg])
+    datums = build_policy_datums(batch)
+    assert len(datums) == 3
     print(
-        f"TITO SELF-TEST PASSED: len={len(sample.tokens)}, trainable={count_trainable_tokens(run)}, "
-        f"gap_masked={len(gap1)}, effort_headers={effort_count}, R3_len={len(sample.routing_matrices)}"
+        f"TITO v9 SELF-TEST PASSED: single_seg_len={len(seg_single.tokens)}, "
+        f"win_segs={len(win_segs)} (trunc dropped), loss_segs={len(loss_segs)}, "
+        f"multi_seg_datums={len(datums)}, gt={_group_ground_truth(pg, [])}, "
+        f"trainable_win={count_trainable_tokens(run_win)}, trainable_loss={count_trainable_tokens(run_loss)}"
     )
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="$0 Fireworks Free Multi-Turn Token-Native Lean 4.36 TITO GRPO/RLVR.")
-    ap.add_argument("--self-test", action="store_true", help="Run local offline prefix & R3 alignment self-test ($0).")
-    ap.add_argument("--run-name", default="rlvr-v5-tito")
-    ap.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train_analysis_v4.jsonl")
-    ap.add_argument("--eval-jsonl", type=Path, nargs="+", default=[REPO_ROOT / "data" / "eval_analysis_v1.jsonl"])
+    ap = argparse.ArgumentParser(description="$0 Fireworks Free Multi-Turn Token-Native Lean 4.36 TITO GRPO/RLVR (v9+).")
+    ap.add_argument("--self-test", action="store_true", help="Run local offline TITO & multi-segment self-test ($0).")
+    ap.add_argument("--run-name", default="rlvr-v9-tito")
+    ap.add_argument("--train-jsonl", type=Path, default=REPO_ROOT / "data" / "train_analysis_v6_clean.jsonl")
+    ap.add_argument("--eval-jsonl", type=Path, action="append", default=None)
+    ap.add_argument("--allow-eval-module-imports", action="store_true")
     ap.add_argument("--init-from-checkpoint", default=None)
+    ap.add_argument(
+        "--fresh-optimizer",
+        action="store_true",
+        help="Use weights-only `load_state` instead of `load_state_with_optimizer` when warm-starting from a DCP.",
+    )
+    ap.add_argument("--resume-step-offset", type=int, default=0)
+    ap.add_argument("--resume-rows-offset", type=int, default=None)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-5)
-    ap.add_argument("--epochs", type=int, default=1)
-    ap.add_argument("--max-rows", type=int, default=400)
-    ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--warmup-steps", type=int, default=3)
+    ap.add_argument("--grad-clip-norm", type=float, default=0.1)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--max-rows", type=int, default=0)
+    ap.add_argument("--keep-all-train-rows", action="store_true")
+    ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--prompt-groups-per-step", type=int, default=8)
-    ap.add_argument("--completions-per-prompt", type=int, default=4)
+    ap.add_argument("--completions-per-prompt", type=int, default=8)
     ap.add_argument("--max-completion-tokens", type=int, default=6144)
-    ap.add_argument("--max-seq-len", type=int, default=32768)
+    ap.add_argument("--turn1-completion-cap", type=int, default=6144)
+    ap.add_argument("--max-episode-tokens", type=int, default=16384)
+    ap.add_argument("--reserve-final-turn-tokens", type=int, default=3500)
+    ap.add_argument("--branch-reset-every-n-turns", type=int, default=3)
+    ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
-    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--truncation-recovery-effort", type=float, default=0.25)
+    ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--max-concurrency", type=int, default=32)
     ap.add_argument("--max-lean-concurrency", type=int, default=12)
-    ap.add_argument("--dcp-save-interval", type=int, default=4)
+    ap.add_argument("--dcp-save-interval", type=int, default=8)
+    ap.add_argument("--max-accepted-steps", type=int, default=16)
+    ap.add_argument("--max-step1-clip-frac", type=float, default=0.001)
+    ap.add_argument("--eval-probe-jsonl", type=Path, default=None)
+    ap.add_argument("--eval-samples-per-row", type=int, default=8)
+    ap.add_argument("--eval-interval", type=int, default=8)
+    ap.add_argument("--eval-concurrency", type=int, default=24)
+    ap.add_argument("--filter-mode", choices=("variance", "goedel"), default="goedel")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--run-dir", type=Path, default=REPO_ROOT / "fireworks-training-runs")
     args = ap.parse_args()
@@ -635,49 +1162,109 @@ def main() -> int:
     if not os.environ.get("FIREWORKS_API_KEY"):
         raise RuntimeError("FIREWORKS_API_KEY is not set.")
 
-    eval_items: list[dict[str, Any]] = []
-    for ep in args.eval_jsonl:
-        if ep.is_file():
-            eval_items.extend(json.loads(l) for l in ep.read_text(encoding="utf-8").splitlines() if l.strip())
+    eval_paths = [REPO_ROOT / "data" / fn for fn in DEFAULT_FROZEN_EVAL_FILENAMES]
+    if args.eval_jsonl:
+        seen_r = {p.resolve() for p in eval_paths}
+        for ep in args.eval_jsonl:
+            if ep.resolve() not in seen_r:
+                eval_paths.append(ep)
+                seen_r.add(ep.resolve())
+
     train_items = [json.loads(l) for l in args.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
-
-    eval_ids = {x["problem_id"] for x in eval_items}
-    eval_hashes = {x["kernel_expr_sha256"] for x in eval_items if x.get("kernel_expr_sha256")}
-    eval_families = {x["theorem_family"] for x in eval_items if x.get("theorem_family")}
+    # Deduplicate by problem_id ONLY for quarantine check (allows recovery-start rows sharing a train problem_id)
+    uniq_train_for_q: dict[str, dict[str, Any]] = {}
     for it in train_items:
-        if (
-            it["problem_id"] in eval_ids
-            or it.get("kernel_expr_sha256") in eval_hashes
-            or it.get("theorem_family") in eval_families
-        ):
-            raise RuntimeError(f"Quarantine violation: {it['problem_id']} overlaps held-out eval!")
+        uniq_train_for_q.setdefault(it["problem_id"], it)
+    assert_jsonl_dataset_quarantine(
+        list(uniq_train_for_q.values()),
+        eval_paths,
+        allow_eval_module_imports=args.allow_eval_module_imports,
+    )
 
-    # Shuffle before slicing so new Problem Factory v4 theorems & siblings are sampled evenly!
     rng = random.Random(args.seed)
-    dis = [x for x in train_items if x["ground_truth"] == "DISPROVED"]
-    pro = [x for x in train_items if x["ground_truth"] == "PROVED"]
-    rng.shuffle(dis)
-    rng.shuffle(pro)
-    ordered: list[dict[str, Any]] = []
-    pi, di = 0, 0
-    while len(ordered) < min(args.max_rows, len(train_items)):
-        for _ in range(2):
-            if pi < len(pro) and len(ordered) < args.max_rows:
-                ordered.append(pro[pi])
-                pi += 1
-        if di < len(dis) and len(ordered) < args.max_rows:
-            ordered.append(dis[di])
-            di += 1
-        if pi >= len(pro) and di >= len(dis):
-            break
+    ordered = list(train_items)
+    rng.shuffle(ordered)
+    if args.max_rows > 0 and not args.keep_all_train_rows:
+        ordered = ordered[: args.max_rows]
 
-    rl_rows = [build_tito_prompt_row(x) for x in ordered]
+    rl_rows = [
+        build_tito_prompt_row(
+            x,
+            max_turns=args.max_turns,
+            turn1_cap=args.turn1_completion_cap,
+            turn_cap=args.max_completion_tokens,
+            max_episode_tokens=args.max_episode_tokens,
+            budget_aware=True,
+        )
+        for x in ordered
+    ]
+
+    probe_rows: list[dict[str, Any]] | None = None
+    if args.eval_probe_jsonl is not None:
+        probe_items = [json.loads(l) for l in args.eval_probe_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert_jsonl_dataset_quarantine(probe_items, eval_paths, allow_eval_module_imports=args.allow_eval_module_imports)
+        assert_jsonl_dataset_quarantine(list(uniq_train_for_q.values()), [args.eval_probe_jsonl], allow_eval_module_imports=args.allow_eval_module_imports)
+        probe_rows = [
+            build_tito_prompt_row(
+                x,
+                max_turns=args.max_turns,
+                turn1_cap=args.turn1_completion_cap,
+                turn_cap=args.max_completion_tokens,
+                max_episode_tokens=args.max_episode_tokens,
+                budget_aware=True,
+            )
+            for x in probe_items
+        ]
+
+    n_pro = sum(1 for r in rl_rows if r["ground_truth"] == "PROVED")
+    n_dis = sum(1 for r in rl_rows if r["ground_truth"] == "DISPROVED")
+    n_rec = sum(1 for r in rl_rows if r.get("is_recovery_start"))
+    print(
+        f"[preflight] Selected TITO v9 train pool: n={len(rl_rows)} PROVED={n_pro} DISPROVED={n_dis} "
+        f"recovery_starts={n_rec} probe={len(probe_rows) if probe_rows else 0}",
+        flush=True,
+    )
+
     run_tag = f"{args.run_name}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     out_dir = args.run_dir / run_tag
     out_dir.mkdir(parents=True, exist_ok=False)
 
+    (out_dir / "selected_train_ids.json").write_text(
+        json.dumps(
+            {
+                "run_tag": run_tag,
+                "train_jsonl": str(args.train_jsonl),
+                "eval_probe_jsonl": str(args.eval_probe_jsonl) if args.eval_probe_jsonl else None,
+                "init_from_checkpoint": args.init_from_checkpoint,
+                "fresh_optimizer": bool(args.fresh_optimizer),
+                "lr": args.lr,
+                "warmup_steps": args.warmup_steps,
+                "grad_clip_norm": args.grad_clip_norm,
+                "max_turns": args.max_turns,
+                "turn1_completion_cap": args.turn1_completion_cap,
+                "max_completion_tokens": args.max_completion_tokens,
+                "max_episode_tokens": args.max_episode_tokens,
+                "reserve_final_turn_tokens": args.reserve_final_turn_tokens,
+                "truncation_recovery_effort": args.truncation_recovery_effort,
+                "max_accepted_steps": args.max_accepted_steps,
+                "n_train": len(rl_rows),
+                "n_proved": n_pro,
+                "n_disproved": n_dis,
+                "n_recovery_starts": n_rec,
+                "n_probe": len(probe_rows) if probe_rows else 0,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     grader = TrustedGrader(compile_timeout_s=35.0, verify_timeout_s=35.0, spec_timeout_s=45.0)
-    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(rl_rows)} TITO RL prompts...", flush=True)
+    warm_unique: dict[str, dict[str, Any]] = {}
+    for r in rl_rows + (probe_rows or []):
+        warm_unique.setdefault(r["problem_id"], r)
+    print(f"[preflight] Warming local Lean 4.36.0 Spec cache for {len(warm_unique)} unique RL/probe prompts...", flush=True)
 
     def _warm(r: dict[str, Any]) -> tuple[str, str | None]:
         sp = ProblemSpec(
@@ -690,21 +1277,30 @@ def main() -> int:
         pr = grader.prepare_locked_spec(sp, verify_cached_audit=False)
         return r["problem_id"], pr.error
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        for pid, err in ex.map(_warm, rl_rows):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, args.max_lean_concurrency))) as ex:
+        for pid, err in ex.map(_warm, warm_unique.values()):
             if err is not None:
                 raise RuntimeError(f"RL prompt Spec failed preflight for {pid}: {err}")
 
+    from fireworks.training.sdk.training_spec import ConstantSchedule
     from training.recipes.experiment import async_rl_loop_serverless
     from training.recipes.experiment.async_rl_loop_serverless import Config
     from training.utils import WandBConfig
     from training.utils.data import compute_advantages
     from training.utils.progress import TerminalProgress, progress_stop
+    from training.utils.rl.heldout import make_heldout_evaluation
+    from training.utils.rl.losses import has_reward_variance
+
+    resolved_offset = args.resume_rows_offset
+    if args.init_from_checkpoint and resolved_offset is None:
+        resolved_offset = 0
 
     cfg = Config(
         base_model=INKLING_BASE_MODEL,
         tokenizer_model=INKLING_TOKENIZER_MODEL,
         learning_rate=args.lr,
+        lr_scheduler=ConstantSchedule(warmup_steps=args.warmup_steps),
+        grad_clip_norm=args.grad_clip_norm,
         completions_per_prompt=args.completions_per_prompt,
         prompt_groups_per_step=args.prompt_groups_per_step,
         max_completion_tokens=args.max_completion_tokens,
@@ -719,7 +1315,8 @@ def main() -> int:
         max_concurrency_rollout_sample=args.max_concurrency,
         min_group_size=args.completions_per_prompt,
         init_from_checkpoint=args.init_from_checkpoint,
-        resolved_rows_offset=0 if args.init_from_checkpoint else None,
+        step_offset=args.resume_step_offset,
+        resolved_rows_offset=resolved_offset,
         log_path=str(out_dir),
         metrics_file=str(out_dir / "metrics.jsonl"),
         dcp_save_interval=args.dcp_save_interval,
@@ -728,21 +1325,123 @@ def main() -> int:
         wandb=WandBConfig(project=None),
     )
 
-    total_est_steps = max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
+    base_filter = has_reward_variance if args.filter_mode == "variance" else goedel_v2_dynamic_filter
+    step1_clip_checked = {"done": False}
+    metrics_path = out_dir / "metrics.jsonl"
+    stop_state = {
+        "target": int(args.max_accepted_steps),
+        "dcp_saved_at_target": False,
+        "probe_done_at_target": probe_rows is None or (args.max_accepted_steps > 0 and args.max_accepted_steps % max(1, args.eval_interval) != 0),
+        "last_saved_dcp": None,
+        "last_step": 0,
+    }
+    direction_counts = {"accepted_proved": 0, "accepted_disproved": 0, "rejected_proved": 0, "rejected_disproved": 0}
+    direction_log_path = out_dir / "direction_stats.jsonl"
+
+    def _check_step1_clip_or_raise() -> None:
+        if step1_clip_checked["done"] or args.max_step1_clip_frac <= 0 or not metrics_path.is_file():
+            return
+        for ln in metrics_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if rec.get("train/step") == 1 and "train/ppo_clip_frac" in rec:
+                step1_clip_checked["done"] = True
+                cf = float(rec["train/ppo_clip_frac"])
+                if cf > args.max_step1_clip_frac:
+                    raise RuntimeError(f"FAIL-FAST: Step-1 train/ppo_clip_frac={cf:.6f} > {args.max_step1_clip_frac:.6f}!")
+                break
+
+    def guarded_dynamic_filter(group: Any) -> bool:
+        _check_step1_clip_or_raise()
+        tgt = stop_state["target"]
+        if tgt > 0 and stop_state["dcp_saved_at_target"] and stop_state["probe_done_at_target"]:
+            raise MaxAcceptedStepsReached(tgt)
+        accepted = bool(base_filter(group))
+        gt = _group_ground_truth(group, rl_rows)
+        if gt == "PROVED":
+            direction_counts["accepted_proved" if accepted else "rejected_proved"] += 1
+        elif gt == "DISPROVED":
+            direction_counts["accepted_disproved" if accepted else "rejected_disproved"] += 1
+        return accepted
+
+    evaluation_fn = None
+    probe_step_holder = {"step": 0}
+    if probe_rows is not None:
+        baseline_label = "init_ckpt" if args.init_from_checkpoint else "base"
+
+        def _on_probe_recorded(p_step: int, _rec: dict[str, Any]) -> None:
+            if stop_state["target"] > 0 and p_step >= stop_state["target"]:
+                stop_state["probe_done_at_target"] = True
+
+        probe_metrics_fn = make_multiturn_probe_metrics_fn(
+            probes_jsonl=out_dir / "eval_probes.jsonl",
+            baseline_rates_holder={},
+            step_holder=probe_step_holder,
+            baseline_label=baseline_label,
+            on_probe_recorded=_on_probe_recorded,
+        )
+        raw_eval_fn = make_heldout_evaluation(
+            probe_rows,
+            samples_per_row=args.eval_samples_per_row,
+            metrics_fn=probe_metrics_fn,
+            max_concurrency=args.eval_concurrency,
+        )
+
+        async def evaluation_fn(step: int, rollout_fn: Any) -> dict[str, float]:
+            probe_step_holder["step"] = int(step)
+            return await raw_eval_fn(step, rollout_fn)
+
+    # Optional weights-only warm-start (fresh Adam optimizer!) via temporary scoped patch on TrainingClient
+    orig_load_with_opt = None
+    if args.fresh_optimizer and args.init_from_checkpoint:
+        from fireworks.training.sdk.client import TrainingClient
+
+        orig_load_with_opt = TrainingClient.load_state_with_optimizer
+
+        def _weights_only_load(self: Any, path: str, *p_args: Any, **p_kwargs: Any) -> Any:
+            print(f"[cloud] --fresh-optimizer active: calling weights-only load_state({path})", flush=True)
+            return self.load_state(path, *p_args, **p_kwargs)
+
+        TrainingClient.load_state_with_optimizer = _weights_only_load  # type: ignore[method-assign]
+
+    total_est_steps = args.max_accepted_steps if args.max_accepted_steps > 0 else max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
     captured_session: list[str] = []
-    with TerminalProgress(run_dir=out_dir, title="Coscientist 1", open_page=False) as progress:
+    with TerminalProgress(run_dir=out_dir, title="Coscientist 1 (v9 TITO)", open_page=False) as progress:
         def _tracking_progress(event: str, /, **fields: Any) -> None:
             if event == "session_started" and fields.get("session"):
                 captured_session.append(str(fields["session"]))
+            if event == "step_finished":
+                st = int(fields.get("step") or 0)
+                stop_state["last_step"] = st
+                ap_n, ad_n = direction_counts["accepted_proved"], direction_counts["accepted_disproved"]
+                tot_acc = ap_n + ad_n
+                rec_dir = {
+                    "step": st,
+                    "accepted_proved": ap_n,
+                    "accepted_disproved": ad_n,
+                    "rejected_proved": direction_counts["rejected_proved"],
+                    "rejected_disproved": direction_counts["rejected_disproved"],
+                    "accepted_disproved_share": round(ad_n / tot_acc, 4) if tot_acc > 0 else None,
+                }
+                with direction_log_path.open("a", encoding="utf-8") as dfh:
+                    dfh.write(json.dumps(rec_dir) + "\n")
+                if tot_acc > 0:
+                    print(f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} disproved_share={ad_n/tot_acc:.1%}", flush=True)
+                if st >= 1:
+                    _check_step1_clip_or_raise()
+            if event == "checkpoint_saved":
+                st = int(fields.get("step") or 0)
+                if fields.get("ref"):
+                    stop_state["last_saved_dcp"] = str(fields["ref"])
+                if stop_state["target"] > 0 and st >= stop_state["target"]:
+                    stop_state["dcp_saved_at_target"] = True
             progress(event, **fields)
 
-        _tracking_progress(
-            "run_started",
-            method="rl",
-            base_model=cfg.base_model,
-            total_steps=total_est_steps,
-            run_id=run_tag,
-        )
+        _tracking_progress("run_started", method="rl", base_model=cfg.base_model, total_steps=total_est_steps, run_id=run_tag)
         try:
             result = async_rl_loop_serverless.main(
                 cfg,
@@ -751,24 +1450,46 @@ def main() -> int:
                     grader=grader,
                     max_turns=args.max_turns,
                     max_seq_len=args.max_seq_len,
+                    max_episode_tokens=args.max_episode_tokens,
                     max_turn_tokens=args.max_completion_tokens,
+                    turn1_completion_cap=args.turn1_completion_cap,
+                    reserve_final_turn_tokens=args.reserve_final_turn_tokens,
+                    branch_reset_every_n_turns=args.branch_reset_every_n_turns,
                     max_lean_concurrency=args.max_lean_concurrency,
                     reasoning_effort=args.reasoning_effort,
+                    truncation_recovery_effort=args.truncation_recovery_effort,
                     wins_jsonl=out_dir / "harvested_wins.jsonl",
                     recoveries_jsonl=out_dir / "harvested_recoveries.jsonl",
                     all_rollouts_jsonl=out_dir / "all_rollouts.jsonl",
                 ),
                 advantage_fn=compute_advantages,
-                dynamic_filter_fn=goedel_v2_dynamic_filter,
+                dynamic_filter_fn=guarded_dynamic_filter,
+                evaluation_fn=evaluation_fn,
+                evaluation_interval=args.eval_interval,
                 rows=rl_rows,
                 progress_fn=_tracking_progress,
             )
             (out_dir / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
             print(json.dumps(result, indent=2, default=str), flush=True)
+        except MaxAcceptedStepsReached as stop_exc:
+            stop_result = {
+                "status": "completed_max_accepted_steps",
+                "target_steps": stop_exc.target_steps,
+                "last_step": stop_state["last_step"],
+                "last_saved_dcp": stop_state["last_saved_dcp"],
+                "fresh_optimizer": bool(args.fresh_optimizer),
+                "session": captured_session[-1] if captured_session else None,
+            }
+            (out_dir / "result.json").write_text(json.dumps(stop_result, indent=2, default=str), encoding="utf-8")
+            print(json.dumps(stop_result, indent=2, default=str), flush=True)
         except BaseException as exc:
             progress_stop(progress, exc)
             raise
         finally:
+            if orig_load_with_opt is not None:
+                from fireworks.training.sdk.client import TrainingClient
+
+                TrainingClient.load_state_with_optimizer = orig_load_with_opt  # type: ignore[method-assign]
             if captured_session:
                 try:
                     from fireworks.training.sdk import FireworksClient

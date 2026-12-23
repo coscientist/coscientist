@@ -142,6 +142,11 @@ def _evaluate_checkpoint(
     eval_concurrency: int = 8,
     independent_resample: bool = False,
     repeat_resample_temperature: float | None = None,
+    harness_v2: bool = False,
+    turn1_completion_cap: int | None = None,
+    truncation_recovery_effort: float | None = None,
+    reserve_final_turn_tokens: int = 0,
+    samples_per_problem: int = 1,
     renderer_factory: Any = None,
     progress_fn: Any = None,
 ) -> dict[str, Any]:
@@ -151,7 +156,12 @@ def _evaluate_checkpoint(
         max_turns=max_turns,
         max_wall_clock_s=max_wall_clock_s,
     )
-    total = len(eval_items)
+    k_samples = max(1, int(samples_per_problem))
+    work_items: list[tuple[dict[str, Any], int]] = [
+        (it, s_idx) for it in eval_items for s_idx in range(k_samples)
+    ]
+    total = len(work_items)
+    n_unique_problems = len(eval_items)
     lock = threading.Lock()
     state: dict[str, Any] = {
         "done": 0,
@@ -171,6 +181,8 @@ def _evaluate_checkpoint(
         "malformed_turns": 0,
         "extraction_failures": 0,
         "length_truncations": 0,
+        "post_truncation_turns": 0,
+        "post_truncation_wins": 0,
         "budget_exhausted_turns": 0,
         "total_turns": 0,
         "total_tokens": 0,
@@ -178,6 +190,7 @@ def _evaluate_checkpoint(
         "wall_clock_cutoffs": 0,
         "multi_turn_recoveries": 0,
         "solved_by_id": {},
+        "sample_outcomes_by_id": {it["problem_id"]: [] for it in eval_items},
     }
 
     workers = max(1, min(int(eval_concurrency), max(1, total)))
@@ -204,7 +217,8 @@ def _evaluate_checkpoint(
         thread_local.bundle = bundle
         return bundle
 
-    def _run_one(item: dict[str, Any]) -> None:
+    def _run_one(work_pair: tuple[dict[str, Any], int]) -> None:
+        item, sample_idx = work_pair
         w_tok, w_renderer, w_rlock = _get_worker_tok_and_renderer()
         solver = GuardedFreeSessionSolver(
             guard=guard,
@@ -217,6 +231,7 @@ def _evaluate_checkpoint(
             get_text_content_fn=get_text_content,
             temperature=temperature,
             repeat_resample_temperature=repeat_resample_temperature,
+            truncation_recovery_effort=truncation_recovery_effort,
             max_completion_cap=max_completion_cap,
         )
         harness = OrchestrationHarness(
@@ -224,6 +239,10 @@ def _evaluate_checkpoint(
             mode=harness_mode,
             prompt_token_counter=solver.count_prompt_tokens,
             independent_resample=independent_resample,
+            harness_v2=harness_v2,
+            per_turn_completion_cap=max_completion_cap if harness_v2 else None,
+            turn1_completion_cap=turn1_completion_cap,
+            reserve_final_turn_tokens=reserve_final_turn_tokens,
         )
         try:
             spec = ProblemSpec(
@@ -254,6 +273,7 @@ def _evaluate_checkpoint(
             row = {
                 "checkpoint_label": label,
                 "problem_id": item["problem_id"],
+                "sample_index": sample_idx,
                 "ground_truth": gt,
                 "status": dec.status.value,
                 "solved": solved,
@@ -284,6 +304,7 @@ def _evaluate_checkpoint(
             full_trace_row = {
                 "checkpoint_label": label,
                 "problem_id": item["problem_id"],
+                "sample_index": sample_idx,
                 "imports": item["imports"],
                 "prelude_code": item.get("prelude_code", ""),
                 "target_statement": item["target_statement"],
@@ -320,7 +341,12 @@ def _evaluate_checkpoint(
                     1 for tr in dec.turn_traces if str(tr.extraction_status) != "ok"
                 )
                 n_turns_trace = len(dec.turn_traces)
+                saw_trunc_earlier = False
                 for tr_idx, tr in enumerate(dec.turn_traces):
+                    if saw_trunc_earlier:
+                        state["post_truncation_turns"] += 1
+                        if solved and tr_idx == n_turns_trace - 1:
+                            state["post_truncation_wins"] += 1
                     is_budget_cut = (
                         (not tr.termination_clean)
                         and (tr_idx == n_turns_trace - 1)
@@ -328,12 +354,16 @@ def _evaluate_checkpoint(
                     )
                     if is_budget_cut:
                         state["budget_exhausted_turns"] += 1
-                    if (
+                    is_turn_trunc = (
                         tr.completion_tokens >= max_completion_cap
+                        or (turn1_completion_cap is not None and tr_idx == 0 and tr.completion_tokens >= turn1_completion_cap)
                         or "length" in str(tr.termination_raw or "").lower()
                         or is_budget_cut
-                    ):
+                        or (not tr.termination_clean and tr.completion_tokens >= 512)
+                    )
+                    if is_turn_trunc:
                         state["length_truncations"] += 1
+                        saw_trunc_earlier = True
                 if gt == "DISPROVED" and first_mode == "proof":
                     state["pivots_attempted"] += 1
                     if solved:
@@ -349,7 +379,8 @@ def _evaluate_checkpoint(
                     state["infra_errors"] += 1
                 if wall_cutoff:
                     state["wall_clock_cutoffs"] += 1
-                state["solved_by_id"][item["problem_id"]] = solved
+                state["sample_outcomes_by_id"][item["problem_id"]].append(bool(solved))
+                state["solved_by_id"][item["problem_id"]] = any(state["sample_outcomes_by_id"][item["problem_id"]])
                 if solved and dec.grade_result is not None and dec.usage.turns_used >= 2:
                     state["multi_turn_recoveries"] += 1
 
@@ -360,8 +391,9 @@ def _evaluate_checkpoint(
                     _append_jsonl(recovery_jsonl, full_trace_row)
                 if progress_fn is not None:
                     progress_fn("evaluation_rollout_finished", done=idx_now, total=total)
+                s_tag = f"#{sample_idx}" if k_samples > 1 else ""
                 print(
-                    f"  [{label}] {idx_now:02d}/{total:02d} {item['problem_id'][:42]:42s} gt={gt:9s} -> {dec.status.value:24s} "
+                    f"  [{label}] {idx_now:02d}/{total:02d} {item['problem_id'][:40]:40s}{s_tag:3s} gt={gt:9s} -> {dec.status.value:24s} "
                     f"turns={dec.usage.turns_used} tok={dec.usage.tokens_used:5d} ({dt_p:.1f}s)",
                     flush=True,
                 )
@@ -369,16 +401,21 @@ def _evaluate_checkpoint(
             solver.close(timeout_s=20.0)
 
     if workers == 1:
-        for it in eval_items:
-            _run_one(it)
+        for wp in work_items:
+            _run_one(wp)
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_run_one, it) for it in eval_items]
+            futs = [ex.submit(_run_one, wp) for wp in work_items]
             for f in futs:
                 f.result()
 
     solved_total = state["proved_correct"] + state["disproved_correct"]
     solves_per_m_tok = round(solved_total / max(1e-6, state["total_tokens"] / 1_000_000.0), 2) if state["total_tokens"] > 0 else 0.0
+    pass_rate_by_id = {
+        pid: round(sum(1 for x in vals if x) / max(1, len(vals)), 4)
+        for pid, vals in state["sample_outcomes_by_id"].items()
+    }
+    problems_solved_any = sum(1 for v in state["solved_by_id"].values() if v)
     frozen_31_clean: dict[str, Any] | None = None
     if "false_eval_sum_of_squares_div_bounds" in state["solved_by_id"]:
         clean_items = [it for it in eval_items if it["problem_id"] != "false_eval_sum_of_squares_div_bounds"]
@@ -392,6 +429,13 @@ def _evaluate_checkpoint(
         "checkpoint_label": label,
         "checkpoint_path": checkpoint_path,
         "harness_mode": harness_mode.value,
+        "harness_v2": bool(harness_v2),
+        "turn1_completion_cap": turn1_completion_cap,
+        "truncation_recovery_effort": truncation_recovery_effort,
+        "reserve_final_turn_tokens": reserve_final_turn_tokens,
+        "samples_per_problem": k_samples,
+        "n_unique_problems": n_unique_problems,
+        "problems_solved_any": problems_solved_any,
         "independent_resample": independent_resample,
         "temperature": temperature,
         "repeat_resample_temperature": repeat_resample_temperature,
@@ -419,6 +463,8 @@ def _evaluate_checkpoint(
         "malformed_turns": state["malformed_turns"],
         "extraction_failures": state["extraction_failures"],
         "length_truncations": state["length_truncations"],
+        "post_truncation_turns": state["post_truncation_turns"],
+        "post_truncation_wins": state["post_truncation_wins"],
         "budget_exhausted_turns": state["budget_exhausted_turns"],
         "total_turns": state["total_turns"],
         "total_tokens": state["total_tokens"],
@@ -428,7 +474,24 @@ def _evaluate_checkpoint(
         "wall_clock_cutoffs": state["wall_clock_cutoffs"],
         "multi_turn_recoveries": state["multi_turn_recoveries"],
         "solved_by_id": state["solved_by_id"],
+        "pass_rate_by_id": pass_rate_by_id,
     }
+
+
+def _paired_bootstrap_ci(b0_rates: list[float], cand_rates: list[float], *, n_boot: int = 4000, seed: int = 42) -> tuple[float, float]:
+    n = min(len(b0_rates), len(cand_rates))
+    if n == 0:
+        return (0.0, 0.0)
+    diffs = [cand_rates[i] - b0_rates[i] for i in range(n)]
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_boot):
+        s = 0.0
+        for _ in range(n):
+            s += diffs[rng.randrange(n)]
+        means.append(s / n)
+    means.sort()
+    return (round(means[int(0.025 * len(means))], 4), round(means[int(0.975 * len(means))], 4))
 
 
 def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
@@ -446,6 +509,12 @@ def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
     both = [k for k in common if b0_map[k] and sft_map[k]]
     neither = [k for k in common if (not b0_map[k]) and (not sft_map[k])]
     n = max(1, len(common))
+    b0_pr = b0.get("pass_rate_by_id") or {k: (1.0 if b0_map[k] else 0.0) for k in common}
+    sft_pr = sft.get("pass_rate_by_id") or {k: (1.0 if sft_map[k] else 0.0) for k in common}
+    b0_list = [float(b0_pr[k]) for k in common]
+    sft_list = [float(sft_pr[k]) for k in common]
+    mean_delta_pr = round((sum(sft_list) - sum(b0_list)) / n, 4)
+    lo95, hi95 = _paired_bootstrap_ci(b0_list, sft_list)
     return {
         "paired_n": len(common),
         "sft_wins_over_b0": len(wins),
@@ -454,6 +523,9 @@ def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
         "neither_solved": len(neither),
         "net_gain_problems": len(wins) - len(losses),
         "delta_solve_rate": round((len(wins) - len(losses)) / n, 4),
+        "mean_pass_rate_delta": mean_delta_pr,
+        "paired_boot_lo95": lo95,
+        "paired_boot_hi95": hi95,
         "mcnemar_p_two_sided": round(exact_mcnemar_two_sided_p(len(wins), len(losses)), 6),
         "delta_proved_rate": round(sft["proved_rate"] - b0["proved_rate"], 4),
         "delta_disproved_rate": round(sft["disproved_rate"] - b0["disproved_rate"], 4),
@@ -485,6 +557,16 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--max-completion-cap", type=int, default=4096)
+    ap.add_argument("--harness-v2", action="store_true", help="Enable v9 Step A harness fixes (budget prompt, truncation recovery, token reserve, branch-reset code preservation).")
+    ap.add_argument("--turn1-completion-cap", type=int, default=0, help="Optional Turn-1 completion cap override (0 = same as --max-completion-cap).")
+    ap.add_argument("--truncation-recovery-effort", type=float, default=-1.0, help="Reasoning effort on [LENGTH_TRUNCATED] turns (<0 = 0.25 when --harness-v2 else disabled).")
+    ap.add_argument("--reserve-final-turn-tokens", type=int, default=-1, help="Tokens reserved for final turn (<0 = 2500 when --harness-v2 else 0).")
+    ap.add_argument("--eval-samples-per-problem", type=int, default=1, help="Number of episodes per eval problem (K>1 for T=1.0 problem-clustered bootstrap).")
+    ap.add_argument(
+        "--ablate-harness-variants",
+        action="store_true",
+        help="Run paired 3-way harness ablation (legacy vs v2_cap6144 vs v2_cap4096) on --resume-dcp in ONE $0 session.",
+    )
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--max-wall-clock-s", type=float, default=1800.0)
     ap.add_argument("--eval-concurrency", type=int, default=8)
@@ -737,6 +819,24 @@ def main() -> int:
             )
 
             hmode = HarnessMode.PERSISTENT if args.harness_mode == "persistent" else HarnessMode.ORDINARY
+            eff_t1_cap = args.turn1_completion_cap if args.turn1_completion_cap > 0 else None
+            eff_rec_effort = (
+                args.truncation_recovery_effort
+                if args.truncation_recovery_effort >= 0.0
+                else (0.25 if args.harness_v2 else None)
+            )
+            eff_reserve = (
+                args.reserve_final_turn_tokens
+                if args.reserve_final_turn_tokens >= 0
+                else (3500 if args.harness_v2 else 0)
+            )
+            harness_eval_kwargs: dict[str, Any] = {
+                "harness_v2": bool(args.harness_v2),
+                "turn1_completion_cap": eff_t1_cap,
+                "truncation_recovery_effort": eff_rec_effort,
+                "reserve_final_turn_tokens": eff_reserve,
+                "samples_per_problem": max(1, int(args.eval_samples_per_problem)),
+            }
 
             # Optional step-0 b0 baseline evaluation in the SAME $0 session
             if args.eval_b0:
@@ -768,6 +868,7 @@ def main() -> int:
                     repeat_resample_temperature=args.repeat_resample_temp,
                     renderer_factory=renderer_factory,
                     progress_fn=progress,
+                    **harness_eval_kwargs,
                 )
                 progress(
                     "evaluation_finished",
@@ -890,6 +991,7 @@ def main() -> int:
                     repeat_resample_temperature=args.repeat_resample_temp,
                     renderer_factory=renderer_factory,
                     progress_fn=progress,
+                    **harness_eval_kwargs,
                 )
                 progress(
                     "evaluation_finished",
@@ -910,7 +1012,55 @@ def main() -> int:
                 s_res = future_result_once(tc.save_weights_for_sampler("s1"), 600.0)
                 active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = active_sampler_path
-                if eval_items:
+                if eval_items and args.ablate_harness_variants:
+                    variants = [
+                        ("legacy_6144", {"harness_v2": False, "turn1_completion_cap": None, "truncation_recovery_effort": None, "reserve_final_turn_tokens": 0}),
+                        ("v2_cap6144", {"harness_v2": True, "turn1_completion_cap": None, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
+                        ("v2_cap4096", {"harness_v2": True, "turn1_completion_cap": 4096, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
+                    ]
+                    summary["harness_ablation"] = {}
+                    summary["harness_ablation_deltas"] = {}
+                    base_res: dict[str, Any] | None = None
+                    for v_name, v_kw in variants:
+                        print(f"[ablate-{v_name}] Evaluating {args.run_name} ({active_sampler_path}) under {v_name}...", flush=True)
+                        v_res = _evaluate_checkpoint(
+                            label=v_name,
+                            checkpoint_path=active_sampler_path,
+                            eval_items=eval_items,
+                            guard=guard,
+                            service=service,
+                            tok=tok,
+                            renderer=renderer,
+                            tinker=tinker,
+                            get_text_content=get_text_content,
+                            grader=grader,
+                            harness_mode=hmode,
+                            max_turns=args.max_turns,
+                            max_tokens=args.max_tokens,
+                            max_completion_cap=args.max_completion_cap,
+                            max_wall_clock_s=args.max_wall_clock_s,
+                            temperature=args.eval_temperature,
+                            out_jsonl=out_dir / f"eval_{v_name}.jsonl",
+                            all_traces_jsonl=out_dir / f"all_traces_{v_name}.jsonl",
+                            eval_concurrency=args.eval_concurrency,
+                            independent_resample=args.independent_resample,
+                            repeat_resample_temperature=args.repeat_resample_temp,
+                            samples_per_problem=max(1, int(args.eval_samples_per_problem)),
+                            renderer_factory=renderer_factory,
+                            progress_fn=progress,
+                            **v_kw,
+                        )
+                        summary["harness_ablation"][v_name] = v_res
+                        summary["sft_eval"] = v_res
+                        print(f"[ablate-{v_name}] SUMMARY: {json.dumps(v_res)}", flush=True)
+                        if base_res is None:
+                            base_res = v_res
+                        else:
+                            delta_v = _paired_delta(base_res, v_res)
+                            summary["harness_ablation_deltas"][f"legacy_6144_vs_{v_name}"] = delta_v
+                            print(f"[paired] legacy_6144 vs {v_name}: {json.dumps(delta_v)}", flush=True)
+                        _write_json_atomic(summary_path, summary)
+                elif eval_items:
                     progress("evaluation_started", step=0)
                     print(f"[eval-dcp] Evaluating loaded DCP {args.run_name} ({active_sampler_path}) on {len(eval_items)} held-out problems...", flush=True)
                     summary["sft_eval"] = _evaluate_checkpoint(
@@ -937,6 +1087,7 @@ def main() -> int:
                         repeat_resample_temperature=args.repeat_resample_temp,
                         renderer_factory=renderer_factory,
                         progress_fn=progress,
+                        **harness_eval_kwargs,
                     )
                     progress(
                         "evaluation_finished",
@@ -995,6 +1146,7 @@ def main() -> int:
                         repeat_resample_temperature=args.repeat_resample_temp,
                         renderer_factory=renderer_factory,
                         progress_fn=progress,
+                        **harness_eval_kwargs,
                     )
                     summary["multi_dcp_evals"][d_label] = ev_res
                     summary["sft_eval"] = ev_res

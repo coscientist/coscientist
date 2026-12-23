@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798034348.6851664,
+  "updated_at": 1798034652.793042,
   "versions": [
     {
       "id": "v9",
@@ -7,10 +7,10 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798016441.65673,
-      "elapsed_s": 17825.6,
+      "elapsed_s": 17916.6,
       "total_steps": 16,
       "done_steps": 16,
-      "live_phase": "Step 17/40: training Evaluating the model after step 16 (124)",
+      "live_phase": "Step 17/40: waiting for evaluation Evaluating the model after step 16 (186)",
       "producer": {
         "published_version": 16,
         "in_flight_samples": 0,

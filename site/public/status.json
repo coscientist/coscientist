@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798034043.9137394,
+  "updated_at": 1798034348.6851664,
   "versions": [
     {
       "id": "v9",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798016441.65673,
-      "elapsed_s": 17390.4,
+      "elapsed_s": 17825.6,
       "total_steps": 16,
       "done_steps": 16,
-      "live_phase": "Step 17/40: generating rollouts (73 done, 3/8 groups) Evaluating the model after step 16 (46)",
+      "live_phase": "Step 17/40: training Evaluating the model after step 16 (124)",
       "producer": {
         "published_version": 16,
-        "in_flight_samples": 24,
-        "rows_submitted": 258,
-        "rows_completed": 253,
-        "rows_rejected": 122,
+        "in_flight_samples": 0,
+        "rows_submitted": 260,
+        "rows_completed": 260,
+        "rows_rejected": 124,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 6847508,
         "raw_samples": 1968,
-        "verified_wins": 300,
+        "verified_wins": 301,
         "proved_wins": 163,
-        "disproved_wins": 137,
+        "disproved_wins": 138,
         "avg_step_s": 1078.6
       },
       "rl_steps": [
@@ -433,7 +433,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 137
+          "count": 138
         },
         {
           "domain": "Topology",
@@ -477,7 +477,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 (s \\ t).Nonempty \u2192 IsConnected (s \\ t)"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Differentiable \u211d f \u2192 (\u2200 x, 0 < deriv f x) \u2192 \u2200 M : \u211d, \u2203 x, M < f x"
         },
         {
           "outcome": "PROVED",
@@ -487,7 +487,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 \u2200 s : Set \u211d, IsBounded s \u2192 IsBounded (f \u207b\u00b9' s)"
+          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 (s \\ t).Nonempty \u2192 IsConnected (s \\ t)"
         },
         {
           "outcome": "PROVED",
@@ -497,12 +497,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 \u2200 s : Set \u211d, IsBounded s \u2192 IsBounded (f \u207b\u00b9' s)"
         },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "\u2200 x : \u211d, |Real.sin x| \u2264 |x|"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
         },
         {
           "outcome": "DISPROVED",
@@ -513,11 +518,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 x : \u211d, 0 \u2264 x \u2192 Real.exp x \u2264 1 + x + x ^ 2"
         }
       ],
       "eval": null

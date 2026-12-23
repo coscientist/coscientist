@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798028018.0872033,
+  "updated_at": 1798028261.5293207,
   "versions": [
     {
       "id": "v9",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798016441.65673,
-      "elapsed_s": 10503.7,
+      "elapsed_s": 11764.6,
       "total_steps": 16,
-      "done_steps": 9,
-      "live_phase": "Step 10/40: generating rollouts (133 done, 6/8 groups)",
+      "done_steps": 10,
+      "live_phase": "Step 11/40: generating rollouts (0 done)",
       "producer": {
-        "published_version": 9,
-        "in_flight_samples": 11,
-        "rows_submitted": 158,
-        "rows_completed": 156,
+        "published_version": 10,
+        "in_flight_samples": 24,
+        "rows_submitted": 161,
+        "rows_completed": 158,
         "rows_rejected": 78,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 3945035,
-        "raw_samples": 1120,
-        "verified_wins": 283,
+        "trained_tokens": 4288893,
+        "raw_samples": 1264,
+        "verified_wins": 286,
         "proved_wins": 153,
-        "disproved_wins": 130,
-        "avg_step_s": 1148.2
+        "disproved_wins": 133,
+        "avg_step_s": 1174.7
       },
       "rl_steps": [
         {
@@ -253,12 +253,37 @@
           "sampler_latency_mean_s": 54.2,
           "sampler_errors": 0,
           "prompt_cache_hit_ratio": 0.1199
+        },
+        {
+          "step": 10,
+          "raw_reward": 0.6042,
+          "filtered_reward": 0.5625,
+          "raw_samples": 144,
+          "filtered_samples": 64,
+          "filter_ratio": 0.5556,
+          "truncated_ratio": 0.1125,
+          "completion_tokens_mean": 3114,
+          "trainable_tokens_min": 465,
+          "trainable_tokens_max": 9429,
+          "target_tokens": 343858,
+          "grad_norm": 0.01843,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 1413.4,
+          "train_time_s": 129.8,
+          "wait_time_s": 1283.6,
+          "train_tokens_per_s": 275.0,
+          "sampler_latency_mean_s": 55.6,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.1024
         }
       ],
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 130
+          "count": 133
         },
         {
           "domain": "Topology",
@@ -302,7 +327,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 \u2200 s : Set \u211d, IsBounded s \u2192 IsBounded (f \u207b\u00b9' s)"
         },
         {
           "outcome": "PROVED",
@@ -312,7 +337,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
         },
         {
           "outcome": "PROVED",
@@ -322,12 +347,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
+          "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
         },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "\u2200 x : \u211d, |Real.sin x| \u2264 |x|"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
         },
         {
           "outcome": "DISPROVED",
@@ -338,11 +368,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, ConvexOn \u211d Set.univ f \u2192 (\u2203 m, \u2200 x, m \u2264 f x) \u2192 \u2203 x0, \u2200 x, f x0 \u2264 f x"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 Function.Surjective f \u2192 Function.Injective f"
         }
       ],
       "eval": null

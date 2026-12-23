@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798068190.6055396,
+  "updated_at": 1798068495.0996642,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 8795.1,
       "total_steps": 32,
       "done_steps": 4,
-      "live_phase": "Step 5/73: generating rollouts (136 done, 5/8 groups)",
+      "live_phase": "Step 5/73: generating rollouts (167 done, 7/8 groups)",
       "producer": {
         "published_version": 4,
-        "in_flight_samples": 16,
-        "rows_submitted": 87,
-        "rows_completed": 85,
-        "rows_rejected": 48,
+        "in_flight_samples": 1,
+        "rows_submitted": 89,
+        "rows_completed": 88,
+        "rows_rejected": 49,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2063520,
         "raw_samples": 544,
-        "verified_wins": 181,
-        "proved_wins": 89,
-        "disproved_wins": 92,
+        "verified_wins": 190,
+        "proved_wins": 95,
+        "disproved_wins": 95,
         "avg_step_s": 2123.1
       },
       "rl_steps": [
@@ -133,15 +133,15 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 92
+          "count": 95
         },
         {
           "domain": "Calculus",
-          "count": 25
+          "count": 28
         },
         {
           "domain": "Measure Theory",
-          "count": 24
+          "count": 27
         },
         {
           "domain": "Topology",

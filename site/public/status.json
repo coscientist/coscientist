@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798032522.4452348,
+  "updated_at": 1798032826.5079541,
   "versions": [
     {
       "id": "v9",
@@ -10,22 +10,22 @@
       "elapsed_s": 15948.9,
       "total_steps": 16,
       "done_steps": 14,
-      "live_phase": "Step 15/40: generating rollouts (64 done, 2/8 groups)",
+      "live_phase": "Step 15/40: generating rollouts (121 done, 4/8 groups)",
       "producer": {
         "published_version": 14,
-        "in_flight_samples": 24,
-        "rows_submitted": 225,
-        "rows_completed": 222,
-        "rows_rejected": 108,
+        "in_flight_samples": 14,
+        "rows_submitted": 231,
+        "rows_completed": 227,
+        "rows_rejected": 111,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 5974988,
         "raw_samples": 1712,
-        "verified_wins": 296,
-        "proved_wins": 162,
-        "disproved_wins": 134,
+        "verified_wins": 298,
+        "proved_wins": 163,
+        "disproved_wins": 135,
         "avg_step_s": 1122.7
       },
       "rl_steps": [
@@ -383,7 +383,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 134
+          "count": 135
         },
         {
           "domain": "Topology",
@@ -391,7 +391,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 37
+          "count": 38
         },
         {
           "domain": "Special Functions",

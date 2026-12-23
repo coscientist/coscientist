@@ -408,15 +408,21 @@ def _load_rl_version(
             sft_eval_obj = sm.get("sft_eval")
             if sft_eval_obj is not None:
                 eval_files: list[Path] = []
-                if isinstance(sft_eval_obj, dict) and sft_eval_obj.get("checkpoint_label"):
-                    labeled = ed / f"eval_{sft_eval_obj['checkpoint_label']}.jsonl"
+                lbl = sft_eval_obj.get("checkpoint_label") if isinstance(sft_eval_obj, dict) else None
+                if isinstance(lbl, str) and lbl and (lbl.startswith(ver_id) or not re.match(r"^v\d+", lbl)):
+                    labeled = ed / f"eval_{lbl}.jsonl"
                     if labeled.is_file():
                         eval_files.append(labeled)
                 non_b0 = [
                     ef for ef in sorted(ed.glob("eval_*.jsonl")) if ef.name != "eval_b0.jsonl"
                 ]
-                eval_files.extend(ef for ef in non_b0 if ver_id in ef.name and ef not in eval_files)
-                eval_files.extend(ef for ef in non_b0 if ef not in eval_files)
+                eval_files.extend(ef for ef in non_b0 if ef.name.startswith(f"eval_{ver_id}") and ef not in eval_files)
+                # Only fall back to non-versioned legacy names (e.g., eval_sft.jsonl), never another version's baseline
+                eval_files.extend(
+                    ef
+                    for ef in non_b0
+                    if (not re.match(r"^eval_v\d+", ef.name)) and ef not in eval_files
+                )
                 for ef in eval_files:
                     eval_summary = _load_eval_summary(ef)
                     if eval_summary:

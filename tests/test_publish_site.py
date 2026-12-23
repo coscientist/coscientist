@@ -110,3 +110,49 @@ def test_payload_fingerprints_ignore_ephemeral_clocks() -> None:
     m2, l2 = mod._payload_fingerprints(step_done)
     assert m0 != m2
     assert l0 != l2
+
+
+def test_multi_dcp_eval_never_picks_wrong_version_baseline(tmp_path: Path) -> None:
+    mod = _load_module()
+    runs_dir = tmp_path / "fireworks-training-runs"
+    v9 = runs_dir / "rlvr-v9-20261223T085934Z-6691a6"
+    v9.mkdir(parents=True)
+    (v9 / "progress.jsonl").write_text(
+        json.dumps({"t": "2026-12-23T09:00:41+00:00", "elapsed_s": 0.0, "event": "run_started", "total_steps": 16}) + "\n"
+        + json.dumps({"t": "2026-12-23T14:00:00+00:00", "elapsed_s": 18000.0, "event": "run_finished"}) + "\n",
+        encoding="utf-8",
+    )
+    (v9 / "metrics.jsonl").write_text(
+        json.dumps({"train/step": 1, "rollout/raw_reward": 0.5, "rollout/raw_samples": 64, "train/target_tokens": 1000}) + "\n",
+        encoding="utf-8",
+    )
+
+    ev = runs_dir / "eval-v9-20261223T141315Z-c1481f"
+    ev.mkdir(parents=True)
+    # Mid-run state: only v6-step16 baseline has finished inside eval-v9-*
+    (ev / "summary.json").write_text(
+        json.dumps({"sft_eval": {"checkpoint_label": "v6-step16"}}),
+        encoding="utf-8",
+    )
+    (ev / "eval_v6-step16.jsonl").write_text(
+        json.dumps({"problem_id": "p1", "ground_truth": "PROVED", "solved": True, "turns_used": 1, "tokens_used": 100, "wall_s": 1.0, "turn_traces": []}) + "\n",
+        encoding="utf-8",
+    )
+
+    payload = mod.build_site_payload(runs_dirs=[runs_dir], existing_payload={"versions": []})
+    assert payload["versions"][0]["id"] == "v9"
+    assert payload["versions"][0]["eval"] is None
+
+    # Once v9-step16 finishes, it is picked cleanly
+    (ev / "summary.json").write_text(
+        json.dumps({"sft_eval": {"checkpoint_label": "v9-step16"}}),
+        encoding="utf-8",
+    )
+    (ev / "eval_v9-step16.jsonl").write_text(
+        json.dumps({"problem_id": "p1", "ground_truth": "PROVED", "solved": False, "turns_used": 2, "tokens_used": 200, "wall_s": 2.0, "turn_traces": []}) + "\n",
+        encoding="utf-8",
+    )
+    payload2 = mod.build_site_payload(runs_dirs=[runs_dir], existing_payload={"versions": []})
+    assert payload2["versions"][0]["eval"] is not None
+    assert payload2["versions"][0]["eval"]["solved"] == 0
+

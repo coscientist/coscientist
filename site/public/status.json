@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798066789.0537806,
+  "updated_at": 1798067093.6493099,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 7559.2,
       "total_steps": 32,
       "done_steps": 3,
-      "live_phase": "Step 4/73: generating rollouts (115 done, 6/8 groups)",
+      "live_phase": "Step 4/73: generating rollouts (155 done, 7/8 groups)",
       "producer": {
         "published_version": 3,
-        "in_flight_samples": 14,
-        "rows_submitted": 64,
-        "rows_completed": 62,
-        "rows_rejected": 32,
+        "in_flight_samples": 5,
+        "rows_submitted": 68,
+        "rows_completed": 67,
+        "rows_rejected": 36,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 1586339,
         "raw_samples": 384,
-        "verified_wins": 143,
-        "proved_wins": 77,
-        "disproved_wins": 66,
+        "verified_wins": 151,
+        "proved_wins": 79,
+        "disproved_wins": 72,
         "avg_step_s": 2367.5
       },
       "rl_steps": [
@@ -108,7 +108,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 66
+          "count": 72
         },
         {
           "domain": "Measure Theory",
@@ -120,7 +120,7 @@
         },
         {
           "domain": "Calculus",
-          "count": 15
+          "count": 17
         },
         {
           "domain": "Special Functions",
@@ -144,12 +144,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (x y : \u211d), 2 * x * y \u2264 x + y"
+          "statement": "\u2200 a b c d : \u211d, 0 \u2264 a \u2192 0 \u2264 b \u2192 0 \u2264 c \u2192 0 \u2264 d \u2192 (a + b) * (c + d) \u2264 a * c + b * d"
         },
         {
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (x y : \u211d), 2 * x * y \u2264 x + y"
         },
         {
           "outcome": "DISPROVED",
@@ -170,11 +175,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 s : Set \u211d, closure (interior s) = closure s"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), Monotone f \u2192 Continuous f"
         }
       ],
       "eval": null

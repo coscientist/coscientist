@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798062158.3295004,
+  "updated_at": 1798062463.0850499,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 3487.8,
       "total_steps": 32,
       "done_steps": 1,
-      "live_phase": "Step 2/73: generating rollouts (22 done, 0/8 groups)",
+      "live_phase": "Step 2/73: generating rollouts (50 done, 2/8 groups)",
       "producer": {
         "published_version": 1,
-        "in_flight_samples": 18,
-        "rows_submitted": 28,
-        "rows_completed": 25,
-        "rows_rejected": 16,
+        "in_flight_samples": 14,
+        "rows_submitted": 31,
+        "rows_completed": 28,
+        "rows_rejected": 18,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 532055,
         "raw_samples": 184,
-        "verified_wins": 62,
-        "proved_wins": 39,
-        "disproved_wins": 23,
+        "verified_wins": 72,
+        "proved_wins": 45,
+        "disproved_wins": 27,
         "avg_step_s": 3050.1
       },
       "rl_steps": [
@@ -58,14 +58,14 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 23
-        },
-        {
-          "domain": "Topology",
-          "count": 11
+          "count": 27
         },
         {
           "domain": "Measure Theory",
+          "count": 14
+        },
+        {
+          "domain": "Topology",
           "count": 11
         },
         {
@@ -74,7 +74,7 @@
         },
         {
           "domain": "Calculus",
-          "count": 3
+          "count": 6
         },
         {
           "domain": "Limits",
@@ -90,6 +90,11 @@
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 F : \u2115 \u2192 Set \u211d, (\u2200 n, IsCompact (F n)) \u2192 IsCompact (\u22c3 n, F n)"
         },
         {
           "outcome": "DISPROVED",

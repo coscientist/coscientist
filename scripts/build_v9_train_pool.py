@@ -53,6 +53,8 @@ def main() -> int:
     trace_file = trace_files[0]
 
     outcomes: dict[str, list[bool]] = defaultdict(list)
+    toks_by_pid: dict[str, list[int]] = defaultdict(list)
+    turns_by_pid: dict[str, list[int]] = defaultdict(list)
     recovery_msgs_by_pid: dict[str, list[str]] = defaultdict(list)
 
     for row in _load(trace_file):
@@ -61,6 +63,8 @@ def main() -> int:
             continue
         outcomes[pid].append(bool(row.get("solved")))
         ts = row.get("turn_traces") or []
+        turns_by_pid[pid].append(len(ts))
+        toks_by_pid[pid].append(sum(int(t.get("completion_tokens", 0)) for t in ts))
         if ts:
             t0 = ts[0]
             fb = str(t0.get("feedback_message") or "")
@@ -102,19 +106,35 @@ def main() -> int:
         flush=True,
     )
 
-    # Build base normal prompts: prioritize ALL frontier DISPROVED + hard0 DISPROVED with T1 truncation
-    # so DISPROVED stays >= 40% of the final pool, then match PROVED up to <= 60%.
+    # Build base normal prompts:
+    # 1) ALL frontier (1-2/K) DISPROVED + hard0 DISPROVED with T1 truncations + any unprescreened clean DISPROVED
+    # 2) Avoid flooding RLVR with 3/3 saturated easy DISPROVED that Goedel (0, 0.75] would reject!
     selected_dis: list[dict] = list(frontier_dis)
     seen_dis = {r["problem_id"] for r in selected_dis}
-    # Add hard0 DISPROVED that had T1 truncations first (solvable once truncation recovery improves!)
     hard0_dis_trunc = [r for r in hard0_dis if r["problem_id"] in recovery_msgs_by_pid and r["problem_id"] not in seen_dis]
     selected_dis.extend(hard0_dis_trunc)
     seen_dis.update(r["problem_id"] for r in hard0_dis_trunc)
-    # If we still need more DISPROVED to reach >= 40% of min_total (60 DIS), include remaining hard0 DIS then easy1 DIS
-    min_dis_needed = int((1.0 - args.max_proved_fraction) * args.min_total)
+    unprescreened_dis = [
+        dict(r) for pid, r in cands.items()
+        if r["ground_truth"] == "DISPROVED" and pid not in outcomes and pid not in seen_dis
+    ]
+    rng.shuffle(unprescreened_dis)
+    selected_dis.extend(unprescreened_dis)
+    seen_dis.update(r["problem_id"] for r in unprescreened_dis)
+    # Top up with remaining hard0 DISPROVED, and only the slowest/multi-turn easy1 DISPROVED (not trivial 1-turn ones!)
+    # Count DISPROVED recovery starts toward our DISPROVED target so we don't over-include easy1 DISPROVED!
+    rec_dis_avail = sum(1 for pid in recovery_msgs_by_pid if cands[pid]["ground_truth"] == "DISPROVED")
+    min_dis_normal_needed = max(0, int((1.0 - args.max_proved_fraction) * args.min_total) - rec_dis_avail)
+    easy1_dis.sort(
+        key=lambda r: (
+            sum(turns_by_pid[r["problem_id"]]) / max(1, len(turns_by_pid[r["problem_id"]])),
+            sum(toks_by_pid[r["problem_id"]]) / max(1, len(toks_by_pid[r["problem_id"]])),
+        ),
+        reverse=True,
+    )
     for bucket in (hard0_dis, easy1_dis):
         for r in bucket:
-            if len(selected_dis) >= max(min_dis_needed, len(frontier_pro)):
+            if len(selected_dis) >= min_dis_normal_needed:
                 break
             if r["problem_id"] not in seen_dis:
                 selected_dis.append(r)

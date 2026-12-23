@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798023326.021845,
+  "updated_at": 1798023631.1277754,
   "versions": [
     {
       "id": "v9",
@@ -10,22 +10,22 @@
       "elapsed_s": 6474.2,
       "total_steps": 16,
       "done_steps": 6,
-      "live_phase": "Step 7/40: generating rollouts (99 done, 4/8 groups)",
+      "live_phase": "Step 7/40: generating rollouts (139 done, 6/8 groups)",
       "producer": {
         "published_version": 6,
-        "in_flight_samples": 20,
-        "rows_submitted": 104,
-        "rows_completed": 101,
-        "rows_rejected": 48,
+        "in_flight_samples": 6,
+        "rows_submitted": 107,
+        "rows_completed": 105,
+        "rows_rejected": 51,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2628345,
         "raw_samples": 712,
-        "verified_wins": 182,
-        "proved_wins": 102,
-        "disproved_wins": 80,
+        "verified_wins": 193,
+        "proved_wins": 106,
+        "disproved_wins": 87,
         "avg_step_s": 1037.2
       },
       "rl_steps": [
@@ -183,11 +183,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 80
+          "count": 87
         },
         {
           "domain": "Topology",
-          "count": 31
+          "count": 32
         },
         {
           "domain": "Measure Theory",
@@ -206,12 +206,12 @@
           "count": 12
         },
         {
-          "domain": "Real Analysis",
-          "count": 4
+          "domain": "Convex Analysis",
+          "count": 6
         },
         {
-          "domain": "Convex Analysis",
-          "count": 3
+          "domain": "Real Analysis",
+          "count": 4
         }
       ],
       "recent_wins": [
@@ -223,7 +223,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s : Set \u211d, Dense s \u2192 IsOpen s"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, ContDiff \u211d \u22a4 f \u2192 \u2203 M : \u211d, \u2200 x : \u211d, |deriv f x| \u2264 M"
         },
         {
           "outcome": "PROVED",
@@ -233,12 +233,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 x y : \u211d, 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt ((x ^ 2 + y ^ 2) / 2) \u2264 (x + y) / 2"
+          "statement": "\u2200 s : Set \u211d, Dense s \u2192 IsOpen s"
         },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "\u2200 x : \u211d, |Real.sin x| \u2264 |x|"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 x y : \u211d, 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt ((x ^ 2 + y ^ 2) / 2) \u2264 (x + y) / 2"
         },
         {
           "outcome": "DISPROVED",
@@ -254,11 +259,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, Differentiable \u211d f \u2192 (\u2200 x, 0 < deriv f x) \u2192 \u2200 M : \u211d, \u2203 x, M < f x"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, deriv (deriv f) 0 = 0 \u2192 \u2203 a b : \u211d, \u2200 x, f x = a * x + b"
         }
       ],
       "eval": null

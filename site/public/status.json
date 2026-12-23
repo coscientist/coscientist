@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798068800.4014874,
+  "updated_at": 1798069104.3755162,
   "versions": [
     {
       "id": "v10",
@@ -10,21 +10,21 @@
       "elapsed_s": 8795.1,
       "total_steps": 32,
       "done_steps": 4,
-      "live_phase": "Step 5/73: generating rollouts (176 done, 7/8 groups)",
+      "live_phase": "Step 5/73: generating rollouts (187 done, 7/8 groups)",
       "producer": {
         "published_version": 4,
-        "in_flight_samples": 8,
-        "rows_submitted": 91,
-        "rows_completed": 90,
-        "rows_rejected": 51,
+        "in_flight_samples": 6,
+        "rows_submitted": 92,
+        "rows_completed": 91,
+        "rows_rejected": 52,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2063520,
         "raw_samples": 544,
-        "verified_wins": 193,
-        "proved_wins": 95,
+        "verified_wins": 199,
+        "proved_wins": 101,
         "disproved_wins": 98,
         "avg_step_s": 2123.1
       },
@@ -136,12 +136,12 @@
           "count": 98
         },
         {
-          "domain": "Calculus",
-          "count": 28
+          "domain": "Measure Theory",
+          "count": 30
         },
         {
-          "domain": "Measure Theory",
-          "count": 27
+          "domain": "Calculus",
+          "count": 28
         },
         {
           "domain": "Topology",
@@ -157,6 +157,10 @@
         },
         {
           "domain": "Limits",
+          "count": 3
+        },
+        {
+          "domain": "Convex Analysis",
           "count": 3
         },
         {

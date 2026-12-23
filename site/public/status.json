@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798059596.8876379,
+  "updated_at": 1798059901.0422678,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 369.8,
       "total_steps": 32,
       "done_steps": 0,
-      "live_phase": "Step 1/73: generating rollouts (82 done, 1/8 groups) Evaluating the original model (35)",
+      "live_phase": "Step 1/73: generating rollouts (120 done, 2/8 groups) Evaluating the original model (48)",
       "producer": {
         "published_version": 0,
         "in_flight_samples": 14,
-        "rows_submitted": 12,
-        "rows_completed": 10,
-        "rows_rejected": 9,
+        "rows_submitted": 17,
+        "rows_completed": 14,
+        "rows_rejected": 12,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 25,
-        "proved_wins": 19,
-        "disproved_wins": 6,
+        "verified_wins": 36,
+        "proved_wins": 25,
+        "disproved_wins": 11,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
@@ -36,6 +36,10 @@
         },
         {
           "domain": "Counterexample",
+          "count": 11
+        },
+        {
+          "domain": "Measure Theory",
           "count": 6
         },
         {
@@ -43,7 +47,7 @@
           "count": 3
         },
         {
-          "domain": "Measure Theory",
+          "domain": "Limits",
           "count": 3
         },
         {
@@ -56,6 +60,11 @@
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 f : \u211d \u2192 \u211d, (\u2200 x : \u211d, \u2203 d > 0, HasDerivAt f d x) \u2192 \u2200 M : \u211d, \u2203 x : \u211d, M < f x"
         },
         {
           "outcome": "DISPROVED",

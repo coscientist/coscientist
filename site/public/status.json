@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798060510.9691894,
+  "updated_at": 1798060816.2382536,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 369.8,
+      "elapsed_s": 2098.7,
       "total_steps": 32,
       "done_steps": 0,
-      "live_phase": "Step 1/73: generating rollouts (168 done, 7/8 groups) Evaluating the original model (91)",
+      "live_phase": "Step 1/73: training Evaluating the original model (134)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 8,
-        "rows_submitted": 22,
-        "rows_completed": 21,
-        "rows_rejected": 14,
+        "in_flight_samples": 0,
+        "rows_submitted": 23,
+        "rows_completed": 23,
+        "rows_rejected": 15,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 51,
-        "proved_wins": 33,
+        "verified_wins": 54,
+        "proved_wins": 36,
         "disproved_wins": 18,
         "avg_step_s": 0.0
       },
@@ -52,6 +52,10 @@
         },
         {
           "domain": "Limits",
+          "count": 3
+        },
+        {
+          "domain": "Normed Spaces",
           "count": 3
         }
       ],

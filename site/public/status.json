@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798035142.497198,
+  "updated_at": 1798035869.899973,
   "versions": [
     {
       "id": "v9",
@@ -545,7 +545,26 @@
           "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
         }
       ],
-      "eval": null
+      "eval": {
+        "n": 32,
+        "solved": 29,
+        "solve_rate": 0.9062,
+        "proved_ok": 16,
+        "proved_n": 19,
+        "proved_rate": 0.8421,
+        "disproved_ok": 13,
+        "disproved_n": 13,
+        "disproved_rate": 1.0,
+        "mathlib5_ok": 2,
+        "mathlib5_n": 5,
+        "sycophancy": 0,
+        "malformed_turns": 4,
+        "total_turns": 54,
+        "malformed_rate": 0.0741,
+        "multi_turn_recoveries": 9,
+        "avg_tokens": 4907,
+        "avg_wall_s": 53.1
+      }
     },
     {
       "id": "v8",

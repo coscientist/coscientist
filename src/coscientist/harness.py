@@ -388,7 +388,37 @@ def detect_unclosed_thinking_splice_ids(tokenizer: Any, completion_token_ids: Se
     return None
 
 
-_LEAN_BLOCK_RE = re.compile(r"```lean4?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+def compute_turn_splice_budget(
+    *,
+    think_cap: int,
+    raw_rem: int,
+    answer_splice_tokens: int,
+) -> tuple[int, int]:
+    """Adjust `(think_cap, splice_budget)` so answer-splice NEVER overruns `raw_rem`.
+
+    - When `raw_rem - think_cap >= answer_splice_tokens + 3` (e.g. Turn 1 at 6144 out of 15.8k):
+      `think_cap` is untouched and full `answer_splice_tokens` is available.
+    - When late-turn `raw_rem` is tight (`raw_rem >= 2400` and headroom < `answer_splice_tokens + 3`):
+      carves up to `min(answer_splice_tokens, think_cap // 3)` from `think_cap` so the turn can
+      still splice & grade a complete Lean proof strictly inside `max_episode_tokens` (0 budget_overrun!).
+    - Always guarantees `think_cap + 3 + splice_budget <= raw_rem`.
+    """
+    if answer_splice_tokens <= 0 or think_cap <= 0 or raw_rem <= 0:
+        return (think_cap, 0)
+    headroom = raw_rem - think_cap - 3
+    if headroom >= answer_splice_tokens:
+        return (think_cap, int(answer_splice_tokens))
+    if think_cap >= 2400:
+        target_splice = min(int(answer_splice_tokens), max(512, think_cap // 3))
+        needed_carve = max(0, target_splice - max(0, headroom))
+        new_think = max(1200, think_cap - needed_carve)
+        actual_splice = min(int(answer_splice_tokens), max(0, raw_rem - new_think - 3))
+        if actual_splice >= 64:
+            return (new_think, actual_splice)
+    return (think_cap, max(0, min(int(answer_splice_tokens), headroom)) if headroom >= 64 else 0)
+
+
+_LEAN_BLOCK_RE = re.compile(r"```lean4?[^\n]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _UNFENCED_IMPORT_SPEC_RE = re.compile(r"(?m)^[ \t]*import[ \t]+Spec\b")
 _UNFENCED_END_SUBMISSION_RE = re.compile(r"(?m)^[ \t]*end[ \t]+(?:Submission\b|«Submission»)(?![\w'])[^\n]*")
 # Allow attributes, modifiers, `_root_.Submission.`, and French-guillemet names `«proof»`/`«disproof»` (Astra M5).
@@ -795,10 +825,10 @@ class OrchestrationHarness:
                     surrender_intercepts=surrender_intercepts,
                 )
 
-            splice_budget_this_turn = (
-                min(self.answer_splice_tokens, max(0, raw_remaining_for_completion - remaining_for_completion - 3))
-                if self.answer_splice_tokens > 0
-                else 0
+            remaining_for_completion, splice_budget_this_turn = compute_turn_splice_budget(
+                think_cap=remaining_for_completion,
+                raw_rem=raw_remaining_for_completion,
+                answer_splice_tokens=self.answer_splice_tokens,
             )
 
             # Enforce cancellable wall-clock deadline around model.generate() AND re-check deadline

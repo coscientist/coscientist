@@ -56,6 +56,7 @@ from coscientist.harness import (
     build_no_code_fallback_message,
     build_truncation_recovery_message,
     compute_turn_completion_cap,
+    compute_turn_splice_budget,
     detect_unclosed_thinking_splice_ids,
     extract_lean_submission,
     extract_truncation_draft_context,
@@ -738,6 +739,11 @@ def make_multiturn_tito_rollout_fn(
             )
             if raw_rem < 128 or cap < 128:
                 break
+            cap, splice_budget = compute_turn_splice_budget(
+                think_cap=cap,
+                raw_rem=raw_rem,
+                answer_splice_tokens=answer_splice_tokens,
+            )
 
             sk: dict[str, Any] = dict(setup.sample_kwargs or {})
             sk["n"] = 1
@@ -797,11 +803,6 @@ def make_multiturn_tito_rollout_fn(
                 t_rec[key] = getattr(c, key, None)
 
             spliced_this_turn = False
-            splice_budget = (
-                min(answer_splice_tokens, max(0, raw_rem - cap - 3))
-                if answer_splice_tokens > 0
-                else 0
-            )
             if (not parse_ok) and splice_budget >= 64:
                 splice_ids = detect_unclosed_thinking_splice_ids(setup.tokenizer, out_tokens)
                 if splice_ids and (prompt_len + len(out_tokens) + len(splice_ids) + splice_budget) <= max_seq_len:

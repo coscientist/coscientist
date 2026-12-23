@@ -17,7 +17,9 @@ from coscientist.harness import (
     build_lean_rejection_feedback,
     build_truncation_recovery_message,
     compute_turn_completion_cap,
+    compute_turn_splice_budget,
     detect_unclosed_thinking_splice_ids,
+    extract_lean_submission,
     extract_truncation_draft_context,
 )
 
@@ -281,3 +283,24 @@ def test_balance_loss_segments_caps_losing_episodes_to_two_segments() -> None:
     )
     assert len(win_segs) == 3  # dropped only the truncated segment (tok=20)
     assert all(s.tokens[-2:] != [20, 21] for s in win_segs)
+
+
+def test_compute_turn_splice_budget_never_overruns_and_handles_lean_label() -> None:
+    # Turn 1: plenty of headroom -> untouched 6144 think + full 2048 splice
+    t1, s1 = compute_turn_splice_budget(think_cap=6144, raw_rem=15800, answer_splice_tokens=2048)
+    assert t1 == 6144 and s1 == 2048
+    assert t1 + 3 + s1 <= 15800
+
+    # Late turn with tight budget (3600 remaining): carves splice cleanly inside 3600 (ZERO budget_overrun!)
+    t_late, s_late = compute_turn_splice_budget(think_cap=3600, raw_rem=3600, answer_splice_tokens=2048)
+    assert t_late >= 1200 and s_late >= 512
+    assert t_late + 3 + s_late <= 3600
+
+    # Very tight budget (900 remaining): disables splice rather than starving thinking or overrunning
+    t_tiny, s_tiny = compute_turn_splice_budget(think_cap=900, raw_rem=900, answer_splice_tokens=2048)
+    assert t_tiny == 900 and s_tiny == 0
+
+    # Fence with extra info tag (` ```lean submission `) extracts cleanly
+    ext = extract_lean_submission("```lean submission\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by trivial\nend Submission\n```")
+    assert ext.status == "ok" and ext.claim_mode == ClaimMode.PROOF
+

@@ -332,7 +332,7 @@ class GuardedFreeSessionSolver:
         remaining_tokens: int,
         deadline_s: float | None = None,
         force_low_effort: bool = False,
-        answer_splice_budget: int = 0,
+        answer_splice_budget: int | None = None,
     ) -> ModelTurnOutput:
         with self._lock:
             if self._closed:
@@ -478,7 +478,7 @@ class GuardedFreeSessionSolver:
 
             eff_splice_budget = (
                 int(answer_splice_budget)
-                if int(answer_splice_budget) > 0
+                if answer_splice_budget is not None
                 else self.answer_splice_tokens
             )
             if (

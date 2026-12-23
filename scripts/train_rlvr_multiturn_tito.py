@@ -33,6 +33,7 @@ import functools
 import json
 import os
 import random
+import re
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -45,10 +46,17 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from coscientist.fireworks_guard import INKLING_BASE_MODEL, INKLING_RENDERER, INKLING_TOKENIZER_MODEL
 from coscientist.grader import ClaimMode, GradeOutcome, ProblemSpec, TrustedGrader
 from coscientist.harness import (
+    ExternalProofMemory,
     ExtractionStatus,
     SYSTEM_PROMPT_PERSISTENT,
     _clean_lean_stderr,
     _suggest_lemmas_for_unknowns,
+    build_initial_prompt_messages,
+    build_lean_rejection_feedback,
+    build_no_code_fallback_message,
+    build_truncation_recovery_message,
+    compute_turn_completion_cap,
+    detect_unclosed_thinking_splice_ids,
     extract_lean_submission,
     extract_truncation_draft_context,
     opaque_problem_id,
@@ -73,6 +81,9 @@ class MaxAcceptedStepsReached(Exception):
         self.target_steps = target_steps
 
 
+_REC_BUDGET_RE = re.compile(r"remaining episode budget:\s*(\d+)\s*tokens,\s*turns left:\s*(\d+)", re.IGNORECASE)
+
+
 def build_tito_prompt_row(
     item: dict[str, Any],
     *,
@@ -83,42 +94,40 @@ def build_tito_prompt_row(
     budget_aware: bool = True,
 ) -> dict[str, Any]:
     prelude = (item.get("prelude_code") or "").strip()
-    prelude_note = (
-        f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{prelude}\n```\n"
-        if prelude
-        else ""
+    messages = build_initial_prompt_messages(
+        problem_id=item["problem_id"],
+        imports=item["imports"],
+        prelude_code=prelude,
+        target_statement=item["target_statement"],
+        system_prompt=SYSTEM_PROMPT_PERSISTENT,
+        memory=None,
+        preserve_code_on_branch_reset=True,
+        budget_aware_prompts=budget_aware,
+        max_turns=max_turns,
+        max_tokens=max_episode_tokens,
+        per_turn_completion_cap=turn_cap,
+        turn1_completion_cap=turn1_cap,
     )
-    budget_note = ""
-    if budget_aware:
-        cap_desc = (
-            f"Turn-1 cap: {turn1_cap} tokens, later turns cap: {turn_cap} tokens"
-            if turn1_cap != turn_cap
-            else f"per-turn cap: {turn_cap} tokens"
-        )
-        budget_note = (
-            "\n\nCompute & compiler-feedback contract:\n"
-            f"- You have up to {max_turns} turns ({cap_desc}, total episode budget: {max_episode_tokens} tokens).\n"
-            "- Every valid Lean submission is immediately compiled by Lean 4.36.0, and exact compiler errors plus "
-            "matching Mathlib declarations are returned to you on the next turn.\n"
-            "- Make sure to close thinking and emit a complete ```lean submission before hitting the per-turn token cap."
-        )
-    user_body = (
-        f"Problem ID: {opaque_problem_id(item['problem_id'])}\n"
-        f"Allowed trusted imports (already imported by `Spec`): {', '.join(item['imports'])}\n"
-        f"{prelude_note}\n"
-        f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{item['target_statement']}\n```\n\n"
-        "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
-        "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"
-        "- `namespace Submission ... theorem disproof : Spec.NegatedTargetStatement := ... end Submission`."
-        f"{budget_note}"
-    )
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT_PERSISTENT},
-        {"role": "user", "content": user_body},
-    ]
     prefilled_recovery = item.get("prefilled_truncation_recovery_msg")
+    initial_tokens_used = int(item.get("initial_tokens_used", 0) or 0)
+    initial_turns_used = int(item.get("initial_turns_used", 0) or 0)
     if isinstance(prefilled_recovery, str) and prefilled_recovery.strip():
-        messages.append({"role": "user", "content": prefilled_recovery.strip()})
+        rec_clean = prefilled_recovery.strip()
+        messages.append({"role": "user", "content": rec_clean})
+        if initial_tokens_used <= 0 or initial_turns_used <= 0:
+            m_rec = _REC_BUDGET_RE.search(rec_clean)
+            if m_rec:
+                rem_tok = int(m_rec.group(1))
+                rem_turns = int(m_rec.group(2))
+                if initial_tokens_used <= 0:
+                    initial_tokens_used = max(0, max_episode_tokens - rem_tok)
+                if initial_turns_used <= 0:
+                    initial_turns_used = max(1, max_turns - rem_turns)
+            else:
+                if initial_tokens_used <= 0:
+                    initial_tokens_used = min(max_episode_tokens // 2, turn1_cap + 500)
+                if initial_turns_used <= 0:
+                    initial_turns_used = 1
     return {
         "problem_id": item["problem_id"],
         "imports": list(item["imports"]),
@@ -127,6 +136,8 @@ def build_tito_prompt_row(
         "ground_truth": str(item["ground_truth"]).strip().upper(),
         "theorem_family": item.get("theorem_family", item["problem_id"]),
         "is_recovery_start": bool(prefilled_recovery),
+        "initial_tokens_used": initial_tokens_used,
+        "initial_turns_used": initial_turns_used,
         "messages": messages,
     }
 
@@ -187,6 +198,7 @@ def grade_turn_and_build_feedback(
             "drop_rollout": False,
             "stop_episode": False,
             "length_truncated": False,
+            "no_code_submission": True,
             "extraction_status": str(extraction.status),
             "claim_mode": str(extraction.claim_mode) if extraction.claim_mode else None,
             "grade_outcome": None,
@@ -194,12 +206,7 @@ def grade_turn_and_build_feedback(
             "compiler_stderr": "",
             "suggestions": "",
             "submitted_code": None,
-            "feedback": (
-                f"No valid Lean 4 submission extracted ({reason}).\n"
-                "Submit a single complete ```lean code block starting with `import Spec` defining either "
-                "`theorem Submission.proof : Spec.TargetStatement` or "
-                "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
-            ),
+            "feedback": build_no_code_fallback_message(reason),
         }
 
     spec = ProblemSpec(
@@ -286,17 +293,12 @@ def grade_turn_and_build_feedback(
     if enable_lemma_hints and cleaned_stderr and ("Unknown identifier" in cleaned_stderr or "Unknown constant" in cleaned_stderr):
         suggestions = _suggest_lemmas_for_unknowns(spec.imports, cleaned_stderr, timeout_s=20.0)
 
-    feedback = (
-        f"Trusted Lean 4 Grader rejected attempt ({res.outcome}):\n{obstruction}\n\n"
-        "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
+    feedback = build_lean_rejection_feedback(
+        outcome=str(res.outcome),
+        obstruction=obstruction,
+        repeated_submission=repeated,
+        suggestions=suggestions,
     )
-    if repeated:
-        feedback += (
-            "\n\n[REPEAT_DETECTED] Your submission repeated a previous failing Lean proof verbatim. "
-            "Change lemma names, tactic path, or test a counterexample."
-        )
-    if suggestions:
-        feedback += f"\n\nAvailable declarations in the allowed imports:\n{suggestions}"
 
     return {
         "verified": False,
@@ -421,18 +423,29 @@ def finalize_episode_segments(
     *,
     final_reward: float,
     drop_truncated_segments_on_win: bool = True,
+    balance_loss_segments: bool = True,
 ) -> list[Any]:
     """Assemble final `RolloutSample` list for a multi-segment episode.
 
-    Anti-truncation-reinforcement guard: when `final_reward >= 0.99` (a recovery win!), drop earlier
-    truncated segments if at least one non-truncated recovery segment exists so positive GRPO
-    advantage reinforces concise recovery rather than 4k-6k tokens of truncated thinking.
+    - Anti-truncation-reinforcement guard: when `final_reward >= 0.99` (a recovery/splice win!), drop earlier
+      truncated thinking segments if at least one non-truncated segment exists so positive GRPO advantage
+      reinforces concise solutions/recoveries rather than 6k tokens of truncated thinking.
+    - Token-mass balance guard (`balance_loss_segments=True`, Opus 5.6 v9->v10 audit): on losing multi-turn
+      episodes with >2 segments, keep ONLY the first truncated segment (or first segment) and the final segment
+      so negative token mass stays balanced near ~1.0-1.2x positive token mass instead of 1.64x.
     """
-    chosen = list(segment_entries)
+    chosen = [e for e in segment_entries if e.get("turn_records")]
     if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
         non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
         if non_trunc:
             chosen = non_trunc
+    elif balance_loss_segments and final_reward < 0.99 and len(chosen) > 2:
+        first_trunc_idx = next((i for i, e in enumerate(chosen) if e.get("was_truncated", False)), 0)
+        last_idx = len(chosen) - 1
+        if first_trunc_idx == last_idx:
+            chosen = [chosen[0], chosen[last_idx]]
+        else:
+            chosen = [chosen[first_trunc_idx], chosen[last_idx]]
     return [
         assemble_multiturn_rollout_sample(
             initial_prompt_ids=e["initial_prompt_ids"],
@@ -440,7 +453,6 @@ def finalize_episode_segments(
             reward=final_reward,
         )
         for e in chosen
-        if e.get("turn_records")
     ]
 
 
@@ -622,12 +634,16 @@ def make_multiturn_tito_rollout_fn(
     max_episode_tokens: int = 16384,
     max_turn_tokens: int = 6144,
     turn1_completion_cap: int = 6144,
-    reserve_final_turn_tokens: int = 2500,
+    reserve_final_turn_tokens: int = 3500,
     branch_reset_every_n_turns: int = 3,
     max_lean_concurrency: int = 12,
     reasoning_effort: float = 0.6,
     truncation_recovery_effort: float = 0.25,
+    per_turn_segments: bool = True,
+    sticky_low_effort_after_truncation: bool = True,
+    answer_splice_tokens: int = 0,
     drop_truncated_segments_on_win: bool = True,
+    balance_loss_segments: bool = True,
     score_candidate_timeout_zero: bool = True,
     wins_jsonl: Path | None = None,
     recoveries_jsonl: Path | None = None,
@@ -655,33 +671,21 @@ def make_multiturn_tito_rollout_fn(
     stop = main_renderer.get_stop_sequences()
     stop_strings = [setup.tokenizer.decode([s], skip_special_tokens=False) for s in stop]
 
-    def _build_handoff_messages(
-        base_msgs: list[dict[str, str]],
-        *,
-        last_code: str | None,
-        last_obstruction: str | None,
-        last_suggestions: str | None,
-        extra_user_msg: str | None = None,
-    ) -> list[dict[str, str]]:
-        msgs = [dict(m) for m in base_msgs[:2]]
-        sections: list[str] = []
-        if last_code:
-            snip = last_code.strip()
-            if len(snip) > 2500:
-                snip = snip[:2500] + "\n-- ...[truncated]"
-            sections.append(
-                "Last submitted Lean 4 attempt (fix/adapt directly rather than restarting from scratch):\n"
-                f"```lean\n{snip}\n```"
-            )
-        if last_obstruction:
-            sections.append(f"Exact Lean 4 compiler error on that attempt:\n{last_obstruction.strip()[:1500]}")
-        if last_suggestions:
-            sections.append(f"Available declarations in the allowed imports:\n{last_suggestions.strip()[:1000]}")
-        if sections:
-            msgs[1]["content"] = msgs[1]["content"] + "\n\n### Clean Branch Reset Handoff\n" + "\n\n".join(sections)
-        if extra_user_msg:
-            msgs.append({"role": "user", "content": extra_user_msg})
-        return msgs
+    def _build_fresh_messages(row_item: dict[str, Any], mem: ExternalProofMemory | None) -> list[dict[str, str]]:
+        return build_initial_prompt_messages(
+            problem_id=row_item["problem_id"],
+            imports=row_item["imports"],
+            prelude_code=row_item.get("prelude_code", ""),
+            target_statement=row_item["target_statement"],
+            system_prompt=SYSTEM_PROMPT_PERSISTENT,
+            memory=mem,
+            preserve_code_on_branch_reset=True,
+            budget_aware_prompts=True,
+            max_turns=max_turns,
+            max_tokens=max_episode_tokens,
+            per_turn_completion_cap=max_turn_tokens,
+            turn1_completion_cap=turn1_completion_cap,
+        )
 
     async def rollout_fn(
         row: dict[str, Any],
@@ -693,8 +697,11 @@ def make_multiturn_tito_rollout_fn(
         evaluation: bool = False,
     ) -> RolloutRun | None:
         initial_msgs = prepare_sampling_messages(row.get("messages", []))
-        base_msgs = initial_msgs[:2]
         is_recovery_start = bool(row.get("is_recovery_start"))
+        initial_tokens_used = int(row.get("initial_tokens_used", 0) or 0) if is_recovery_start else 0
+        initial_turns_used = int(row.get("initial_turns_used", 0) or 0) if is_recovery_start else 0
+
+        sticky_low_effort = bool(is_recovery_start and sticky_low_effort_after_truncation)
         active_renderer = recovery_renderer if is_recovery_start else main_renderer
 
         cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(initial_msgs))
@@ -704,33 +711,33 @@ def make_multiturn_tito_rollout_fn(
 
         seen_codes: set[str] = set()
         turn_logs: list[dict[str, Any]] = []
-        chat_history: list[dict[str, Any]] = list(initial_msgs)
+        chat_history: list[dict[str, Any]] = [dict(m) for m in initial_msgs]
+        memory = ExternalProofMemory()
 
         final_reward = 0.0
-        episode_tokens_used = 0
+        episode_tokens_used = initial_tokens_used
         episode_comp_tokens = 0
         had_truncation = is_recovery_start
-        last_code: str | None = None
-        last_obstruction: str | None = None
-        last_suggestions: str | None = None
+        spliced_turns = 0
         turns_executed = 0
 
-        for turn_idx in range(1, max_turns + 1):
+        start_turn = max(1, initial_turns_used + 1)
+        for turn_idx in range(start_turn, max_turns + 1):
             prompt_len_this_turn = len(running_prompt_ids)
-            rem_seq = max_seq_len - prompt_len_this_turn - 16
-            rem_ep = max_episode_tokens - episode_tokens_used - prompt_len_this_turn
-            raw_rem = min(rem_seq, rem_ep)
-            if raw_rem < 128:
+            cap, raw_rem = compute_turn_completion_cap(
+                max_episode_tokens=max_episode_tokens,
+                tokens_used=episode_tokens_used,
+                prompt_tokens=prompt_len_this_turn,
+                turn_index=turn_idx,
+                max_turns=max_turns,
+                per_turn_completion_cap=max_turn_tokens,
+                turn1_completion_cap=turn1_completion_cap,
+                reserve_final_turn_tokens=reserve_final_turn_tokens,
+                is_recovery_start=is_recovery_start,
+                max_seq_len=max_seq_len,
+            )
+            if raw_rem < 128 or cap < 128:
                 break
-
-            cap = min(raw_rem, max_turn_tokens)
-            if turn_idx == 1 and not is_recovery_start and turn1_completion_cap > 0:
-                cap = min(cap, turn1_completion_cap)
-            turns_left_after = max_turns - turn_idx
-            if reserve_final_turn_tokens > 0 and turns_left_after > 0:
-                if raw_rem - reserve_final_turn_tokens >= 2500:
-                    cap = min(cap, raw_rem - reserve_final_turn_tokens)
-            cap = max(128, int(cap))
 
             sk: dict[str, Any] = dict(setup.sample_kwargs or {})
             sk["n"] = 1
@@ -772,6 +779,98 @@ def make_multiturn_tito_rollout_fn(
             parsed_msg, termination = _parse_completion(active_renderer, chat_history, out_tokens)
             parse_ok = _is_parse_success(termination)
             text = get_text_content(parsed_msg)
+            fin_reason = str(getattr(c, "finish_reason", "stop") or "stop")
+            if not parse_ok:
+                fin_reason = "length"
+
+            gap_tokens_for_this_turn = cur_turn_records[-1].pop("_next_gap", []) if cur_turn_records else []
+            t_rec: dict[str, Any] = {
+                "gap_tokens": gap_tokens_for_this_turn,
+                "completion_tokens": out_tokens,
+                "completion_logprobs": out_logprobs,
+                "raw_logprobs": raw_logprobs,
+                "routing_matrices": getattr(c, "routing_matrices", None),
+                "finish_reason": fin_reason,
+                "text": text,
+            }
+            for key in _CAPTURE_FIELDS:
+                t_rec[key] = getattr(c, key, None)
+
+            spliced_this_turn = False
+            splice_budget = (
+                min(answer_splice_tokens, max(0, raw_rem - cap - 3))
+                if answer_splice_tokens > 0
+                else 0
+            )
+            if (not parse_ok) and splice_budget >= 64:
+                splice_ids = detect_unclosed_thinking_splice_ids(setup.tokenizer, out_tokens)
+                if splice_ids and (prompt_len + len(out_tokens) + len(splice_ids) + splice_budget) <= max_seq_len:
+                    # Close truncated thinking segment cleanly, then sample answer continuation as a separate clean segment!
+                    cur_turn_records.append(t_rec)
+                    segment_entries.append(
+                        {
+                            "initial_prompt_ids": cur_seg_init_ids,
+                            "turn_records": cur_turn_records,
+                            "was_truncated": True,
+                        }
+                    )
+                    cur_turn_records = []
+                    cont_prompt_ids = list(running_prompt_ids) + list(out_tokens) + list(splice_ids)
+                    sk_ans = dict(sk)
+                    sk_ans["max_tokens"] = int(splice_budget)
+                    ans_completions = await sampler.sample_with_prompt_tokens(cont_prompt_ids, **sk_ans)
+                    if ans_completions:
+                        ac = ans_completions[0]
+                        a_plen = int(ac.prompt_len)
+                        ans_tokens = list(ac.full_tokens[a_plen:])
+                        ans_lps = (
+                            _completion_logprobs_from_sampled_completion(
+                                ac,
+                                prompt_len=a_plen,
+                                completion_len=len(ans_tokens),
+                                attr="sampling_logprobs",
+                                source="sampling_logprobs",
+                                required=True,
+                            )
+                            if ans_tokens
+                            else None
+                        )
+                        if ans_tokens and ans_lps is not None:
+                            ans_raw_lps = _completion_logprobs_from_sampled_completion(
+                                ac,
+                                prompt_len=a_plen,
+                                completion_len=len(ans_tokens),
+                                attr="inference_logprobs",
+                                source="raw inference logprobs",
+                                required=False,
+                            )
+                            episode_tokens_used += len(splice_ids) + len(ans_tokens)
+                            episode_comp_tokens += len(splice_ids) + len(ans_tokens)
+                            combined_tokens = list(out_tokens) + list(splice_ids) + ans_tokens
+                            parsed_msg, termination = _parse_completion(active_renderer, chat_history, combined_tokens)
+                            parse_ok = _is_parse_success(termination)
+                            text = get_text_content(parsed_msg)
+                            fin_reason = str(getattr(ac, "finish_reason", "stop") or "stop")
+                            if not parse_ok:
+                                fin_reason = "length"
+                            cur_seg_init_ids = cont_prompt_ids
+                            t_rec = {
+                                "gap_tokens": [],
+                                "completion_tokens": ans_tokens,
+                                "completion_logprobs": ans_lps,
+                                "raw_logprobs": ans_raw_lps,
+                                "routing_matrices": getattr(ac, "routing_matrices", None),
+                                "finish_reason": fin_reason,
+                                "text": text,
+                            }
+                            for key in _CAPTURE_FIELDS:
+                                t_rec[key] = getattr(ac, key, None)
+                            out_tokens = combined_tokens
+                            spliced_this_turn = True
+                            spliced_turns += 1
+                            had_truncation = True
+                            if sticky_low_effort_after_truncation:
+                                sticky_low_effort = True
 
             async with sem:
                 grade_info = await asyncio.to_thread(
@@ -785,21 +884,6 @@ def make_multiturn_tito_rollout_fn(
                     score_candidate_timeout_zero=score_candidate_timeout_zero,
                 )
 
-            gap_tokens_for_this_turn = cur_turn_records[-1].pop("_next_gap", []) if cur_turn_records else []
-            fin_reason = str(getattr(c, "finish_reason", "stop") or "stop")
-            if not parse_ok:
-                fin_reason = "length"
-            t_rec: dict[str, Any] = {
-                "gap_tokens": gap_tokens_for_this_turn,
-                "completion_tokens": out_tokens,
-                "completion_logprobs": out_logprobs,
-                "raw_logprobs": raw_logprobs,
-                "routing_matrices": getattr(c, "routing_matrices", None),
-                "finish_reason": fin_reason,
-                "text": text,
-            }
-            for key in _CAPTURE_FIELDS:
-                t_rec[key] = getattr(c, key, None)
             cur_turn_records.append(t_rec)
 
             turn_logs.append(
@@ -808,6 +892,7 @@ def make_multiturn_tito_rollout_fn(
                     "prompt_tokens": prompt_len,
                     "completion_tokens": len(out_tokens),
                     "parse_ok": parse_ok,
+                    "spliced_answer": spliced_this_turn,
                     "finish_reason": fin_reason,
                     "extraction_status": grade_info["extraction_status"],
                     "claim_mode": grade_info["claim_mode"],
@@ -819,11 +904,24 @@ def make_multiturn_tito_rollout_fn(
                 }
             )
             if grade_info.get("submitted_code"):
-                last_code = grade_info["submitted_code"]
-                last_obstruction = (grade_info.get("grade_error") or "") + (
+                obstruction_full = (grade_info.get("grade_error") or "") + (
                     f"\nLean stderr:\n{grade_info['compiler_stderr']}" if grade_info.get("compiler_stderr") else ""
                 )
-                last_suggestions = grade_info.get("suggestions") or None
+                memory.exact_obstructions.append(f"Turn {turn_idx} ({grade_info['claim_mode']}): {obstruction_full[:600]}")
+                memory.failed_approaches.append(f"Turn {turn_idx}: {grade_info['claim_mode']} attempt rejected ({grade_info['grade_outcome']}).")
+                memory.last_submitted_code = grade_info["submitted_code"]
+                memory.last_obstruction_full = obstruction_full
+                memory.last_suggestions = grade_info.get("suggestions") or None
+            elif not parse_ok:
+                memory.failed_approaches.append(
+                    f"Turn {turn_idx}: hit length limit ({len(out_tokens)} tokens) inside thinking before emitting Lean code."
+                )
+                memory.exact_obstructions.append(f"Turn {turn_idx}: {grade_info['grade_error']}")
+            elif grade_info.get("no_code_submission"):
+                memory.failed_approaches.append(
+                    f"Turn {turn_idx}: submission {grade_info['extraction_status']} ({grade_info['grade_error']})."
+                )
+                memory.exact_obstructions.append(f"Turn {turn_idx}: {grade_info['grade_error']}")
 
             if grade_info.get("drop_rollout"):
                 return None
@@ -845,50 +943,43 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
-                        "was_truncated": bool(not parse_ok),
+                        "was_truncated": bool((not parse_ok) and (not spliced_this_turn)),
                     }
                 )
                 cur_turn_records = []
                 break
 
             if not parse_ok:
-                # Close truncated segment and open a clean low-effort recovery segment!
+                # Close truncated segment and open a clean low-effort recovery segment (identical to harness.py)!
                 had_truncation = True
+                if sticky_low_effort_after_truncation:
+                    sticky_low_effort = True
                 segment_entries.append(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
-                        "was_truncated": True,
+                        "was_truncated": bool(not spliced_this_turn),
                     }
                 )
                 cur_turn_records = []
                 raw_decoded = setup.tokenizer.decode(out_tokens, skip_special_tokens=True)
                 draft_ctx = extract_truncation_draft_context(raw_decoded, max_chars=1400)
-                rem_ep_now = max(0, max_episode_tokens - episode_tokens_used)
-                rem_t_now = max(0, max_turns - turn_idx)
-                recovery_msg = (
-                    f"[LENGTH_TRUNCATED] Your previous turn ran out of length at {len(out_tokens)} tokens "
-                    f"inside thinking before emitting final Lean 4 code "
-                    f"(remaining episode budget: {rem_ep_now} tokens, turns left: {rem_t_now}).\n"
-                    "Do NOT re-derive from scratch or deliberate further on uncertain Mathlib lemma names — "
-                    "Lean 4.36.0 will immediately return exact compiler errors and matching declaration names.\n"
-                )
-                if draft_ctx:
-                    recovery_msg += f"\n{draft_ctx}\n\n"
-                recovery_msg += (
-                    "Immediately output ONLY a single concise, complete ```lean ... ``` code block starting with "
-                    "`import Spec` defining either `theorem Submission.proof : Spec.TargetStatement` or "
-                    "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
+                memory.last_truncation_draft = draft_ctx or None
+                recovery_msg = build_truncation_recovery_message(
+                    completion_tokens=len(out_tokens),
+                    remaining_budget=max(0, max_episode_tokens - episode_tokens_used),
+                    remaining_turns=max(0, max_turns - turn_idx),
+                    draft_ctx=draft_ctx,
                 )
                 turn_logs[-1]["feedback_message"] = recovery_msg
                 active_renderer = recovery_renderer
-                chat_history = [dict(m) for m in base_msgs] + [{"role": "user", "content": recovery_msg}]
+                chat_history = _build_fresh_messages(row, mem=None) + [{"role": "user", "content": recovery_msg}]
                 cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
                 running_prompt_ids = list(cur_seg_init_ids)
                 continue
 
-            if branch_reset_every_n_turns > 0 and (turn_idx % branch_reset_every_n_turns == 0):
-                # Clean branch reset preserving last Lean code & stderr in a fresh segment!
+            if grade_info.get("no_code_submission"):
+                # Match harness.py: reset messages with memory + no-code fallback message!
                 segment_entries.append(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
@@ -897,18 +988,49 @@ def make_multiturn_tito_rollout_fn(
                     }
                 )
                 cur_turn_records = []
-                active_renderer = main_renderer
-                chat_history = _build_handoff_messages(
-                    base_msgs,
-                    last_code=last_code,
-                    last_obstruction=last_obstruction,
-                    last_suggestions=last_suggestions,
-                )
+                active_renderer = recovery_renderer if sticky_low_effort else main_renderer
+                fallback_msg = grade_info["feedback"]
+                chat_history = _build_fresh_messages(row, mem=memory) + [{"role": "user", "content": fallback_msg}]
                 cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
                 running_prompt_ids = list(cur_seg_init_ids)
                 continue
 
-            # Clean Lean-error rejection -> append gap tokens inside the SAME token-native TITO segment!
+            if branch_reset_every_n_turns > 0 and (turn_idx % branch_reset_every_n_turns == 0):
+                # Clean branch reset preserving last Lean code & stderr (identical to harness.py, keeping sticky low effort)!
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": False,
+                    }
+                )
+                cur_turn_records = []
+                active_renderer = recovery_renderer if sticky_low_effort else main_renderer
+                chat_history = _build_fresh_messages(row, mem=memory)
+                cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
+                running_prompt_ids = list(cur_seg_init_ids)
+                continue
+
+            if per_turn_segments:
+                # Harness V3 parity (Opus 5.6 v9->v10 audit): close this turn's segment cleanly and open the next turn
+                # with ONLY visible assistant answer (`text`, thinking dropped!) + Lean compiler feedback — 100% matching eval!
+                segment_entries.append(
+                    {
+                        "initial_prompt_ids": cur_seg_init_ids,
+                        "turn_records": cur_turn_records,
+                        "was_truncated": False,
+                    }
+                )
+                cur_turn_records = []
+                active_renderer = recovery_renderer if sticky_low_effort else main_renderer
+                feedback = grade_info["feedback"]
+                chat_history.append({"role": "assistant", "content": text})
+                chat_history.append({"role": "user", "content": feedback})
+                cur_seg_init_ids = model_input_to_token_ids(active_renderer.build_generation_prompt(chat_history))
+                running_prompt_ids = list(cur_seg_init_ids)
+                continue
+
+            # Legacy single-segment TITO mode (only when --no-per-turn-segments is explicitly set)
             chat_history.append(parsed_msg)
             running_prompt_ids.extend(out_tokens)
             feedback = grade_info["feedback"]
@@ -944,6 +1066,7 @@ def make_multiturn_tito_rollout_fn(
             segment_entries,
             final_reward=final_reward,
             drop_truncated_segments_on_win=drop_truncated_segments_on_win,
+            balance_loss_segments=balance_loss_segments,
         )
         if not segments:
             return None
@@ -963,7 +1086,10 @@ def make_multiturn_tito_rollout_fn(
                 "sample_index": sample_index,
                 "evaluation": bool(evaluation),
                 "is_recovery_start": is_recovery_start,
+                "initial_tokens_used": initial_tokens_used,
+                "initial_turns_used": initial_turns_used,
                 "had_truncation": had_truncation,
+                "spliced_turns": spliced_turns,
                 "recovered_from_truncation": bool(had_truncation and final_reward >= 0.99),
                 "reward": final_reward,
                 "turns_used": turns_executed,
@@ -1141,6 +1267,30 @@ def main() -> int:
     ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--truncation-recovery-effort", type=float, default=0.25)
+    ap.add_argument(
+        "--per-turn-segments",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Start a clean new segment each turn with thinking dropped (100%% Harness V3 parity with eval).",
+    )
+    ap.add_argument(
+        "--sticky-low-effort",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep low reasoning effort for the rest of the episode after any truncation/splice.",
+    )
+    ap.add_argument(
+        "--answer-splice-tokens",
+        type=int,
+        default=0,
+        help="If >0, splice Inkling-2 end-of-thinking + answer-start tokens on unclosed thinking truncation and allow up to N answer tokens.",
+    )
+    ap.add_argument(
+        "--balance-loss-segments",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cap losing multi-segment episodes to first truncated + final segment so neg/pos token mass stays near <=1.2x.",
+    )
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--max-concurrency", type=int, default=32)
     ap.add_argument("--max-lean-concurrency", type=int, default=12)
@@ -1335,8 +1485,33 @@ def main() -> int:
         "last_saved_dcp": None,
         "last_step": 0,
     }
-    direction_counts = {"accepted_proved": 0, "accepted_disproved": 0, "rejected_proved": 0, "rejected_disproved": 0}
+    direction_counts = {
+        "accepted_proved": 0,
+        "accepted_disproved": 0,
+        "rejected_proved": 0,
+        "rejected_disproved": 0,
+        "pos_token_mass": 0.0,
+        "neg_token_mass": 0.0,
+    }
     direction_log_path = out_dir / "direction_stats.jsonl"
+
+    def _accumulate_group_token_mass(group: Any) -> None:
+        advs = getattr(group, "advantages", None)
+        data = getattr(group, "data", None)
+        if not isinstance(advs, list) or not isinstance(data, list) or len(advs) != len(data):
+            return
+        for adv, datum in zip(advs, data):
+            a = float(adv)
+            if a == 0.0:
+                continue
+            mask = getattr(datum, "loss_mask", None)
+            if mask is None and isinstance(datum, dict):
+                mask = datum.get("loss_mask")
+            n_tok = float(sum(1 for m in mask if m)) if mask is not None else 0.0
+            if a > 0.0:
+                direction_counts["pos_token_mass"] += a * n_tok
+            else:
+                direction_counts["neg_token_mass"] += (-a) * n_tok
 
     def _check_step1_clip_or_raise() -> None:
         if step1_clip_checked["done"] or args.max_step1_clip_frac <= 0 or not metrics_path.is_file():
@@ -1366,6 +1541,8 @@ def main() -> int:
             direction_counts["accepted_proved" if accepted else "rejected_proved"] += 1
         elif gt == "DISPROVED":
             direction_counts["accepted_disproved" if accepted else "rejected_disproved"] += 1
+        if accepted:
+            _accumulate_group_token_mass(group)
         return accepted
 
     evaluation_fn = None
@@ -1419,6 +1596,9 @@ def main() -> int:
                 stop_state["last_step"] = st
                 ap_n, ad_n = direction_counts["accepted_proved"], direction_counts["accepted_disproved"]
                 tot_acc = ap_n + ad_n
+                pos_m = float(direction_counts["pos_token_mass"])
+                neg_m = float(direction_counts["neg_token_mass"])
+                np_ratio = round(neg_m / pos_m, 3) if pos_m > 0 else None
                 rec_dir = {
                     "step": st,
                     "accepted_proved": ap_n,
@@ -1426,11 +1606,19 @@ def main() -> int:
                     "rejected_proved": direction_counts["rejected_proved"],
                     "rejected_disproved": direction_counts["rejected_disproved"],
                     "accepted_disproved_share": round(ad_n / tot_acc, 4) if tot_acc > 0 else None,
+                    "pos_token_mass": round(pos_m, 1),
+                    "neg_token_mass": round(neg_m, 1),
+                    "neg_pos_token_ratio": np_ratio,
                 }
                 with direction_log_path.open("a", encoding="utf-8") as dfh:
                     dfh.write(json.dumps(rec_dir) + "\n")
                 if tot_acc > 0:
-                    print(f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} disproved_share={ad_n/tot_acc:.1%}", flush=True)
+                    ratio_s = f"{np_ratio:.2f}x" if np_ratio is not None else "n/a"
+                    print(
+                        f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} "
+                        f"disproved_share={ad_n/tot_acc:.1%} neg/pos_tok_mass={ratio_s}",
+                        flush=True,
+                    )
                 if st >= 1:
                     _check_step1_clip_or_raise()
             if event == "checkpoint_saved":
@@ -1458,6 +1646,10 @@ def main() -> int:
                     max_lean_concurrency=args.max_lean_concurrency,
                     reasoning_effort=args.reasoning_effort,
                     truncation_recovery_effort=args.truncation_recovery_effort,
+                    per_turn_segments=bool(args.per_turn_segments),
+                    sticky_low_effort_after_truncation=bool(args.sticky_low_effort),
+                    answer_splice_tokens=max(0, int(args.answer_splice_tokens)),
+                    balance_loss_segments=bool(args.balance_loss_segments),
                     wins_jsonl=out_dir / "harvested_wins.jsonl",
                     recoveries_jsonl=out_dir / "harvested_recoveries.jsonl",
                     all_rollouts_jsonl=out_dir / "all_rollouts.jsonl",

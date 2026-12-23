@@ -93,6 +93,7 @@ class TurnTrace(BaseModel):
     grade_error: str | None = None
     feedback_message: str | None = None
     infrastructure_failure: bool = False
+    spliced_answer: bool = False
 
     @field_validator("completion_logprobs", mode="before")
     @classmethod

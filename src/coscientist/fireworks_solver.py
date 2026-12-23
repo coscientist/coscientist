@@ -21,7 +21,7 @@ from coscientist.fireworks_guard import (
     verify_sampler_session_route,
     wait_sdk_future_settled,
 )
-from coscientist.harness import ModelTurnOutput
+from coscientist.harness import ModelTurnOutput, detect_unclosed_thinking_splice_ids
 
 # Serializes non-thread-safe HuggingFace Rust tokenizer mutations inside Inkling2Renderer
 # (`split_special_tokens` / `Already borrowed`) whenever callers share a renderer across threads.
@@ -43,6 +43,8 @@ class GuardedFreeSessionSolver:
       - Retains timed-out SDK futures until actually done and rejects non-finite logprobs.
     """
 
+    supports_harness_v3_kwargs: bool = True
+
     def __init__(
         self,
         *,
@@ -59,6 +61,8 @@ class GuardedFreeSessionSolver:
         repeat_resample_temperature: float | None = None,
         truncation_recovery_effort: float | None = None,
         recovery_renderer_factory: Any | None = None,
+        sticky_low_effort_after_truncation: bool = False,
+        answer_splice_tokens: int = 0,
     ) -> None:
         self.guard = guard
         self.service = service
@@ -72,6 +76,8 @@ class GuardedFreeSessionSolver:
         self.repeat_resample_temperature = repeat_resample_temperature
         self.truncation_recovery_effort = truncation_recovery_effort
         self._recovery_renderer_factory = recovery_renderer_factory
+        self.sticky_low_effort_after_truncation = bool(sticky_low_effort_after_truncation)
+        self.answer_splice_tokens = max(0, int(answer_splice_tokens))
         self._effort_renderers: dict[float, Any] = {}
         self.max_completion_cap = max_completion_cap
         self._sampler: Any = None
@@ -234,10 +240,20 @@ class GuardedFreeSessionSolver:
             raise BillingGuardError("BLOCKED: GuardedFreeSessionSolver closed during sampler initialization.")
         return chosen
 
-    def _select_renderer_for_messages(self, messages: list[dict[str, str]]) -> Any:
+    def _select_renderer_for_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        force_low_effort: bool = False,
+    ) -> Any:
         if self.truncation_recovery_effort is not None and messages:
-            last_content = str(messages[-1].get("content", ""))
-            if "[LENGTH_TRUNCATED]" in last_content:
+            use_low = bool(force_low_effort)
+            if not use_low:
+                if self.sticky_low_effort_after_truncation:
+                    use_low = any("[LENGTH_TRUNCATED]" in str(m.get("content", "")) for m in messages)
+                else:
+                    use_low = "[LENGTH_TRUNCATED]" in str(messages[-1].get("content", ""))
+            if use_low:
                 eff = float(self.truncation_recovery_effort)
                 with self._renderer_lock:
                     cached = self._effort_renderers.get(eff)
@@ -253,8 +269,13 @@ class GuardedFreeSessionSolver:
                     return built
         return self.renderer
 
-    def count_prompt_tokens(self, messages: list[dict[str, str]]) -> int:
-        active_renderer = self._select_renderer_for_messages(messages)
+    def count_prompt_tokens(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        force_low_effort: bool = False,
+    ) -> int:
+        active_renderer = self._select_renderer_for_messages(messages, force_low_effort=force_low_effort)
         with self._renderer_lock:
             prompt = active_renderer.build_generation_prompt(messages)
         if hasattr(prompt, "length"):
@@ -310,6 +331,8 @@ class GuardedFreeSessionSolver:
         *,
         remaining_tokens: int,
         deadline_s: float | None = None,
+        force_low_effort: bool = False,
+        answer_splice_budget: int = 0,
     ) -> ModelTurnOutput:
         with self._lock:
             if self._closed:
@@ -326,7 +349,7 @@ class GuardedFreeSessionSolver:
             if deadline_s is not None and time.monotonic() >= deadline_s:
                 raise TimeoutError("Wall-clock deadline expired after sampler initialization.")
 
-            active_renderer = self._select_renderer_for_messages(messages)
+            active_renderer = self._select_renderer_for_messages(messages, force_low_effort=force_low_effort)
             with self._renderer_lock:
                 prompt = active_renderer.build_generation_prompt(messages)
             prompt_token_ids: list[int] | None = None
@@ -352,85 +375,89 @@ class GuardedFreeSessionSolver:
                 last_content = str(messages[-1].get("content", ""))
                 if "[REPEAT_DETECTED]" in last_content:
                     eff_temp = float(self.repeat_resample_temperature)
-            sampling_params = self._tinker.SamplingParams(
-                max_tokens=max_tokens,
-                temperature=eff_temp,
-                stop=stop_seqs,
-            )
-            if deadline_s is not None and time.monotonic() >= deadline_s:
-                raise TimeoutError("Wall-clock deadline expired before sampling submission.")
 
-            def _do_sample() -> Any:
-                sdk_fut: Any = None
-                fid: int | None = None
-                try:
-                    with self._lock:
-                        if self._closed or self._sampler is not sampler:
-                            raise BillingGuardError("BLOCKED: Solver closed before sample() submission.")
-                    if deadline_s is not None and time.monotonic() >= deadline_s:
-                        raise TimeoutError("Wall-clock deadline expired inside sampling worker.")
+            def _run_one_sample(sample_prompt: Any, sample_max_tokens: int) -> Any:
+                sp = self._tinker.SamplingParams(
+                    max_tokens=max(1, int(sample_max_tokens)),
+                    temperature=eff_temp,
+                    stop=stop_seqs,
+                )
+                if deadline_s is not None and time.monotonic() >= deadline_s:
+                    raise TimeoutError("Wall-clock deadline expired before sampling submission.")
 
-                    # Fresh admission check OUTSIDE `_lock` so close() is never blocked by slow probes (Astra Pass 6 H4)!
-                    self.guard.assert_free_sampling_allowed(self.checkpoint_path)
-                    verify_sampler_session_route(
-                        sampler,
-                        session_name=self.guard.training_session_name,
-                        model_path=self.checkpoint_path,
-                    )
-
-                    # Re-check closed state AND deadline right before calling sampler.sample()!
-                    with self._lock:
-                        if self._closed or self._sampler is not sampler:
-                            raise BillingGuardError("BLOCKED: Solver closed during admission probe.")
-                    rem_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
-                    if rem_s <= 0:
-                        raise TimeoutError("Wall-clock deadline expired during admission probe before sample().")
-
-                    # Submit OUTSIDE `_lock` so blocking submissions cannot block close() (Astra Pass 6 H4)!
-                    sdk_fut = sampler.sample(
-                        prompt=prompt,
-                        num_samples=1,
-                        sampling_params=sampling_params,
-                    )
-                    with self._lock:
-                        fid = self._register_sdk_future(sdk_fut)
-                        if self._closed or self._sampler is not sampler:
-                            cancel_sdk_future(sdk_fut)
-                            raise BillingGuardError("BLOCKED: Solver closed concurrently with sample() submission.")
-
-                    wait_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
-                    return future_result_once(sdk_fut, wait_s)
-                except Exception:
-                    if sdk_fut is not None:
-                        cancel_sdk_future(sdk_fut)
-                    raise
-                finally:
-                    if sdk_fut is not None and fid is not None and is_sdk_future_done(sdk_fut):
+                def _do_sample() -> Any:
+                    sdk_fut: Any = None
+                    fid: int | None = None
+                    try:
                         with self._lock:
-                            self._active_sdk_futures.pop(fid, None)
-                            self._idle_cond.notify_all()
+                            if self._closed or self._sampler is not sampler:
+                                raise BillingGuardError("BLOCKED: Solver closed before sample() submission.")
+                        if deadline_s is not None and time.monotonic() >= deadline_s:
+                            raise TimeoutError("Wall-clock deadline expired inside sampling worker.")
 
-            timeout_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
-            if timeout_s <= 0:
-                raise TimeoutError("Wall-clock deadline already expired before sampling.")
+                        # Fresh admission check OUTSIDE `_lock` so close() is never blocked by slow probes (Astra Pass 6 H4)!
+                        self.guard.assert_free_sampling_allowed(self.checkpoint_path)
+                        verify_sampler_session_route(
+                            sampler,
+                            session_name=self.guard.training_session_name,
+                            model_path=self.checkpoint_path,
+                        )
 
-            f = DaemonWorkHandle(_do_sample, name="cosci-solver-sample")
-            with self._lock:
-                self._active_workers.add(f)
+                        # Re-check closed state AND deadline right before calling sampler.sample()!
+                        with self._lock:
+                            if self._closed or self._sampler is not sampler:
+                                raise BillingGuardError("BLOCKED: Solver closed during admission probe.")
+                        rem_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
+                        if rem_s <= 0:
+                            raise TimeoutError("Wall-clock deadline expired during admission probe before sample().")
 
-            def _on_worker_done(done_f: Any) -> None:
+                        # Submit OUTSIDE `_lock` so blocking submissions cannot block close() (Astra Pass 6 H4)!
+                        sdk_fut = sampler.sample(
+                            prompt=sample_prompt,
+                            num_samples=1,
+                            sampling_params=sp,
+                        )
+                        with self._lock:
+                            fid = self._register_sdk_future(sdk_fut)
+                            if self._closed or self._sampler is not sampler:
+                                cancel_sdk_future(sdk_fut)
+                                raise BillingGuardError("BLOCKED: Solver closed concurrently with sample() submission.")
+
+                        wait_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
+                        return future_result_once(sdk_fut, wait_s)
+                    except Exception:
+                        if sdk_fut is not None:
+                            cancel_sdk_future(sdk_fut)
+                        raise
+                    finally:
+                        if sdk_fut is not None and fid is not None and is_sdk_future_done(sdk_fut):
+                            with self._lock:
+                                self._active_sdk_futures.pop(fid, None)
+                                self._idle_cond.notify_all()
+
+                timeout_s = (deadline_s - time.monotonic()) if deadline_s is not None else 180.0
+                if timeout_s <= 0:
+                    raise TimeoutError("Wall-clock deadline already expired before sampling.")
+
+                f = DaemonWorkHandle(_do_sample, name="cosci-solver-sample")
                 with self._lock:
-                    self._active_workers.discard(done_f)
-                    self._idle_cond.notify_all()
+                    self._active_workers.add(f)
 
-            f.add_done_callback(_on_worker_done)
-            if not f.wait(timeout=timeout_s):
-                self.cancel_in_flight(timeout_s=min(0.01, max(0.002, timeout_s * 0.25)))
-                raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).")
-            out = f.result(timeout=0.0)
+                def _on_worker_done(done_f: Any) -> None:
+                    with self._lock:
+                        self._active_workers.discard(done_f)
+                        self._idle_cond.notify_all()
 
-            if deadline_s is not None and time.monotonic() > deadline_s:
-                raise TimeoutError("Wall-clock deadline exceeded while waiting for sampler output.")
+                f.add_done_callback(_on_worker_done)
+                if not f.wait(timeout=timeout_s):
+                    self.cancel_in_flight(timeout_s=min(0.01, max(0.002, timeout_s * 0.25)))
+                    raise TimeoutError(f"Sampler call exceeded deadline ({timeout_s:.3f}s).")
+                res = f.result(timeout=0.0)
+                if deadline_s is not None and time.monotonic() > deadline_s:
+                    raise TimeoutError("Wall-clock deadline exceeded while waiting for sampler output.")
+                return res
+
+            out = _run_one_sample(prompt, max_tokens)
 
             seq = out.sequences[0]
             comp_tokens = list(seq.tokens)
@@ -447,6 +474,43 @@ class GuardedFreeSessionSolver:
                 msg, term = active_renderer.parse_response(comp_tokens)
             text = self._get_text_content(msg)
             term_clean = is_clean_parse_termination(term)
+            spliced_answer = False
+
+            eff_splice_budget = (
+                int(answer_splice_budget)
+                if int(answer_splice_budget) > 0
+                else self.answer_splice_tokens
+            )
+            if (
+                eff_splice_budget >= 64
+                and (not term_clean)
+                and prompt_token_ids is not None
+                and hasattr(self._tinker, "ModelInput")
+                and (deadline_s is None or (deadline_s - time.monotonic()) > 15.0)
+            ):
+                with self._renderer_lock:
+                    splice_ids = detect_unclosed_thinking_splice_ids(self.tokenizer, comp_tokens)
+                if splice_ids:
+                    cont_prompt = self._tinker.ModelInput.from_ints(prompt_token_ids + comp_tokens + splice_ids)
+                    ans_out = _run_one_sample(cont_prompt, eff_splice_budget)
+                    ans_seq = ans_out.sequences[0]
+                    ans_tokens = list(ans_seq.tokens)
+                    ans_raw_lps = getattr(ans_seq, "logprobs", None)
+                    if comp_logprobs is not None and ans_raw_lps is not None:
+                        comp_logprobs = (
+                            list(comp_logprobs)
+                            + [0.0] * len(splice_ids)
+                            + [float(lp) for lp in ans_raw_lps]
+                        )
+                    elif ans_raw_lps is None:
+                        comp_logprobs = None
+                    comp_tokens = list(comp_tokens) + list(splice_ids) + ans_tokens
+                    with self._renderer_lock:
+                        msg, term = active_renderer.parse_response(comp_tokens)
+                    text = self._get_text_content(msg)
+                    term_clean = is_clean_parse_termination(term)
+                    spliced_answer = True
+
             raw_text: str | None = None
             if (not term_clean or not text.strip()) and comp_tokens and hasattr(self.tokenizer, "decode"):
                 try:
@@ -465,6 +529,7 @@ class GuardedFreeSessionSolver:
                 termination_clean=term_clean,
                 termination_raw=str(term),
                 raw_text=raw_text,
+                spliced_answer=spliced_answer,
             )
         finally:
             with self._lock:

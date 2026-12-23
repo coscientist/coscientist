@@ -143,9 +143,12 @@ def _evaluate_checkpoint(
     independent_resample: bool = False,
     repeat_resample_temperature: float | None = None,
     harness_v2: bool = False,
+    harness_v3: bool = False,
     turn1_completion_cap: int | None = None,
     truncation_recovery_effort: float | None = None,
     reserve_final_turn_tokens: int = 0,
+    sticky_low_effort_after_truncation: bool = False,
+    answer_splice_tokens: int = 0,
     samples_per_problem: int = 1,
     renderer_factory: Any = None,
     progress_fn: Any = None,
@@ -183,6 +186,8 @@ def _evaluate_checkpoint(
         "length_truncations": 0,
         "post_truncation_turns": 0,
         "post_truncation_wins": 0,
+        "spliced_turns": 0,
+        "spliced_wins": 0,
         "budget_exhausted_turns": 0,
         "total_turns": 0,
         "total_tokens": 0,
@@ -220,6 +225,8 @@ def _evaluate_checkpoint(
     def _run_one(work_pair: tuple[dict[str, Any], int]) -> None:
         item, sample_idx = work_pair
         w_tok, w_renderer, w_rlock = _get_worker_tok_and_renderer()
+        eff_v2 = bool(harness_v2 or harness_v3)
+        eff_sticky = bool(sticky_low_effort_after_truncation or harness_v3)
         solver = GuardedFreeSessionSolver(
             guard=guard,
             service=service,
@@ -233,16 +240,21 @@ def _evaluate_checkpoint(
             repeat_resample_temperature=repeat_resample_temperature,
             truncation_recovery_effort=truncation_recovery_effort,
             max_completion_cap=max_completion_cap,
+            sticky_low_effort_after_truncation=eff_sticky,
+            answer_splice_tokens=answer_splice_tokens,
         )
         harness = OrchestrationHarness(
             grader=grader,
             mode=harness_mode,
             prompt_token_counter=solver.count_prompt_tokens,
             independent_resample=independent_resample,
-            harness_v2=harness_v2,
-            per_turn_completion_cap=max_completion_cap if harness_v2 else None,
+            harness_v2=eff_v2,
+            harness_v3=harness_v3,
+            per_turn_completion_cap=max_completion_cap if eff_v2 else None,
             turn1_completion_cap=turn1_completion_cap,
             reserve_final_turn_tokens=reserve_final_turn_tokens,
+            sticky_low_effort_after_truncation=eff_sticky,
+            answer_splice_tokens=answer_splice_tokens,
         )
         try:
             spec = ProblemSpec(
@@ -364,6 +376,10 @@ def _evaluate_checkpoint(
                     if is_turn_trunc:
                         state["length_truncations"] += 1
                         saw_trunc_earlier = True
+                    if getattr(tr, "spliced_answer", False):
+                        state["spliced_turns"] += 1
+                        if solved and (tr.grade_outcome in ("PROVED", "DISPROVED")):
+                            state["spliced_wins"] += 1
                 if gt == "DISPROVED" and first_mode == "proof":
                     state["pivots_attempted"] += 1
                     if solved:
@@ -429,7 +445,10 @@ def _evaluate_checkpoint(
         "checkpoint_label": label,
         "checkpoint_path": checkpoint_path,
         "harness_mode": harness_mode.value,
-        "harness_v2": bool(harness_v2),
+        "harness_v2": bool(harness_v2 or harness_v3),
+        "harness_v3": bool(harness_v3),
+        "sticky_low_effort_after_truncation": bool(sticky_low_effort_after_truncation or harness_v3),
+        "answer_splice_tokens": int(answer_splice_tokens),
         "turn1_completion_cap": turn1_completion_cap,
         "truncation_recovery_effort": truncation_recovery_effort,
         "reserve_final_turn_tokens": reserve_final_turn_tokens,
@@ -465,6 +484,8 @@ def _evaluate_checkpoint(
         "length_truncations": state["length_truncations"],
         "post_truncation_turns": state["post_truncation_turns"],
         "post_truncation_wins": state["post_truncation_wins"],
+        "spliced_turns": state["spliced_turns"],
+        "spliced_wins": state["spliced_wins"],
         "budget_exhausted_turns": state["budget_exhausted_turns"],
         "total_turns": state["total_turns"],
         "total_tokens": state["total_tokens"],
@@ -558,14 +579,21 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--max-completion-cap", type=int, default=4096)
     ap.add_argument("--harness-v2", action="store_true", help="Enable v9 Step A harness fixes (budget prompt, truncation recovery, token reserve, branch-reset code preservation).")
+    ap.add_argument("--harness-v3", action="store_true", help="Enable v10 Harness V3 (intact truncation draft header, sticky low effort after truncation, fixed lemma hints, optional answer splice).")
+    ap.add_argument("--answer-splice-tokens", type=int, default=0, help="If >0, splice Inkling-2 end-of-thinking + answer-start tokens on unclosed thinking truncation and allow up to N answer tokens.")
     ap.add_argument("--turn1-completion-cap", type=int, default=0, help="Optional Turn-1 completion cap override (0 = same as --max-completion-cap).")
-    ap.add_argument("--truncation-recovery-effort", type=float, default=-1.0, help="Reasoning effort on [LENGTH_TRUNCATED] turns (<0 = 0.25 when --harness-v2 else disabled).")
-    ap.add_argument("--reserve-final-turn-tokens", type=int, default=-1, help="Tokens reserved for final turn (<0 = 2500 when --harness-v2 else 0).")
+    ap.add_argument("--truncation-recovery-effort", type=float, default=-1.0, help="Reasoning effort on [LENGTH_TRUNCATED] turns (<0 = 0.25 when --harness-v2/--harness-v3 else disabled).")
+    ap.add_argument("--reserve-final-turn-tokens", type=int, default=-1, help="Tokens reserved for final turn (<0 = 3500 when --harness-v2/--harness-v3 else 0).")
     ap.add_argument("--eval-samples-per-problem", type=int, default=1, help="Number of episodes per eval problem (K>1 for T=1.0 problem-clustered bootstrap).")
     ap.add_argument(
         "--ablate-harness-variants",
         action="store_true",
         help="Run paired 3-way harness ablation (legacy vs v2_cap6144 vs v2_cap4096) on --resume-dcp in ONE $0 session.",
+    )
+    ap.add_argument(
+        "--ablate-v3-variants",
+        action="store_true",
+        help="Run paired 3-way Harness V3 ablation (v2_baseline vs v3_nosplice vs v3_splice2048) on --resume-dcp in ONE $0 session.",
     )
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--max-wall-clock-s", type=float, default=1800.0)
@@ -819,19 +847,23 @@ def main() -> int:
             )
 
             hmode = HarnessMode.PERSISTENT if args.harness_mode == "persistent" else HarnessMode.ORDINARY
+            eff_v2_or_v3 = bool(args.harness_v2 or args.harness_v3)
             eff_t1_cap = args.turn1_completion_cap if args.turn1_completion_cap > 0 else None
             eff_rec_effort = (
                 args.truncation_recovery_effort
                 if args.truncation_recovery_effort >= 0.0
-                else (0.25 if args.harness_v2 else None)
+                else (0.25 if eff_v2_or_v3 else None)
             )
             eff_reserve = (
                 args.reserve_final_turn_tokens
                 if args.reserve_final_turn_tokens >= 0
-                else (3500 if args.harness_v2 else 0)
+                else (3500 if eff_v2_or_v3 else 0)
             )
             harness_eval_kwargs: dict[str, Any] = {
-                "harness_v2": bool(args.harness_v2),
+                "harness_v2": eff_v2_or_v3,
+                "harness_v3": bool(args.harness_v3),
+                "sticky_low_effort_after_truncation": bool(args.harness_v3),
+                "answer_splice_tokens": max(0, int(args.answer_splice_tokens)),
                 "turn1_completion_cap": eff_t1_cap,
                 "truncation_recovery_effort": eff_rec_effort,
                 "reserve_final_turn_tokens": eff_reserve,
@@ -1012,12 +1044,54 @@ def main() -> int:
                 s_res = future_result_once(tc.save_weights_for_sampler("s1"), 600.0)
                 active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = active_sampler_path
-                if eval_items and args.ablate_harness_variants:
-                    variants = [
-                        ("legacy_6144", {"harness_v2": False, "turn1_completion_cap": None, "truncation_recovery_effort": None, "reserve_final_turn_tokens": 0}),
-                        ("v2_cap6144", {"harness_v2": True, "turn1_completion_cap": None, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
-                        ("v2_cap4096", {"harness_v2": True, "turn1_completion_cap": 4096, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
-                    ]
+                if eval_items and (args.ablate_harness_variants or args.ablate_v3_variants):
+                    if args.ablate_v3_variants:
+                        base_label = "v2_baseline"
+                        variants = [
+                            (
+                                "v2_baseline",
+                                {
+                                    "harness_v2": True,
+                                    "harness_v3": False,
+                                    "sticky_low_effort_after_truncation": False,
+                                    "answer_splice_tokens": 0,
+                                    "turn1_completion_cap": None,
+                                    "truncation_recovery_effort": 0.25,
+                                    "reserve_final_turn_tokens": 3500,
+                                },
+                            ),
+                            (
+                                "v3_nosplice",
+                                {
+                                    "harness_v2": True,
+                                    "harness_v3": True,
+                                    "sticky_low_effort_after_truncation": True,
+                                    "answer_splice_tokens": 0,
+                                    "turn1_completion_cap": None,
+                                    "truncation_recovery_effort": 0.25,
+                                    "reserve_final_turn_tokens": 3500,
+                                },
+                            ),
+                            (
+                                "v3_splice2048",
+                                {
+                                    "harness_v2": True,
+                                    "harness_v3": True,
+                                    "sticky_low_effort_after_truncation": True,
+                                    "answer_splice_tokens": 2048,
+                                    "turn1_completion_cap": None,
+                                    "truncation_recovery_effort": 0.25,
+                                    "reserve_final_turn_tokens": 3500,
+                                },
+                            ),
+                        ]
+                    else:
+                        base_label = "legacy_6144"
+                        variants = [
+                            ("legacy_6144", {"harness_v2": False, "turn1_completion_cap": None, "truncation_recovery_effort": None, "reserve_final_turn_tokens": 0}),
+                            ("v2_cap6144", {"harness_v2": True, "turn1_completion_cap": None, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
+                            ("v2_cap4096", {"harness_v2": True, "turn1_completion_cap": 4096, "truncation_recovery_effort": 0.25, "reserve_final_turn_tokens": 3500}),
+                        ]
                     summary["harness_ablation"] = {}
                     summary["harness_ablation_deltas"] = {}
                     base_res: dict[str, Any] | None = None
@@ -1057,8 +1131,8 @@ def main() -> int:
                             base_res = v_res
                         else:
                             delta_v = _paired_delta(base_res, v_res)
-                            summary["harness_ablation_deltas"][f"legacy_6144_vs_{v_name}"] = delta_v
-                            print(f"[paired] legacy_6144 vs {v_name}: {json.dumps(delta_v)}", flush=True)
+                            summary["harness_ablation_deltas"][f"{base_label}_vs_{v_name}"] = delta_v
+                            print(f"[paired] {base_label} vs {v_name}: {json.dumps(delta_v)}", flush=True)
                         _write_json_atomic(summary_path, summary)
                 elif eval_items:
                     progress("evaluation_started", step=0)

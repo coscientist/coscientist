@@ -62,6 +62,7 @@ class ModelTurnOutput:
     termination_clean: bool = True
     termination_raw: str | None = None
     raw_text: str | None = None
+    spliced_answer: bool = False
 
 
 class SolverModel(Protocol):
@@ -130,8 +131,12 @@ class ExternalProofMemory:
 _SPECIAL_TAG_RE = re.compile(r"<\|[^|>]{1,48}\|>")
 
 
-def extract_truncation_draft_context(raw_text: str, *, max_chars: int = 2400) -> str:
-    """Extract the most useful drafted Lean snippet + reasoning tail from a length-truncated thinking trace."""
+def extract_truncation_draft_context(raw_text: str, *, max_chars: int = 1400) -> str:
+    """Extract drafted Lean snippet (preserving header & opening fence!) + non-overlapping reasoning tail.
+
+    Harness V3 fix: keeps the START of the Lean draft (preserving `import Spec`, `namespace Submission`,
+    `theorem Submission.proof/disproof`) and NEVER slices off the front of the fenced code block.
+    """
     cleaned = _SPECIAL_TAG_RE.sub("", raw_text or "").strip()
     if not cleaned:
         return ""
@@ -141,7 +146,6 @@ def extract_truncation_draft_context(raw_text: str, *, max_chars: int = 2400) ->
     if fenced:
         draft_snippet = fenced[-1].strip()
     else:
-        # Check for an unclosed ```lean block or the last `import Spec` / `theorem Submission.` draft.
         unclosed_idx = cleaned.lower().rfind("```lean")
         if unclosed_idx != -1:
             after = cleaned[unclosed_idx:]
@@ -158,21 +162,230 @@ def extract_truncation_draft_context(raw_text: str, *, max_chars: int = 2400) ->
                 if th_matches:
                     draft_snippet = cleaned[th_matches[-1].start() :].strip()
 
+    def _trim_head_lines(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        cut = text[: max(1, limit - 18)]
+        last_nl = cut.rfind("\n")
+        if last_nl >= limit // 2:
+            cut = cut[:last_nl]
+        return cut.rstrip() + "\n-- ...[truncated]"
+
     parts: list[str] = []
+    header_overhead = len("Drafted Lean snippet from your truncated thinking:\n```lean\n\n```")
+    max_draft_chars = max(200, min(1100, max_chars - header_overhead))
     if draft_snippet:
-        if len(draft_snippet) > 1200:
-            draft_snippet = draft_snippet[-1200:]
-        parts.append(f"Drafted Lean snippet from your truncated thinking:\n```lean\n{draft_snippet}\n```")
+        kept_draft = _trim_head_lines(draft_snippet, max_draft_chars)
+        parts.append(f"Drafted Lean snippet from your truncated thinking:\n```lean\n{kept_draft}\n```")
 
-    tail_budget = max(400, max_chars - sum(len(p) for p in parts) - 80)
-    tail = cleaned[-tail_budget:].strip()
-    if tail and tail != draft_snippet:
-        parts.append(f"Final reasoning tail before hitting the length cap:\n{tail}")
+    used_chars = sum(len(p) for p in parts)
+    tail_prefix = "\n\nFinal reasoning tail before hitting the length cap:\n"
+    rem_for_tail = max_chars - used_chars - len(tail_prefix)
+    if rem_for_tail >= 160:
+        tail_source = cleaned
+        if draft_snippet:
+            pos = cleaned.rfind(draft_snippet)
+            if pos != -1:
+                after = cleaned[pos + len(draft_snippet) :].lstrip("`\n\r \t")
+                tail_source = after
+            else:
+                tail_source = ""
+        tail = tail_source[-rem_for_tail:].strip() if tail_source else ""
+        if tail:
+            parts.append(f"Final reasoning tail before hitting the length cap:\n{tail}")
 
-    out = "\n\n".join(parts)
-    if len(out) > max_chars:
-        out = out[-max_chars:]
-    return out
+    return "\n\n".join(parts)
+
+
+def compute_turn_completion_cap(
+    *,
+    max_episode_tokens: int,
+    tokens_used: int,
+    prompt_tokens: int,
+    turn_index: int,
+    max_turns: int,
+    per_turn_completion_cap: int | None = None,
+    turn1_completion_cap: int | None = None,
+    reserve_final_turn_tokens: int = 0,
+    is_recovery_start: bool = False,
+    max_seq_len: int | None = None,
+) -> tuple[int, int]:
+    """Shared Harness V3 budget function returning `(turn_cap, raw_remaining_for_completion)`.
+
+    Used identically by `OrchestrationHarness` (eval) and `train_rlvr_multiturn_tito.py` (trainer/probe).
+    `turn_index` is 1-indexed (1 for first turn, 2 for second, ...).
+    """
+    raw_rem = int(max_episode_tokens) - int(tokens_used) - int(prompt_tokens)
+    if max_seq_len is not None:
+        raw_rem = min(raw_rem, int(max_seq_len) - int(prompt_tokens) - 16)
+    if raw_rem <= 0:
+        return (0, raw_rem)
+    cap = raw_rem
+    if per_turn_completion_cap is not None and per_turn_completion_cap > 0:
+        cap = min(cap, int(per_turn_completion_cap))
+    if turn_index == 1 and (not is_recovery_start) and turn1_completion_cap is not None and turn1_completion_cap > 0:
+        cap = min(cap, int(turn1_completion_cap))
+    turns_left_after = int(max_turns) - int(turn_index)
+    if reserve_final_turn_tokens > 0 and turns_left_after > 0:
+        if raw_rem - int(reserve_final_turn_tokens) >= 2500:
+            cap = min(cap, raw_rem - int(reserve_final_turn_tokens))
+    return (max(0, int(cap)), int(raw_rem))
+
+
+def build_initial_prompt_messages(
+    *,
+    problem_id: str,
+    imports: Sequence[str],
+    prelude_code: str,
+    target_statement: str,
+    system_prompt: str,
+    memory: ExternalProofMemory | None = None,
+    preserve_code_on_branch_reset: bool = True,
+    budget_aware_prompts: bool = True,
+    max_turns: int = 4,
+    max_tokens: int = 16384,
+    per_turn_completion_cap: int | None = 6144,
+    turn1_completion_cap: int | None = None,
+) -> list[dict[str, str]]:
+    """Shared Harness V3 initial/handoff message builder for eval, probe, and RLVR trainer."""
+    prelude_clean = (prelude_code or "").strip()
+    prelude_note = (
+        f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{prelude_clean}\n```\n"
+        if prelude_clean
+        else ""
+    )
+    budget_note = ""
+    if budget_aware_prompts:
+        turn_cap = per_turn_completion_cap or max_tokens
+        t1_cap = turn1_completion_cap or turn_cap
+        cap_desc = (
+            f"Turn-1 cap: {t1_cap} tokens, later turns cap: {turn_cap} tokens"
+            if t1_cap != turn_cap
+            else f"per-turn cap: {turn_cap} tokens"
+        )
+        budget_note = (
+            "\n\nCompute & compiler-feedback contract:\n"
+            f"- You have up to {max_turns} turns ({cap_desc}, total episode budget: {max_tokens} tokens).\n"
+            "- Every valid Lean submission is immediately compiled by Lean 4.36.0, and exact compiler errors plus "
+            "matching Mathlib declarations are returned to you on the next turn.\n"
+            "- Make sure to close thinking and emit a complete ```lean submission before hitting the per-turn token cap."
+        )
+    user_body = (
+        f"Problem ID: {opaque_problem_id(problem_id)}\n"
+        f"Allowed trusted imports (already imported by `Spec`): {', '.join(imports)}\n"
+        f"{prelude_note}\n"
+        f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{target_statement}\n```\n\n"
+        "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
+        "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"
+        "- `namespace Submission ... theorem disproof : Spec.NegatedTargetStatement := ... end Submission`."
+        f"{budget_note}"
+    )
+    if memory is not None:
+        user_body += (
+            "\n\n### Clean Branch Reset Handoff\n"
+            + memory.render_handoff_brief(include_last_code=preserve_code_on_branch_reset)
+        )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_body},
+    ]
+
+
+def build_truncation_recovery_message(
+    *,
+    completion_tokens: int,
+    remaining_budget: int,
+    remaining_turns: int,
+    draft_ctx: str,
+) -> str:
+    """Shared Harness V3 `[LENGTH_TRUNCATED]` recovery message."""
+    msg = (
+        f"[LENGTH_TRUNCATED] Your previous turn ran out of length at {completion_tokens} tokens "
+        f"inside thinking before emitting final Lean 4 code "
+        f"(remaining episode budget: {max(0, remaining_budget)} tokens, turns left: {max(0, remaining_turns)}).\n"
+        "Do NOT re-derive from scratch or deliberate further on uncertain Mathlib lemma names — "
+        "Lean 4.36.0 will immediately return exact compiler errors and matching declaration names.\n"
+    )
+    if draft_ctx:
+        msg += f"\n{draft_ctx}\n\n"
+    msg += (
+        "Immediately output ONLY a single concise, complete ```lean ... ``` code block starting with "
+        "`import Spec` defining either `theorem Submission.proof : Spec.TargetStatement` or "
+        "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
+    )
+    return msg
+
+
+def build_no_code_fallback_message(reason_detail: str) -> str:
+    """Shared Harness V3 fallback message when model stops cleanly without valid Lean code."""
+    return (
+        f"Budget remains ({reason_detail}). Premature prose termination is disabled. "
+        "Submit a single Lean 4 code block defining either `theorem Submission.proof : Spec.TargetStatement` "
+        "or `theorem Submission.disproof : Spec.NegatedTargetStatement`."
+    )
+
+
+def build_lean_rejection_feedback(
+    *,
+    outcome: str,
+    obstruction: str,
+    repeated_submission: bool = False,
+    suggestions: str = "",
+    helper_block: str = "",
+) -> str:
+    """Shared Harness V3 Lean compiler rejection feedback."""
+    feedback = (
+        f"Trusted Lean 4 Grader rejected attempt ({outcome}):\n{obstruction}\n\n"
+        "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
+    )
+    if repeated_submission:
+        feedback += (
+            "\n\n[REPEAT_DETECTED] Your submission repeated a previous failing Lean proof verbatim. "
+            "Do NOT repeat it — change lemma names, tactic path, or test a counterexample."
+        )
+    if suggestions:
+        feedback += f"\n\nAvailable declarations in the allowed imports:\n{suggestions}"
+    if helper_block:
+        feedback += f"\n\n{helper_block}"
+    return feedback
+
+
+def detect_unclosed_thinking_splice_ids(tokenizer: Any, completion_token_ids: Sequence[int]) -> list[int] | None:
+    """Return Inkling-2 `[<|end_message|>, <|message_model|>, <|content_text|>]` token IDs
+    if and only if `completion_token_ids` truncated inside an unclosed `<|content_thinking|>` block.
+    Returns `None` if already closed, inside answer text, or tokenizer lacks Inkling-2 markers.
+    """
+    if not completion_token_ids or not hasattr(tokenizer, "convert_tokens_to_ids"):
+        return None
+    try:
+        model_id = int(tokenizer.convert_tokens_to_ids("<|message_model|>"))
+        end_id = int(tokenizer.convert_tokens_to_ids("<|end_message|>"))
+        stop_id = int(tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>"))
+        think_id = int(tokenizer.convert_tokens_to_ids("<|content_thinking|>"))
+        text_id = int(tokenizer.convert_tokens_to_ids("<|content_text|>"))
+    except Exception:
+        return None
+    if min(model_id, end_id, stop_id, think_id, text_id) < 0:
+        return None
+    # Verify distinct special IDs (not mapped to UNK).
+    if len({model_id, end_id, stop_id, think_id, text_id}) < 5:
+        return None
+
+    in_thinking = False
+    pos = 0
+    n = len(completion_token_ids)
+    while pos < n:
+        tok = int(completion_token_ids[pos])
+        if tok == stop_id:
+            return None
+        if tok == think_id:
+            in_thinking = True
+        elif tok == end_id or tok == text_id:
+            in_thinking = False
+        pos += 1
+    if in_thinking:
+        return [end_id, model_id, text_id]
+    return None
 
 
 _LEAN_BLOCK_RE = re.compile(r"```lean4?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -341,12 +554,15 @@ class OrchestrationHarness:
         shared_system_prompt: str | None = None,
         independent_resample: bool = False,
         harness_v2: bool = False,
+        harness_v3: bool = False,
         budget_aware_prompts: bool = False,
         truncation_recovery: bool = False,
         per_turn_completion_cap: int | None = None,
         turn1_completion_cap: int | None = None,
         reserve_final_turn_tokens: int = 0,
         preserve_code_on_branch_reset: bool = False,
+        answer_splice_tokens: int = 0,
+        sticky_low_effort_after_truncation: bool = False,
     ) -> None:
         self.grader = grader
         self.mode = mode
@@ -354,16 +570,20 @@ class OrchestrationHarness:
         self._count_prompt_tokens = prompt_token_counter or _conservative_prompt_token_estimator
         self._shared_system_prompt = shared_system_prompt
         self.independent_resample = bool(independent_resample)
-        self.budget_aware_prompts = bool(budget_aware_prompts or harness_v2)
-        self.truncation_recovery = bool(truncation_recovery or harness_v2)
+        eff_v2 = bool(harness_v2 or harness_v3)
+        self.harness_v3 = bool(harness_v3)
+        self.budget_aware_prompts = bool(budget_aware_prompts or eff_v2)
+        self.truncation_recovery = bool(truncation_recovery or eff_v2)
         self.per_turn_completion_cap = int(per_turn_completion_cap) if per_turn_completion_cap else None
         self.turn1_completion_cap = int(turn1_completion_cap) if turn1_completion_cap else None
         self.reserve_final_turn_tokens = (
             int(reserve_final_turn_tokens)
             if reserve_final_turn_tokens > 0
-            else (3500 if harness_v2 else 0)
+            else (3500 if eff_v2 else 0)
         )
-        self.preserve_code_on_branch_reset = bool(preserve_code_on_branch_reset or harness_v2)
+        self.preserve_code_on_branch_reset = bool(preserve_code_on_branch_reset or eff_v2)
+        self.answer_splice_tokens = max(0, int(answer_splice_tokens))
+        self.sticky_low_effort_after_truncation = bool(sticky_low_effort_after_truncation or harness_v3)
 
     def _build_initial_messages(
         self,
@@ -376,46 +596,20 @@ class OrchestrationHarness:
             sys_prompt = self._shared_system_prompt
         else:
             sys_prompt = SYSTEM_PROMPT_PERSISTENT if self.mode == HarnessMode.PERSISTENT else SYSTEM_PROMPT_ORDINARY
-        prelude_note = (
-            f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{spec.prelude_code.strip()}\n```\n"
-            if spec.prelude_code.strip()
-            else ""
+        return build_initial_prompt_messages(
+            problem_id=spec.problem_id,
+            imports=spec.imports,
+            prelude_code=spec.prelude_code,
+            target_statement=spec.target_statement,
+            system_prompt=sys_prompt,
+            memory=memory,
+            preserve_code_on_branch_reset=self.preserve_code_on_branch_reset,
+            budget_aware_prompts=bool(self.budget_aware_prompts and budget is not None),
+            max_turns=budget.max_turns if budget is not None else 4,
+            max_tokens=budget.max_tokens if budget is not None else 16384,
+            per_turn_completion_cap=self.per_turn_completion_cap,
+            turn1_completion_cap=self.turn1_completion_cap,
         )
-        budget_note = ""
-        if self.budget_aware_prompts and budget is not None:
-            turn_cap = self.per_turn_completion_cap or budget.max_tokens
-            t1_cap = self.turn1_completion_cap or turn_cap
-            cap_desc = (
-                f"Turn-1 cap: {t1_cap} tokens, later turns cap: {turn_cap} tokens"
-                if t1_cap != turn_cap
-                else f"per-turn cap: {turn_cap} tokens"
-            )
-            budget_note = (
-                "\n\nCompute & compiler-feedback contract:\n"
-                f"- You have up to {budget.max_turns} turns ({cap_desc}, total episode budget: {budget.max_tokens} tokens).\n"
-                "- Every valid Lean submission is immediately compiled by Lean 4.36.0, and exact compiler errors plus "
-                "matching Mathlib declarations are returned to you on the next turn.\n"
-                "- Make sure to close thinking and emit a complete ```lean submission before hitting the per-turn token cap."
-            )
-        user_body = (
-            f"Problem ID: {opaque_problem_id(spec.problem_id)}\n"
-            f"Allowed trusted imports (already imported by `Spec`): {', '.join(spec.imports)}\n"
-            f"{prelude_note}\n"
-            f"Target statement (`Spec.TargetStatement : Prop`):\n```lean\n{spec.target_statement}\n```\n\n"
-            "Submit a complete Lean 4 file starting with `import Spec` defining either:\n"
-            "- `namespace Submission ... theorem proof : Spec.TargetStatement := ... end Submission`, OR\n"
-            "- `namespace Submission ... theorem disproof : Spec.NegatedTargetStatement := ... end Submission`."
-            f"{budget_note}"
-        )
-        if memory is not None:
-            user_body += (
-                "\n\n### Clean Branch Reset Handoff\n"
-                + memory.render_handoff_brief(include_last_code=self.preserve_code_on_branch_reset)
-            )
-        return [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_body},
-        ]
 
     def _try_verify_helper(
         self,
@@ -517,11 +711,13 @@ class OrchestrationHarness:
                     grade_outcome=grade_outcome,
                     grade_error=grade_error,
                     infrastructure_failure=infrastructure_failure,
+                    spliced_answer=bool(out.spliced_answer),
                 )
             )
 
         messages = self._build_initial_messages(spec, budget=budget)
         seen_submissions: set[str] = set()
+        sticky_low_effort = False
 
         while not _make_usage().is_exhausted(budget):
             rem_wall = deadline_s - time.monotonic()
@@ -530,7 +726,13 @@ class OrchestrationHarness:
 
             # Bound prompt token counting with the remaining wall-clock deadline on a DAEMON thread
             # AND re-check BEFORE invoking model.generate() (Astra Pass 8 M8.5 & Pass 14 H14.4)!
-            cnt_handle = DaemonWorkHandle(lambda: self._count_prompt_tokens(messages), name="cosci-prompt-count")
+            def _count_for_turn() -> int:
+                try:
+                    return self._count_prompt_tokens(messages, force_low_effort=sticky_low_effort)  # type: ignore[call-arg]
+                except TypeError:
+                    return self._count_prompt_tokens(messages)
+
+            cnt_handle = DaemonWorkHandle(_count_for_turn, name="cosci-prompt-count")
             try:
                 if not cnt_handle.wait(timeout=max(0.001, rem_wall)):
                     raise TimeoutError("prompt token counting timed out")
@@ -562,8 +764,17 @@ class OrchestrationHarness:
                 budget_overrun = True
                 break
 
-            raw_remaining_for_completion = budget.max_tokens - tokens_used - est_prompt_tokens
-            if raw_remaining_for_completion <= 0:
+            remaining_for_completion, raw_remaining_for_completion = compute_turn_completion_cap(
+                max_episode_tokens=budget.max_tokens,
+                tokens_used=tokens_used,
+                prompt_tokens=est_prompt_tokens,
+                turn_index=turns_used + 1,
+                max_turns=budget.max_turns,
+                per_turn_completion_cap=self.per_turn_completion_cap,
+                turn1_completion_cap=self.turn1_completion_cap,
+                reserve_final_turn_tokens=self.reserve_final_turn_tokens,
+            )
+            if raw_remaining_for_completion <= 0 or remaining_for_completion <= 0:
                 # Preserve exact actual usage (0 tokens if turn 0 — never fabricate usage! Astra H11).
                 memory.exact_obstructions.append(
                     f"Prompt exceeds remaining token budget before turn {turns_used + 1} "
@@ -584,24 +795,25 @@ class OrchestrationHarness:
                     surrender_intercepts=surrender_intercepts,
                 )
 
-            remaining_for_completion = raw_remaining_for_completion
-            if self.per_turn_completion_cap is not None:
-                remaining_for_completion = min(remaining_for_completion, self.per_turn_completion_cap)
-            if turns_used == 0 and self.turn1_completion_cap is not None:
-                remaining_for_completion = min(remaining_for_completion, self.turn1_completion_cap)
-            turns_left_after_this = budget.max_turns - (turns_used + 1)
-            if self.reserve_final_turn_tokens > 0 and turns_left_after_this > 0:
-                if raw_remaining_for_completion - self.reserve_final_turn_tokens >= 2500:
-                    remaining_for_completion = min(
-                        remaining_for_completion,
-                        raw_remaining_for_completion - self.reserve_final_turn_tokens,
-                    )
+            splice_budget_this_turn = (
+                min(self.answer_splice_tokens, max(0, raw_remaining_for_completion - remaining_for_completion - 3))
+                if self.answer_splice_tokens > 0
+                else 0
+            )
 
             # Enforce cancellable wall-clock deadline around model.generate() AND re-check deadline
             # INSIDE the worker right before entering model.generate() (closes Astra H11, H13 & Pass 9 M9.3).
             def _invoke_generate() -> ModelTurnOutput:
                 if time.monotonic() >= deadline_s:
                     raise TimeoutError("Wall-clock deadline expired before worker entered model.generate().")
+                if getattr(model, "supports_harness_v3_kwargs", False):
+                    return model.generate(  # type: ignore[call-arg]
+                        messages,
+                        remaining_tokens=remaining_for_completion,
+                        deadline_s=deadline_s,
+                        force_low_effort=sticky_low_effort,
+                        answer_splice_budget=splice_budget_this_turn,
+                    )
                 return model.generate(
                     messages,
                     remaining_tokens=remaining_for_completion,
@@ -669,6 +881,8 @@ class OrchestrationHarness:
                 )
 
             turns_used += 1
+            if out.spliced_answer and self.sticky_low_effort_after_truncation:
+                sticky_low_effort = True
             prompt_tokens_used += max(0, out.prompt_tokens)
             completion_tokens_used += max(0, out.completion_tokens)
             tokens_used = prompt_tokens_used + completion_tokens_used
@@ -776,37 +990,23 @@ class OrchestrationHarness:
 
                 if not _make_usage().is_exhausted(budget):
                     if is_length_truncated:
-                        # Keep recovery prompt compact (~900-1100 tokens total): omit redundant branch-reset
-                        # dumps so the recovery turn retains maximal completion budget!
+                        if self.sticky_low_effort_after_truncation:
+                            sticky_low_effort = True
                         messages = self._build_initial_messages(spec, memory=None, budget=budget)
                         draft_ctx = extract_truncation_draft_context(out.raw_text or "", max_chars=1400)
                         memory.last_truncation_draft = draft_ctx or None
-                        rem_budget_now = max(0, budget.max_tokens - tokens_used)
-                        rem_turns_now = max(0, budget.max_turns - turns_used)
-                        recovery_msg = (
-                            f"[LENGTH_TRUNCATED] Your previous turn ran out of length at {out.completion_tokens} tokens "
-                            f"inside thinking before emitting final Lean 4 code "
-                            f"(remaining episode budget: {rem_budget_now} tokens, turns left: {rem_turns_now}).\n"
-                            "Do NOT re-derive from scratch or deliberate further on uncertain Mathlib lemma names — "
-                            "Lean 4.36.0 will immediately return exact compiler errors and matching declaration names.\n"
-                        )
-                        if draft_ctx:
-                            recovery_msg += f"\n{draft_ctx}\n\n"
-                        recovery_msg += (
-                            "Immediately output ONLY a single concise, complete ```lean ... ``` code block starting with "
-                            "`import Spec` defining either `theorem Submission.proof : Spec.TargetStatement` or "
-                            "`theorem Submission.disproof : Spec.NegatedTargetStatement`."
+                        recovery_msg = build_truncation_recovery_message(
+                            completion_tokens=out.completion_tokens,
+                            remaining_budget=max(0, budget.max_tokens - tokens_used),
+                            remaining_turns=max(0, budget.max_turns - turns_used),
+                            draft_ctx=draft_ctx,
                         )
                         if turn_traces:
                             turn_traces[-1] = turn_traces[-1].model_copy(update={"feedback_message": recovery_msg})
                         messages.append({"role": "user", "content": recovery_msg})
                     else:
                         messages = self._build_initial_messages(spec, memory=memory, budget=budget)
-                        fallback_msg = (
-                            f"Budget remains ({reason_detail}). Premature prose termination is disabled. "
-                            "Submit a single Lean 4 code block defining either `theorem Submission.proof : Spec.TargetStatement` "
-                            "or `theorem Submission.disproof : Spec.NegatedTargetStatement`."
-                        )
+                        fallback_msg = build_no_code_fallback_message(reason_detail)
                         if turn_traces:
                             turn_traces[-1] = turn_traces[-1].model_copy(update={"feedback_message": fallback_msg})
                         messages.append({"role": "user", "content": fallback_msg})
@@ -966,22 +1166,19 @@ class OrchestrationHarness:
             memory.last_obstruction_full = obstruction
             memory.last_suggestions = suggestions or None
 
-            feedback = (
-                f"Trusted Lean 4 Grader rejected attempt ({grade.outcome}):\n{obstruction}\n\n"
-                "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
+            helper_block = (
+                f"Verified helper recorded (`{new_helper.helper_id}`: {new_helper.statement}):\n"
+                f"```lean\n{new_helper.lean_code}\n```"
+                if new_helper is not None
+                else ""
             )
-            if repeated_submission:
-                feedback += (
-                    "\n\n[REPEAT_DETECTED] Your submission repeated a previous failing Lean proof verbatim. "
-                    "Do NOT repeat it — change lemma names, tactic path, or test a counterexample."
-                )
-            if suggestions:
-                feedback += f"\n\nAvailable declarations in the allowed imports:\n{suggestions}"
-            if new_helper is not None:
-                feedback += (
-                    f"\n\nVerified helper recorded (`{new_helper.helper_id}`: {new_helper.statement}):\n"
-                    f"```lean\n{new_helper.lean_code}\n```"
-                )
+            feedback = build_lean_rejection_feedback(
+                outcome=str(grade.outcome),
+                obstruction=obstruction,
+                repeated_submission=repeated_submission,
+                suggestions=suggestions,
+                helper_block=helper_block,
+            )
             # Always record feedback diagnostics on every rejected turn (including branch-reset & final turns).
             if turn_traces:
                 turn_traces[-1] = turn_traces[-1].model_copy(update={"feedback_message": feedback})

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798060816.2382536,
+  "updated_at": 1798061120.9590003,
   "versions": [
     {
       "id": "v10",
@@ -7,10 +7,10 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 2098.7,
+      "elapsed_s": 2217.0,
       "total_steps": 32,
       "done_steps": 0,
-      "live_phase": "Step 1/73: training Evaluating the original model (134)",
+      "live_phase": "Step 1/73: waiting for evaluation Evaluating the original model (181)",
       "producer": {
         "published_version": 0,
         "in_flight_samples": 0,

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798069837.0476823,
+  "updated_at": 1798070142.076098,
   "versions": [
     {
       "id": "v10",
@@ -7,15 +7,15 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 10859.7,
+      "elapsed_s": 11285.8,
       "total_steps": 32,
       "done_steps": 5,
-      "live_phase": "Step 6/73: generating rollouts (27 done)",
+      "live_phase": "Step 6/73: generating rollouts (45 done, 2/8 groups)",
       "producer": {
         "published_version": 5,
-        "in_flight_samples": 14,
-        "rows_submitted": 98,
-        "rows_completed": 96,
+        "in_flight_samples": 19,
+        "rows_submitted": 101,
+        "rows_completed": 98,
         "rows_rejected": 56,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 2507484,
         "raw_samples": 744,
-        "verified_wins": 214,
-        "proved_wins": 104,
+        "verified_wins": 215,
+        "proved_wins": 105,
         "disproved_wins": 110,
         "avg_step_s": 2151.6
       },
@@ -178,7 +178,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 4
+          "count": 5
         },
         {
           "domain": "Real Analysis",

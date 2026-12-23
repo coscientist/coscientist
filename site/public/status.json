@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798031546.6504705,
+  "updated_at": 1798031851.6429453,
   "versions": [
     {
       "id": "v9",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798016441.65673,
-      "elapsed_s": 15051.7,
+      "elapsed_s": 15247.8,
       "total_steps": 16,
       "done_steps": 13,
-      "live_phase": "Step 14/40: generating rollouts (5 done)",
+      "live_phase": "Step 14/40: generating rollouts (81 done, 5/8 groups)",
       "producer": {
         "published_version": 13,
-        "in_flight_samples": 20,
-        "rows_submitted": 204,
-        "rows_completed": 201,
-        "rows_rejected": 97,
+        "in_flight_samples": 15,
+        "rows_submitted": 213,
+        "rows_completed": 210,
+        "rows_rejected": 101,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 5587420,
         "raw_samples": 1608,
-        "verified_wins": 295,
-        "proved_wins": 161,
+        "verified_wins": 296,
+        "proved_wins": 162,
         "disproved_wins": 134,
         "avg_step_s": 1156.5
       },
@@ -366,7 +366,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 36
+          "count": 37
         },
         {
           "domain": "Special Functions",

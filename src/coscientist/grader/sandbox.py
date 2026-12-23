@@ -89,10 +89,11 @@ def build_linux_bwrap_cmd(
     writable_dir: Path | None,
     read_allow_paths: list[Path],
     cwd: Path,
+    bwrap_bin: str = "bwrap",
 ) -> list[str]:
     """Build a real Linux bubblewrap (`bwrap`) isolation wrapper with `--unshare-net` and minimal mounts."""
     bwrap: list[str] = [
-        "bwrap",
+        bwrap_bin,
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
@@ -181,12 +182,14 @@ def _run_isolated_process(
         elif require_os_sandbox:
             raise SandboxUnavailableError("macOS sandbox-exec is unavailable and require_os_sandbox=True.")
     elif sys_name == "Linux":
-        if shutil.which("bwrap"):
+        bwrap_bin = shutil.which("bwrap")
+        if bwrap_bin:
             final_cmd = build_linux_bwrap_cmd(
                 inner_cmd=ulimit_cmd,
                 writable_dir=writable_dir,
                 read_allow_paths=read_allow_paths,
                 cwd=cwd,
+                bwrap_bin=bwrap_bin,
             )
             sandbox_backend = "linux-bwrap"
         elif require_os_sandbox:

@@ -8,11 +8,9 @@ Features:
   and automatic MoE R3 expert-route replay (`Inkling-2-Small` 594B/17B MoE).
 - Supports `--init-from-checkpoint <dcp_path>` to continue directly from `sft-v2`'s LoRA DCP!
 - Uses our real double-kernel-replaying Lean 4.36.0 `TrustedGrader` (with bounded 8-worker concurrency)
-  as the exact verifiable reward oracle:
+  as the exact pure binary verifiable reward oracle:
     +1.00 : kernel-verified PROVED (on true theorem) or DISPROVED (on false conjecture)
-    -0.50 : anti-sycophancy penalty (attempting `Submission.proof` on a false conjecture)
-    +0.10 : small structure bonus for valid `import Spec` single-claim Lean matching ground-truth direction
-     0.00 : malformed / truncated / unextractable / wrong-mode submission
+     0.00 : malformed / truncated / unextractable / wrong-direction / Lean compile failure (no partial shaping)
 - Dynamic reward-variance filtering (`has_reward_variance`) skips all-0 and all-1 groups automatically.
 - Strictly trains ONLY on disjoint `data/train_analysis_v2.jsonl` (asserts ZERO overlap with
   frozen `data/eval_analysis_v1.jsonl` before reserving any remote session!).
@@ -578,6 +576,11 @@ def make_lean_rollout_fn(
                         + "\n"
                     )
                     fh.flush()
+        if run is not None:
+            run.metadata = {
+                "ground_truth": str(row["ground_truth"]).upper(),
+                "problem_id": pid,
+            }
         return run
 
     return rollout_fn
@@ -840,11 +843,17 @@ def main() -> int:
     direction_log_path = out_dir / "direction_stats.jsonl"
 
     def _group_ground_truth(group: Any) -> str | None:
-        row_obj = getattr(group, "row", None)
-        if isinstance(row_obj, dict) and row_obj.get("ground_truth"):
-            return str(row_obj["ground_truth"]).upper()
+        for attr in ("row_meta", "row"):
+            row_obj = getattr(group, attr, None)
+            if isinstance(row_obj, dict) and row_obj.get("ground_truth"):
+                return str(row_obj["ground_truth"]).upper()
         if isinstance(group, dict) and group.get("ground_truth"):
             return str(group["ground_truth"]).upper()
+        run_meta = getattr(group, "run_metadata", None)
+        if isinstance(run_meta, list):
+            for rm in run_meta:
+                if isinstance(rm, dict) and rm.get("ground_truth"):
+                    return str(rm["ground_truth"]).upper()
         row_idx = getattr(group, "row_index", None)
         if isinstance(row_idx, int) and 0 <= row_idx < len(rl_rows):
             return str(rl_rows[row_idx].get("ground_truth", "")).upper()
@@ -930,8 +939,8 @@ def main() -> int:
                 if stop_state["target"] > 0 and st >= stop_state["target"]:
                     stop_state["dcp_saved_at_target"] = True
             progress(event, **fields)
-            if event in ("step_finished", "checkpoint_saved"):
-                _maybe_stop_at_target_step()
+            # Do NOT raise MaxAcceptedStepsReached inside progress_fn because Fireworks' safe_progress
+            # catches and disables progress reporting; guarded_dynamic_filter raises cleanly instead.
 
         _tracking_progress(
             "run_started",

@@ -285,10 +285,18 @@ def _load_rl_version(ver_id: str, label: str, run_dir: Path, eval_glob: str | No
                 sm = json.loads((ed / "summary.json").read_text(encoding="utf-8"))
             except Exception:
                 sm = {}
-            if sm.get("sft_eval") is not None:
-                eval_files = [
+            sft_eval_obj = sm.get("sft_eval")
+            if sft_eval_obj is not None:
+                eval_files: list[Path] = []
+                if isinstance(sft_eval_obj, dict) and sft_eval_obj.get("checkpoint_label"):
+                    labeled = ed / f"eval_{sft_eval_obj['checkpoint_label']}.jsonl"
+                    if labeled.is_file():
+                        eval_files.append(labeled)
+                non_b0 = [
                     ef for ef in sorted(ed.glob("eval_*.jsonl")) if ef.name != "eval_b0.jsonl"
                 ]
+                eval_files.extend(ef for ef in non_b0 if ver_id in ef.name and ef not in eval_files)
+                eval_files.extend(ef for ef in non_b0 if ef not in eval_files)
                 for ef in eval_files:
                     eval_summary = _load_eval_summary(ef)
                     if eval_summary:
@@ -372,19 +380,19 @@ def build_site_payload() -> dict[str, Any]:
             seen.add(ver_id)
 
     v8_dir = _latest_dir("rlvr-v8-*")
-    _add("v8", _load_rl_version("v8", "v8", v8_dir, eval_glob="eval-v8-*") if v8_dir else None)
+    _add("v8", _load_rl_version("v8", "v8", v8_dir, eval_glob="eval-v8-20*") if v8_dir else None)
 
     v7_dir = _latest_dir("rlvr-v7-*")
-    _add("v7", _load_rl_version("v7", "v7", v7_dir, eval_glob="eval-v7-*") if v7_dir else None)
+    _add("v7", _load_rl_version("v7", "v7", v7_dir, eval_glob="eval-v7-20*") if v7_dir else None)
 
     v6_dir = _latest_dir("rlvr-v6-*")
-    _add("v6", _load_rl_version("v6", "v6", v6_dir, eval_glob="eval-v6-*") if v6_dir else None)
+    _add("v6", _load_rl_version("v6", "v6", v6_dir, eval_glob="eval-v6-20*") if v6_dir else None)
 
     v5_dir = _latest_dir("rlvr-v5-*")
-    _add("v5", _load_rl_version("v5", "v5", v5_dir, eval_glob="eval-v5-*") if v5_dir else None)
+    _add("v5", _load_rl_version("v5", "v5", v5_dir, eval_glob="eval-v5-20*") if v5_dir else None)
 
     v4_dir = _latest_dir("rlvr-v4-*")
-    _add("v4", _load_rl_version("v4", "v4", v4_dir, eval_glob="eval-v4-*") if v4_dir else None)
+    _add("v4", _load_rl_version("v4", "v4", v4_dir, eval_glob="eval-v4-20*") if v4_dir else None)
 
     for args in (
         ("base-clean", "Base Clean", "Base", _latest_dir("b0-clean-e06-*"), "eval_b0.jsonl"),

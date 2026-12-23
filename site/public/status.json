@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798027714.3420749,
+  "updated_at": 1798028018.0872033,
   "versions": [
     {
       "id": "v9",
@@ -10,21 +10,21 @@
       "elapsed_s": 10503.7,
       "total_steps": 16,
       "done_steps": 9,
-      "live_phase": "Step 10/40: generating rollouts (122 done, 4/8 groups)",
+      "live_phase": "Step 10/40: generating rollouts (133 done, 6/8 groups)",
       "producer": {
         "published_version": 9,
-        "in_flight_samples": 6,
-        "rows_submitted": 156,
-        "rows_completed": 153,
-        "rows_rejected": 76,
+        "in_flight_samples": 11,
+        "rows_submitted": 158,
+        "rows_completed": 156,
+        "rows_rejected": 78,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3945035,
         "raw_samples": 1120,
-        "verified_wins": 280,
-        "proved_wins": 150,
+        "verified_wins": 283,
+        "proved_wins": 153,
         "disproved_wins": 130,
         "avg_step_s": 1148.2
       },
@@ -266,7 +266,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 31
+          "count": 34
         },
         {
           "domain": "Calculus",

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798025277.6102576,
+  "updated_at": 1798025582.3808253,
   "versions": [
     {
       "id": "v9",
@@ -10,21 +10,21 @@
       "elapsed_s": 8338.4,
       "total_steps": 16,
       "done_steps": 8,
-      "live_phase": "Step 9/40: generating rollouts (85 done, 6/8 groups) Evaluating the model after step 8 (57)",
+      "live_phase": "Step 9/40: generating rollouts (104 done, 7/8 groups) Evaluating the model after step 8 (105)",
       "producer": {
         "published_version": 8,
-        "in_flight_samples": 10,
-        "rows_submitted": 137,
-        "rows_completed": 135,
-        "rows_rejected": 65,
+        "in_flight_samples": 8,
+        "rows_submitted": 139,
+        "rows_completed": 138,
+        "rows_rejected": 67,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3548477,
         "raw_samples": 1000,
-        "verified_wins": 243,
-        "proved_wins": 131,
+        "verified_wins": 244,
+        "proved_wins": 132,
         "disproved_wins": 112,
         "avg_step_s": 1020.0
       },
@@ -245,7 +245,7 @@
         },
         {
           "domain": "Calculus",
-          "count": 21
+          "count": 22
         },
         {
           "domain": "Special Functions",

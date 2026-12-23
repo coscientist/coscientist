@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798035869.899973,
+  "updated_at": 1798036174.164368,
   "versions": [
     {
       "id": "v9",
@@ -547,23 +547,23 @@
       ],
       "eval": {
         "n": 32,
-        "solved": 29,
-        "solve_rate": 0.9062,
+        "solved": 27,
+        "solve_rate": 0.8438,
         "proved_ok": 16,
         "proved_n": 19,
         "proved_rate": 0.8421,
-        "disproved_ok": 13,
+        "disproved_ok": 11,
         "disproved_n": 13,
-        "disproved_rate": 1.0,
+        "disproved_rate": 0.8462,
         "mathlib5_ok": 2,
         "mathlib5_n": 5,
         "sycophancy": 0,
-        "malformed_turns": 4,
-        "total_turns": 54,
-        "malformed_rate": 0.0741,
-        "multi_turn_recoveries": 9,
-        "avg_tokens": 4907,
-        "avg_wall_s": 53.1
+        "malformed_turns": 8,
+        "total_turns": 63,
+        "malformed_rate": 0.127,
+        "multi_turn_recoveries": 12,
+        "avg_tokens": 5545,
+        "avg_wall_s": 53.6
       }
     },
     {

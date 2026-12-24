@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798118390.751665,
+  "updated_at": 1798118695.2303412,
   "versions": [
     {
       "id": "v10",
@@ -10,21 +10,21 @@
       "elapsed_s": 59607.3,
       "total_steps": 32,
       "done_steps": 31,
-      "live_phase": "Step 32/73: generating rollouts (47 done, 1/8 groups)",
+      "live_phase": "Step 32/73: generating rollouts (82 done, 3/8 groups)",
       "producer": {
         "published_version": 31,
-        "in_flight_samples": 17,
-        "rows_submitted": 575,
-        "rows_completed": 571,
-        "rows_rejected": 322,
+        "in_flight_samples": 6,
+        "rows_submitted": 578,
+        "rows_completed": 577,
+        "rows_rejected": 326,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 16197282,
         "raw_samples": 4536,
-        "verified_wins": 682,
-        "proved_wins": 372,
+        "verified_wins": 683,
+        "proved_wins": 373,
         "disproved_wins": 310,
         "avg_step_s": 1912.8
       },
@@ -816,7 +816,7 @@
         },
         {
           "domain": "Topology",
-          "count": 73
+          "count": 74
         },
         {
           "domain": "Calculus",

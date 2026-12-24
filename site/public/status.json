@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798095893.6968665,
+  "updated_at": 1798096198.4049008,
   "versions": [
     {
       "id": "v10",
@@ -10,12 +10,12 @@
       "elapsed_s": 36459.0,
       "total_steps": 32,
       "done_steps": 18,
-      "live_phase": "Step 19/73: generating rollouts (98 done, 4/8 groups)",
+      "live_phase": "Step 19/73: generating rollouts (117 done, 7/8 groups)",
       "producer": {
         "published_version": 18,
-        "in_flight_samples": 14,
-        "rows_submitted": 339,
-        "rows_completed": 336,
+        "in_flight_samples": 3,
+        "rows_submitted": 340,
+        "rows_completed": 339,
         "rows_rejected": 188,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 9273937,
         "raw_samples": 2600,
-        "verified_wins": 636,
-        "proved_wins": 331,
+        "verified_wins": 637,
+        "proved_wins": 332,
         "disproved_wins": 305,
         "avg_step_s": 1991.6
       },
@@ -487,7 +487,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 83
+          "count": 84
         },
         {
           "domain": "Topology",

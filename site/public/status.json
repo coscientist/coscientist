@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798086569.5646193,
+  "updated_at": 1798086874.393217,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 27882.9,
+      "elapsed_s": 28153.3,
       "total_steps": 32,
       "done_steps": 16,
-      "live_phase": "Saving checkpoint (step 16) Evaluating the model after step 16",
+      "live_phase": "Step 17/73: generating rollouts (26 done, 1/8 groups) Evaluating the model after step 16 (11)",
       "producer": {
         "published_version": 16,
-        "in_flight_samples": 16,
-        "rows_submitted": 301,
-        "rows_completed": 299,
-        "rows_rejected": 171,
+        "in_flight_samples": 13,
+        "rows_submitted": 304,
+        "rows_completed": 301,
+        "rows_rejected": 172,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 8271562,
         "raw_samples": 2392,
-        "verified_wins": 629,
-        "proved_wins": 325,
+        "verified_wins": 630,
+        "proved_wins": 326,
         "disproved_wins": 304,
         "avg_step_s": 1736.3
       },
@@ -437,7 +437,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 81
+          "count": 82
         },
         {
           "domain": "Topology",

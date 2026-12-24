@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import math
+import os
 import re
 import subprocess
 import time
@@ -325,6 +326,86 @@ def build_no_code_fallback_message(reason_detail: str) -> str:
     )
 
 
+def extract_lean_v4_hints(obstruction: str, cleaned_stderr: str = "") -> str:
+    """Deterministic Harness V4 diagnostic hints for the 5 high-frequency failure signatures
+    identified in Opus 5.6's v10->v11 forensic audit (covering 59/140 losses).
+    Shared identically by eval, probe, and RLVR trainer."""
+    combined = f"{obstruction or ''}\n{cleaned_stderr or ''}"
+    low = combined.lower()
+    hints: list[str] = []
+
+    # 1. Opaque Spec.TargetStatement / Spec.NegatedTargetStatement
+    if ("spec.targetstatement" in low or "spec.negatedtargetstatement" in low) and any(
+        tok in low
+        for tok in (
+            "failed to synthesize",
+            "intro",
+            "push_neg",
+            "not a function",
+            "expected a",
+            "unfold",
+            "type mismatch",
+            "tactic 'intro",
+            "did not make progress",
+        )
+    ):
+        hints.append(
+            "Opaque goal wrapper: start your tactic proof with `unfold Spec.TargetStatement` "
+            "(or `unfold Spec.NegatedTargetStatement Spec.TargetStatement; push_neg` for a disproof) "
+            "before `intro`/`rcases`."
+        )
+
+    # 2. Renamed Mathlib 4.36 lemmas
+    renamed_hits: list[str] = []
+    for old_nm, new_nm in (
+        ("div_lt_iff", "div_lt_iff₀"),
+        ("lt_div_iff", "lt_div_iff₀"),
+        ("div_le_iff", "div_le_iff₀"),
+        ("le_div_iff", "le_div_iff₀"),
+        ("abs_add", "abs_add_le"),
+        ("norm_add", "norm_add_le"),
+        ("mul_div_cancel", "mul_div_cancel_right₀"),
+        ("div_mul_cancel", "div_mul_cancel₀"),
+        ("Real.pi_gt_three", "Real.two_le_pi (or Real.pi_gt_d2 / Real.pi_pos)"),
+    ):
+        if re.search(rf"`(?:[A-Za-z0-9_]+\.)?{re.escape(old_nm)}`", combined):
+            renamed_hits.append(f"`{old_nm}` -> `{new_nm}`")
+    if renamed_hits:
+        hints.append("Mathlib 4.36.0 renamed lemmas: " + ", ".join(renamed_hits[:4]) + ".")
+
+    # 3. Missing `open` declarations for common Analysis/Topology symbols
+    need_open: list[str] = []
+    if any(tok in combined for tok in ("`𝓝`", "unknown token '𝓝'", "invalid dotted identifier notation", "nhds")):
+        if "𝓝" in combined and ("unknown" in low or "expected" in low or "unexpected token" in low):
+            need_open.append("`open scoped Topology`")
+    if any(tok in combined for tok in ("`Tendsto`", "`atTop`", "`atBot`", "`Filter`")):
+        need_open.append("`open Filter`")
+    if any(tok in combined for tok in ("`Ioi`", "`Icc`", "`Ioo`", "`Iic`", "`Ici`", "`Ico`")):
+        need_open.append("`open Set`")
+    if "`π`" in combined or "unexpected token 'π'" in low:
+        need_open.append("`open scoped Real` (or use `Real.pi`)")
+    if need_open:
+        dedup_open = list(dict.fromkeys(need_open))
+        hints.append("Missing namespace opens: add " + ", ".join(dedup_open) + " right after `import Spec`.")
+
+    # 4. Forbidden `sorry` / `admit`
+    if "sorry" in low or "admit" in low:
+        hints.append(
+            "Do NOT submit `sorry` or `admit` placeholders — complete every subgoal or pivot to a simpler "
+            "self-contained algebraic/elementary proof."
+        )
+
+    # 5. Nested `|...|` parsed as Boolean `||`
+    if "||" in combined or ("bool" in low and "|" in combined and ("abs" in low or "real" in low)):
+        hints.append(
+            "Adjacent bars `||` are parsed as Boolean OR in Lean 4; write `| |x| - |y| |` with spaces or `abs (abs x - abs y)`."
+        )
+
+    if not hints:
+        return ""
+    return "Lean 4.36 diagnostic hints:\n" + "\n".join(f"- {h}" for h in hints)
+
+
 def build_lean_rejection_feedback(
     *,
     outcome: str,
@@ -333,11 +414,14 @@ def build_lean_rejection_feedback(
     suggestions: str = "",
     helper_block: str = "",
 ) -> str:
-    """Shared Harness V3 Lean compiler rejection feedback."""
+    """Shared Harness V4 Lean compiler rejection feedback (includes deterministic V4 hints)."""
     feedback = (
         f"Trusted Lean 4 Grader rejected attempt ({outcome}):\n{obstruction}\n\n"
         "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
     )
+    v4_hints = extract_lean_v4_hints(obstruction)
+    if v4_hints:
+        feedback += f"\n\n{v4_hints}"
     if repeated_submission:
         feedback += (
             "\n\n[REPEAT_DETECTED] Your submission repeated a previous failing Lean proof verbatim. "
@@ -515,7 +599,9 @@ SYSTEM_PROMPT_PERSISTENT = (
 _TEMP_PATH_RE = re.compile(r"(?:/private)?/(?:var/folders|tmp)/[^\s:]+/(Candidate\.lean):")
 _UNKNOWN_IDENT_RE = re.compile(r"Unknown (?:identifier|constant) `([^`]+)`")
 _LEMMA_SUGGEST_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
+_SUGGEST_LEAN_ENV_CACHE: dict[str, tuple[str, str]] = {}
 _REPO_ROOT_HARNESS = Path(__file__).resolve().parents[2]
+_DIAG_HEADER_RE = re.compile(r"(?m)^(?=[^\n]+:\d+:\d+:\s*(?:error|warning|info)\b)")
 
 
 def opaque_problem_id(problem_id: str) -> str:
@@ -525,14 +611,59 @@ def opaque_problem_id(problem_id: str) -> str:
 
 
 def _clean_lean_stderr(stderr: str, max_chars: int = 2000) -> str:
+    """Strip temp paths and prioritize `error:` diagnostics BEFORE `warning:` deprecation spam (Harness V4)."""
     cleaned = _TEMP_PATH_RE.sub(r"\1:", stderr.strip())
+    if not cleaned:
+        return ""
+    blocks = [b.strip() for b in _DIAG_HEADER_RE.split(cleaned) if b.strip()]
+    if len(blocks) > 1:
+        errors: list[str] = []
+        others: list[str] = []
+        warnings: list[str] = []
+        for blk in blocks:
+            first_line = blk.splitlines()[0]
+            if re.search(r":\d+:\d+:\s*error\b", first_line):
+                errors.append(blk)
+            elif re.search(r":\d+:\d+:\s*warning\b", first_line):
+                warnings.append(blk)
+            else:
+                others.append(blk)
+        if errors:
+            cleaned = "\n".join(errors + others + warnings)
     if len(cleaned) > max_chars:
         return cleaned[:max_chars] + "\n...[truncated]"
     return cleaned
 
 
-def _suggest_lemmas_for_unknowns(imports: Sequence[str], stderr: str, *, timeout_s: float = 10.0) -> str:
-    """When Lean reports unknown identifiers, return matching real declarations from the Spec's allowed imports."""
+def _resolve_suggest_lean_env(lean_dir: Path) -> tuple[str, str] | None:
+    """Resolve `(lean_bin, LEAN_PATH)` once per process to bypass per-call `lake env` overhead (~840 MB saved/call)."""
+    key = str(lean_dir)
+    if key in _SUGGEST_LEAN_ENV_CACHE:
+        return _SUGGEST_LEAN_ENV_CACHE[key]
+    try:
+        proc = subprocess.run(
+            ["lake", "env", "sh", "-c", 'printf "%s\\n%s\\n" "$(which lean)" "$LEAN_PATH"'],
+            cwd=str(lean_dir),
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+        )
+        if proc.returncode == 0:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2 and Path(lines[0]).is_file():
+                _SUGGEST_LEAN_ENV_CACHE[key] = (lines[0], lines[1])
+                return _SUGGEST_LEAN_ENV_CACHE[key]
+    except Exception:
+        pass
+    return None
+
+
+def _suggest_lemmas_for_unknowns(imports: Sequence[str], stderr: str, *, timeout_s: float = 15.0) -> str:
+    """When Lean reports unknown identifiers, return matching real declarations from the Spec's allowed imports.
+    Harness V4 fixes:
+    - Uses direct cached `lean --run` with `LEAN_PATH` (avoids per-call `lake env` RAM/lock overhead).
+    - NEVER caches failed/timed-out lookups as permanent empty hints (closes Opus 5.6 harness.py:561 bug).
+    """
     unknowns: list[str] = []
     for m in _UNKNOWN_IDENT_RE.finditer(stderr):
         ident = m.group(1).strip()
@@ -547,19 +678,36 @@ def _suggest_lemmas_for_unknowns(imports: Sequence[str], stderr: str, *, timeout
     lean_dir = _REPO_ROOT_HARNESS / "lean"
     if not script.is_file() or not lean_dir.is_dir():
         return ""
+    resolved = _resolve_suggest_lean_env(lean_dir)
     try:
-        proc = subprocess.run(
-            ["lake", "env", "lean", "--run", str(script), ",".join(imports), *unknowns[:3]],
-            cwd=str(lean_dir),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        out = proc.stdout.strip() if proc.returncode == 0 else ""
+        if resolved is not None:
+            lean_bin, lean_path = resolved
+            env = dict(os.environ)
+            env["LEAN_PATH"] = lean_path
+            proc = subprocess.run(
+                [lean_bin, "--run", str(script), ",".join(imports), *unknowns[:3]],
+                cwd=str(lean_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        else:
+            proc = subprocess.run(
+                ["lake", "env", "lean", "--run", str(script), ",".join(imports), *unknowns[:3]],
+                cwd=str(lean_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        if proc.returncode == 0:
+            out = proc.stdout.strip()
+            _LEMMA_SUGGEST_CACHE[key] = out
+            return out
+        return ""
     except Exception:
-        out = ""
-    _LEMMA_SUGGEST_CACHE[key] = out
-    return out
+        # Never cache timeouts or transient subprocess errors as permanent empty hints!
+        return ""
 
 
 class OrchestrationHarness:

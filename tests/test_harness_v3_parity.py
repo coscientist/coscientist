@@ -270,19 +270,119 @@ def test_balance_loss_segments_caps_losing_episodes_to_two_segments() -> None:
         "was_truncated": trunc,
     }
     entries = [mk_seg(10, trunc=False), mk_seg(20, trunc=True), mk_seg(30, trunc=False), mk_seg(40, trunc=False)]
-    loss_segs = tito.finalize_episode_segments(
-        entries, final_reward=0.0, drop_truncated_segments_on_win=True, balance_loss_segments=True
+    # Legacy v10 mode: keeps first truncated + final on loss, all clean on win
+    loss_v10 = tito.finalize_episode_segments(
+        entries, final_reward=0.0, drop_truncated_segments_on_win=True, balance_loss_segments=True, credit_mode="v10"
     )
-    assert len(loss_segs) == 2
-    # Must keep the first truncated segment (tok=20) and the final segment (tok=40)!
-    assert loss_segs[0].tokens[-2:] == [20, 21]
-    assert loss_segs[1].tokens[-2:] == [40, 41]
+    assert len(loss_v10) == 2
+    assert loss_v10[0].tokens[-2:] == [20, 21]
+    assert loss_v10[1].tokens[-2:] == [40, 41]
 
-    win_segs = tito.finalize_episode_segments(
-        entries, final_reward=1.0, drop_truncated_segments_on_win=True, balance_loss_segments=True
+    win_v10 = tito.finalize_episode_segments(
+        entries, final_reward=1.0, drop_truncated_segments_on_win=True, balance_loss_segments=True, credit_mode="v10"
     )
-    assert len(win_segs) == 3  # dropped only the truncated segment (tok=20)
-    assert all(s.tokens[-2:] != [20, 21] for s in win_segs)
+    assert len(win_v10) == 3
+    assert all(s.tokens[-2:] != [20, 21] for s in win_v10)
+
+    # New v11 `last2_clean` mode (Opus 5.6 P2): keeps last 2 clean segments on both wins & losses (trunc ONLY when no clean seg)
+    loss_v11 = tito.finalize_episode_segments(
+        entries, final_reward=0.0, drop_truncated_segments_on_win=True, balance_loss_segments=True, credit_mode="last2_clean"
+    )
+    assert len(loss_v11) == 2
+    assert loss_v11[0].tokens[-2:] == [30, 31]
+    assert loss_v11[1].tokens[-2:] == [40, 41]
+
+    win_v11 = tito.finalize_episode_segments(
+        entries, final_reward=1.0, drop_truncated_segments_on_win=True, balance_loss_segments=True, credit_mode="last2_clean"
+    )
+    assert len(win_v11) == 2
+    assert win_v11[0].tokens[-2:] == [30, 31]
+    assert win_v11[1].tokens[-2:] == [40, 41]
+
+    loss_only_trunc = tito.finalize_episode_segments(
+        [mk_seg(20, trunc=True)], final_reward=0.0, credit_mode="last2_clean"
+    )
+    assert len(loss_only_trunc) == 1 and loss_only_trunc[0].tokens[-2:] == [20, 21]
+
+
+def test_harness_v4_errors_before_warnings_and_diagnostic_hints() -> None:
+    from coscientist.harness import _clean_lean_stderr, build_lean_rejection_feedback, extract_lean_v4_hints
+    from coscientist.quarantine import SEMANTIC_EVAL_DENYLIST_IDS
+
+    # 1. Errors MUST appear before deprecation warnings even under truncation
+    raw = (
+        "Candidate.lean:1:1: warning: `push_neg` has been deprecated.\n" + ("w" * 1800) + "\n"
+        "Candidate.lean:14:2: error: Unknown identifier `div_lt_iff`\n"
+    )
+    cleaned = _clean_lean_stderr(raw, max_chars=400)
+    assert cleaned.startswith("Candidate.lean:14:2: error:")
+    assert "Unknown identifier `div_lt_iff`" in cleaned
+
+    # 2. All 5 deterministic Harness V4 signatures
+    h1 = extract_lean_v4_hints("tactic 'intro' failed on Spec.TargetStatement")
+    assert "unfold Spec.TargetStatement" in h1
+
+    h2 = extract_lean_v4_hints("Unknown identifier `div_lt_iff` and `abs_add`")
+    assert "div_lt_iff₀" in h2 and "abs_add_le" in h2
+
+    h3 = extract_lean_v4_hints("Unknown identifier `Tendsto` and `Ioi` and `𝓝`")
+    assert "open Filter" in h3 and "open Set" in h3 and "open scoped Topology" in h3
+
+    h4 = extract_lean_v4_hints("Candidate emitted `declaration uses 'sorry'` compiler warning.")
+    assert "sorry" in h4.lower()
+
+    h5 = extract_lean_v4_hints("error: unexpected token '||'; expected Bool")
+    assert "Boolean OR" in h5
+
+    fb = build_lean_rejection_feedback(outcome="REJECTED", obstruction="Unknown identifier `div_lt_iff`")
+    assert "div_lt_iff₀" in fb
+
+    # 3. Semantic duplicates identified by Opus 5.6 are permanently denylisted
+    assert "false_v10_strict_dist_shrink_has_fixed_point" in SEMANTIC_EVAL_DENYLIST_IDS
+    assert "prove_v10_exp_weighted_am_gm_strict" in SEMANTIC_EVAL_DENYLIST_IDS
+
+
+def test_interleaved_eval_chunk_summary_merge() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_and_eval_free_sft.py"
+    spec = importlib.util.spec_from_file_location("sft_mod_test", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    c1 = {
+        "n_unique_problems": 2,
+        "problems_solved_any": 1,
+        "n_total": 4,
+        "solved_total": 2,
+        "proved_correct": 2,
+        "proved_total": 4,
+        "disproved_correct": 0,
+        "disproved_total": 0,
+        "first_attempt_direction_correct": 4,
+        "total_tokens": 10000,
+        "solved_by_id": {"p1": True, "p2": False},
+        "pass_rate_by_id": {"p1": 1.0, "p2": 0.0},
+    }
+    c2 = {
+        "n_unique_problems": 1,
+        "problems_solved_any": 1,
+        "n_total": 2,
+        "solved_total": 1,
+        "proved_correct": 0,
+        "proved_total": 0,
+        "disproved_correct": 1,
+        "disproved_total": 2,
+        "first_attempt_direction_correct": 2,
+        "total_tokens": 5000,
+        "solved_by_id": {"d1": True},
+        "pass_rate_by_id": {"d1": 0.5},
+    }
+    merged = mod._merge_eval_chunk_summaries("v11-step16", [c1, c2])
+    assert merged["checkpoint_label"] == "v11-step16"
+    assert merged["n_total"] == 6 and merged["solved_total"] == 3 and merged["solve_rate"] == 0.5
+    assert merged["n_unique_problems"] == 3 and merged["problems_solved_any"] == 2
+    assert merged["proved_correct"] == 2 and merged["disproved_correct"] == 1
+    assert merged["avg_tokens_per_problem"] == 2500.0
+    assert merged["pass_rate_by_id"] == {"p1": 1.0, "p2": 0.0, "d1": 0.5}
 
 
 def test_compute_turn_splice_budget_never_overruns_and_handles_lean_label() -> None:

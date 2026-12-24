@@ -1,9 +1,11 @@
 import Lean
 open Lean Meta
 
-/-- Fast Lean 4.36.0 declaration lookup strictly over a Spec's allowed `imports` (<5s!).
-    Fixes longest-token anchor blindness (e.g. `Real.pi_gt_three` now surfaces `Real.two_le_pi` /
-    `Real.pi_gt_d2` / `Real.pi_gt_314`, and `div_lt_iff` surfaces `div_lt_iff₀`). -/
+/-- Fast Lean 4.36.0 declaration lookup strictly over a Spec's allowed `imports` (Harness V4).
+    - Splits camelCase identifiers (e.g. `strictConvexOn_exp` -> `strict`, `convex`, `exp`).
+    - Weights distinctive/longer tokens higher and drops `shortBonus` (which wrongly promoted `Real.exp`).
+    - Explicit Mathlib 4.36 alias table so renamed lemmas (`div_lt_iff` -> `div_lt_iff₀`,
+      `abs_add` -> `abs_add_le`, `Real.pi_gt_three` -> `Real.two_le_pi`, etc.) rank #1. -/
 private def hasSubstr (haystack needle : String) : Bool :=
   !needle.isEmpty && (haystack.splitOn needle).length > 1
 
@@ -23,8 +25,28 @@ private def isOrderTok (t : String) : Bool :=
   t == "one" || t == "two" || t == "three" || t == "four" || t == "zero" ||
   t == "d2" || t == "314"
 
+private def splitCamelChunk (s : String) : List String :=
+  let rec go (cs : List Char) (cur : List Char) (acc : List String) : List String :=
+    match cs with
+    | [] =>
+      let acc := if cur.isEmpty then acc else (String.ofList cur.reverse) :: acc
+      acc.reverse
+    | c :: rest =>
+      if c.isUpper && !cur.isEmpty then
+        let prev := cur.head!
+        if prev.isLower || prev.isDigit then
+          go rest [c.toLower] ((String.ofList cur.reverse) :: acc)
+        else
+          go rest (c.toLower :: cur) acc
+      else
+        go rest (c.toLower :: cur) acc
+  go s.toList [] []
+
 private def splitTokens (s : String) : List String :=
-  ((s.replace "." "_").splitOn "_").map String.toLower |>.filter (fun t => t.length >= 2)
+  let rawParts := ((s.replace "." "_").splitOn "_").filter (!·.isEmpty)
+  let expanded := rawParts.flatMap splitCamelChunk
+  let lowered := rawParts.map String.toLower
+  (expanded ++ lowered).eraseDups.filter (fun t => t.length >= 2)
 
 private def queryNamespacePrefix (q : String) : String :=
   match q.splitOn "." with
@@ -32,31 +54,66 @@ private def queryNamespacePrefix (q : String) : String :=
   | _ => ""
 
 private def stemMatch (a b : String) : Bool :=
-  a == b || (a.length >= 3 && b.length >= 3 && (a.startsWith b || b.startsWith a))
+  a == b || (a.length >= 4 && b.length >= 4 && (a.startsWith b || b.startsWith a))
 
-private def scoreName (cand : String) (qRaw : String) (qNs : String) (qToks : List String) (coreToks : List String) (qHasOrder : Bool) : Nat :=
+private def aliasTargets (qRaw : String) : List String :=
+  let ql := qRaw.toLower
+  let qBase := match ql.splitOn "." with | [] => ql | parts => parts.getLast!
+  match qBase with
+  | "div_lt_iff" => ["div_lt_iff₀"]
+  | "lt_div_iff" => ["lt_div_iff₀"]
+  | "div_le_iff" => ["div_le_iff₀"]
+  | "le_div_iff" => ["le_div_iff₀"]
+  | "div_eq_iff" => ["div_eq_iff_of_ne_zero", "div_eq_iff"]
+  | "abs_add" => ["abs_add_le"]
+  | "norm_add" => ["norm_add_le"]
+  | "mul_div_cancel" => ["mul_div_cancel_right₀", "mul_div_cancel_left₀"]
+  | "div_mul_cancel" => ["div_mul_cancel₀"]
+  | "pi_gt_three" => ["Real.two_le_pi", "Real.pi_gt_d2", "Real.pi_gt_314", "Real.pi_pos"]
+  | "pi_lt_four" => ["Real.pi_lt_four", "Real.pi_le_four", "Real.pi_lt_d2"]
+  | "strictconvexon_exp" => ["strictConvexOn_of_slope_strict_mono_adjacent", "strictConvexOn_of_deriv2_pos", "strictConvexOn_exp"]
+  | "strictconcaveon_log" | "strictconcaveon_log_ioi" => ["strictConcaveOn_of_slope_strict_anti_adjacent", "strictConcaveOn_of_deriv2_neg", "strictConcaveOn_log_Ioi"]
+  | "convexon_abs" => ["convexOn_univ_abs", "convexOn_abs", "ConvexOn"]
+  | _ => []
+
+private def tokWeight (t : String) : Nat :=
+  if t.length >= 7 then 20
+  else if t.length >= 5 then 16
+  else 12
+
+private def scoreName (cand : String) (qRaw : String) (qNs : String) (qToks : List String) (coreToks : List String) (qHasOrder : Bool) (aliases : List String) : Nat :=
   let cl := cand.toLower
   let ql := qRaw.toLower
   let qBase := match ql.splitOn "." with | [] => ql | parts => parts.getLast!
   let cToks := splitTokens cand
+  let aliasBonus :=
+    if aliases.any (fun a =>
+      let al := a.toLower
+      cl == al || cl.endsWith ("." ++ al)) then 120
+    else if aliases.any (fun a => hasSubstr cl a.toLower) then 65
+    else 0
   let exactPrefix := if cl.startsWith ql then 24 else 0
-  let exactSub := if hasSubstr cl ql then 40 else if qBase.length >= 4 && hasSubstr cl qBase then 32 else 0
+  let exactSub :=
+    if cl == ql || cl.endsWith ("." ++ qBase) then 55
+    else if hasSubstr cl ql then 40
+    else if qBase.length >= 4 && hasSubstr cl qBase then 32
+    else 0
   let nsBonus :=
-    if !qNs.isEmpty && (cl.startsWith (qNs ++ ".") || hasSubstr cl ("." ++ qNs ++ ".")) then 10 else 0
+    if !qNs.isEmpty && (cl.startsWith (qNs ++ ".") || hasSubstr cl ("." ++ qNs ++ ".")) then 8 else 0
   let coreOverlap := coreToks.foldl (fun acc qt =>
-    if cToks.any (fun ct => ct == qt) then acc + 14
-    else if cToks.any (fun ct => stemMatch ct qt) then acc + 10
-    else if qt.length >= 3 && hasSubstr cl qt then acc + 5
+    let w := tokWeight qt
+    if cToks.any (fun ct => ct == qt) then acc + w
+    else if cToks.any (fun ct => stemMatch ct qt) then acc + (w * 3) / 4
+    else if qt.length >= 4 && hasSubstr cl qt then acc + w / 3
     else acc) 0
   let otherOverlap := qToks.foldl (fun acc qt =>
     if coreToks.contains qt then acc
     else if cToks.any (fun ct => ct == qt) then acc + 3
     else acc) 0
   let orderSynergy :=
-    if qHasOrder && coreOverlap >= 10 && cToks.any isOrderTok then 6 else 0
-  let shortBonus := if cand.length < 40 then 4 else if cand.length < 60 then 2 else 0
+    if qHasOrder && coreOverlap >= 12 && cToks.any isOrderTok then 6 else 0
   let privatePenalty := if hasSubstr cl "aux" || hasSubstr cl "private" then 0 else 2
-  exactPrefix + exactSub + nsBonus + coreOverlap + otherOverlap + orderSynergy + shortBonus + privatePenalty
+  aliasBonus + exactPrefix + exactSub + nsBonus + coreOverlap + otherOverlap + orderSynergy + privatePenalty
 
 def main (args : List String) : IO Unit := do
   let importsArg :: queries := args | return
@@ -70,11 +127,12 @@ def main (args : List String) : IO Unit := do
   for q in queries.take 3 do
     let qToks := splitTokens q
     let qNs := queryNamespacePrefix q
+    let aliases := aliasTargets q
     let infoToks := qToks.filter (fun t => !isStopword t)
     let specificToks := infoToks.filter (fun t => !isGenericNamespace t)
     let coreToks := if specificToks.isEmpty then infoToks else specificToks
     let coreToks := if coreToks.isEmpty then qToks else coreToks
-    if coreToks.isEmpty then continue
+    if coreToks.isEmpty && aliases.isEmpty then continue
     let qHasOrder := qToks.any isOrderTok
     let bestRef ← IO.mkRef (#[] : Array (Nat × Name))
     env.constants.map₁.forM fun nm ci => do
@@ -83,13 +141,13 @@ def main (args : List String) : IO Unit := do
         | .thmInfo _ | .defnInfo _ =>
           let ns := nm.toString
           let nl := ns.toLower
-          -- Match any distinctive core token instead of only the longest token!
-          let hitsCore := coreToks.any (fun t =>
+          let hitsAlias := aliases.any (fun a => hasSubstr nl a.toLower)
+          let hitsCore := hitsAlias || coreToks.any (fun t =>
             if t.length >= 3 then hasSubstr nl t
             else (splitTokens ns).any (fun ct => ct == t))
           if hitsCore then
-            let s := scoreName ns q qNs qToks coreToks qHasOrder
-            if s >= 14 then
+            let s := scoreName ns q qNs qToks coreToks qHasOrder aliases
+            if s >= 16 then
               bestRef.modify (·.push (s, nm))
         | _ => pure ()
     let best ← bestRef.get

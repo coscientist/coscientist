@@ -57,8 +57,11 @@ def main() -> int:
 
     data_dir = REPO_ROOT / "data"
     eval_paths = [data_dir / fn for fn in DEFAULT_FROZEN_EVAL_FILENAMES] + [args.probe_jsonl]
-    if args.sealed_v4_jsonl.is_file():
-        eval_paths.append(args.sealed_v4_jsonl)
+    if not args.sealed_v4_jsonl.is_file() or args.sealed_v4_jsonl.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"Fail-closed quarantine: required sealed eval file missing or empty: {args.sealed_v4_jsonl}"
+        )
+    eval_paths.append(args.sealed_v4_jsonl)
 
     # 1. Load & merge base + extra clean training prompts
     all_raw: dict[str, dict] = {}

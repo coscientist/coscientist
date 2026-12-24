@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -499,6 +500,78 @@ def _evaluate_checkpoint(
     }
 
 
+def _merge_eval_chunk_summaries(label: str, chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-chunk `_evaluate_checkpoint` summaries from interleaved multi-DCP eval."""
+    if len(chunks) == 1:
+        return chunks[0]
+    base = dict(chunks[-1])
+    sum_keys = (
+        "n_unique_problems",
+        "problems_solved_any",
+        "n_total",
+        "solved_total",
+        "proved_correct",
+        "proved_total",
+        "disproved_correct",
+        "disproved_total",
+        "false_positive_sycophancy",
+        "wrong_direction_attempts",
+        "first_attempt_direction_correct",
+        "first_turn_solves",
+        "pivots_attempted",
+        "pivots_succeeded",
+        "premature_stops",
+        "surrender_intercepts",
+        "malformed_turns",
+        "extraction_failures",
+        "length_truncations",
+        "post_truncation_turns",
+        "post_truncation_wins",
+        "spliced_turns",
+        "spliced_wins",
+        "budget_exhausted_turns",
+        "total_turns",
+        "total_tokens",
+        "infra_errors",
+        "wall_clock_cutoffs",
+        "multi_turn_recoveries",
+    )
+    for k in sum_keys:
+        base[k] = sum(int(c.get(k, 0) or 0) for c in chunks)
+    solved_by_id: dict[str, bool] = {}
+    pass_rate_by_id: dict[str, float] = {}
+    for c in chunks:
+        solved_by_id.update(c.get("solved_by_id") or {})
+        pass_rate_by_id.update(c.get("pass_rate_by_id") or {})
+    base["checkpoint_label"] = label
+    base["solved_by_id"] = solved_by_id
+    base["pass_rate_by_id"] = pass_rate_by_id
+    base["n_unique_problems"] = len(solved_by_id)
+    base["problems_solved_any"] = sum(1 for v in solved_by_id.values() if v)
+    total = max(1, int(base["n_total"]))
+    base["solve_rate"] = round(int(base["solved_total"]) / total, 4)
+    base["proved_rate"] = round(int(base["proved_correct"]) / max(1, int(base["proved_total"])), 4)
+    base["disproved_rate"] = round(int(base["disproved_correct"]) / max(1, int(base["disproved_total"])), 4)
+    base["first_attempt_direction_rate"] = round(int(base["first_attempt_direction_correct"]) / total, 4)
+    base["avg_tokens_per_problem"] = round(int(base["total_tokens"]) / total, 1)
+    base["solves_per_million_tokens"] = (
+        round(int(base["solved_total"]) / max(1e-6, int(base["total_tokens"]) / 1_000_000.0), 2)
+        if int(base["total_tokens"]) > 0
+        else 0.0
+    )
+    if "false_eval_sum_of_squares_div_bounds" in solved_by_id:
+        clean_ids = [pid for pid in solved_by_id if pid != "false_eval_sum_of_squares_div_bounds"]
+        clean_solved = sum(1 for pid in clean_ids if solved_by_id.get(pid))
+        base["frozen_31_clean"] = {
+            "n_total": len(clean_ids),
+            "solved_total": clean_solved,
+            "solve_rate": round(clean_solved / max(1, len(clean_ids)), 4),
+        }
+    else:
+        base["frozen_31_clean"] = None
+    return base
+
+
 def _paired_bootstrap_ci(b0_rates: list[float], cand_rates: list[float], *, n_boot: int = 4000, seed: int = 42) -> tuple[float, float]:
     n = min(len(b0_rates), len(cand_rates))
     if n == 0:
@@ -595,6 +668,11 @@ def main() -> int:
         action="store_true",
         help="Run paired 3-way Harness V3 ablation (v2_baseline vs v3_nosplice vs v3_splice2048) on --resume-dcp in ONE $0 session.",
     )
+    ap.add_argument(
+        "--ablate-v4-turn1-cap",
+        action="store_true",
+        help="Run paired 2-way Harness V4 Turn-1 cap ablation (v4_cap6144 vs v4_cap4096, both with splice=2048) on --resume-dcp in ONE $0 session.",
+    )
     ap.add_argument("--reasoning-effort", type=float, default=0.6)
     ap.add_argument("--max-wall-clock-s", type=float, default=1800.0)
     ap.add_argument("--eval-concurrency", type=int, default=8)
@@ -621,7 +699,13 @@ def main() -> int:
         "--eval-dcps",
         action="append",
         default=[],
-        help="Repeatable `label=dcp_path` entries to evaluate multiple DCP checkpoints sequentially in ONE $0 session.",
+        help="Repeatable `label=dcp_path` entries to evaluate multiple DCP checkpoints in ONE $0 session.",
+    )
+    ap.add_argument(
+        "--interleave-chunk-size",
+        type=int,
+        default=0,
+        help="If >0 with >=2 `--eval-dcps`, interleave arms in rotating problem chunks of this size (eliminates machine-load confound).",
     )
     ap.add_argument("--promote-model-id", default=None, help="Optional output model ID to promote final checkpoint.")
     ap.add_argument("--seed", type=int, default=42)
@@ -1044,8 +1128,36 @@ def main() -> int:
                 s_res = future_result_once(tc.save_weights_for_sampler("s1"), 600.0)
                 active_sampler_path = guard.register_sampler_checkpoint("s1", s_res.path)
                 summary["sampler_checkpoint"] = active_sampler_path
-                if eval_items and (args.ablate_harness_variants or args.ablate_v3_variants):
-                    if args.ablate_v3_variants:
+                if eval_items and (args.ablate_harness_variants or args.ablate_v3_variants or args.ablate_v4_turn1_cap):
+                    if args.ablate_v4_turn1_cap:
+                        base_label = "v4_cap6144"
+                        variants = [
+                            (
+                                "v4_cap6144",
+                                {
+                                    "harness_v2": True,
+                                    "harness_v3": True,
+                                    "sticky_low_effort_after_truncation": True,
+                                    "answer_splice_tokens": 2048,
+                                    "turn1_completion_cap": None,
+                                    "truncation_recovery_effort": 0.25,
+                                    "reserve_final_turn_tokens": 3500,
+                                },
+                            ),
+                            (
+                                "v4_cap4096",
+                                {
+                                    "harness_v2": True,
+                                    "harness_v3": True,
+                                    "sticky_low_effort_after_truncation": True,
+                                    "answer_splice_tokens": 2048,
+                                    "turn1_completion_cap": 4096,
+                                    "truncation_recovery_effort": 0.25,
+                                    "reserve_final_turn_tokens": 3500,
+                                },
+                            ),
+                        ]
+                    elif args.ablate_v3_variants:
                         base_label = "v2_baseline"
                         variants = [
                             (
@@ -1182,60 +1294,131 @@ def main() -> int:
             elif args.eval_dcps:
                 summary["multi_dcp_evals"] = {}
                 summary["multi_dcp_paired_deltas"] = {}
-                prev_label: str | None = None
-                prev_eval: dict[str, Any] | None = None
-                for idx_dcp, spec_str in enumerate(args.eval_dcps, start=1):
+                parsed_dcps: list[tuple[str, str]] = []
+                for spec_str in args.eval_dcps:
                     if "=" not in spec_str:
                         raise ValueError(f"--eval-dcps entry must be `label=dcp_path`, got {spec_str!r}")
                     d_label, d_path = spec_str.split("=", 1)
-                    d_label = d_label.strip()
-                    d_path = d_path.strip()
-                    print(f"[cloud] Loading DCP [{idx_dcp}/{len(args.eval_dcps)}] {d_label}: {d_path}", flush=True)
-                    future_result_once(tc.load_state(d_path), 600.0)
-                    s_name = f"s{idx_dcp}"
-                    s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
-                    s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
-                    active_sampler_path = s_path
-                    ev_res = _evaluate_checkpoint(
-                        label=d_label,
-                        checkpoint_path=s_path,
-                        eval_items=eval_items,
-                        guard=guard,
-                        service=service,
-                        tok=tok,
-                        renderer=renderer,
-                        tinker=tinker,
-                        get_text_content=get_text_content,
-                        grader=grader,
-                        harness_mode=hmode,
-                        max_turns=args.max_turns,
-                        max_tokens=args.max_tokens,
-                        max_completion_cap=args.max_completion_cap,
-                        max_wall_clock_s=args.max_wall_clock_s,
-                        temperature=args.eval_temperature,
-                        out_jsonl=out_dir / f"eval_{d_label}.jsonl",
-                        all_traces_jsonl=out_dir / f"all_traces_{d_label}.jsonl",
-                        eval_concurrency=args.eval_concurrency,
-                        independent_resample=args.independent_resample,
-                        repeat_resample_temperature=args.repeat_resample_temp,
-                        renderer_factory=renderer_factory,
-                        progress_fn=progress,
-                        **harness_eval_kwargs,
+                    parsed_dcps.append((d_label.strip(), d_path.strip()))
+
+                chunk_sz = int(args.interleave_chunk_size or 0)
+                if chunk_sz > 0 and len(parsed_dcps) >= 2:
+                    chunks = [eval_items[i : i + chunk_sz] for i in range(0, len(eval_items), chunk_sz)]
+                    chunk_results_by_label: dict[str, list[dict[str, Any]]] = {lbl: [] for lbl, _ in parsed_dcps}
+                    print(
+                        f"[interleave] Running {len(parsed_dcps)} DCP arms interleaved across {len(chunks)} chunks "
+                        f"of <= {chunk_sz} problems (rotating arm order per chunk)...",
+                        flush=True,
                     )
-                    summary["multi_dcp_evals"][d_label] = ev_res
-                    summary["sft_eval"] = ev_res
-                    print(f"[eval-{d_label}] SUMMARY: {json.dumps(ev_res)}", flush=True)
-                    if summary["b0_eval"] is not None:
-                        delta_b0 = _paired_delta(summary["b0_eval"], ev_res)
-                        summary["multi_dcp_paired_deltas"][f"b0_vs_{d_label}"] = delta_b0
-                        summary["paired_delta"] = delta_b0
-                        print(f"[paired] b0 vs {d_label}: {json.dumps(delta_b0)}", flush=True)
-                    if prev_label is not None and prev_eval is not None:
-                        delta_prev = _paired_delta(prev_eval, ev_res)
-                        summary["multi_dcp_paired_deltas"][f"{prev_label}_vs_{d_label}"] = delta_prev
-                        print(f"[paired] {prev_label} vs {d_label}: {json.dumps(delta_prev)}", flush=True)
-                    prev_label, prev_eval = d_label, ev_res
+                    for c_idx, chunk_items in enumerate(chunks):
+                        rot = parsed_dcps[c_idx % len(parsed_dcps) :] + parsed_dcps[: c_idx % len(parsed_dcps)]
+                        for d_label, d_path in rot:
+                            print(
+                                f"[interleave chunk {c_idx+1}/{len(chunks)}] Loading {d_label} ({len(chunk_items)} problems): {d_path}",
+                                flush=True,
+                            )
+                            future_result_once(tc.load_state(d_path), 600.0)
+                            s_name = f"s_{re.sub(r'[^A-Za-z0-9_]+', '_', d_label)[:16]}_c{c_idx}"
+                            s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
+                            s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
+                            active_sampler_path = s_path
+                            c_res = _evaluate_checkpoint(
+                                label=d_label,
+                                checkpoint_path=s_path,
+                                eval_items=chunk_items,
+                                guard=guard,
+                                service=service,
+                                tok=tok,
+                                renderer=renderer,
+                                tinker=tinker,
+                                get_text_content=get_text_content,
+                                grader=grader,
+                                harness_mode=hmode,
+                                max_turns=args.max_turns,
+                                max_tokens=args.max_tokens,
+                                max_completion_cap=args.max_completion_cap,
+                                max_wall_clock_s=args.max_wall_clock_s,
+                                temperature=args.eval_temperature,
+                                out_jsonl=out_dir / f"eval_{d_label}.jsonl",
+                                all_traces_jsonl=out_dir / f"all_traces_{d_label}.jsonl",
+                                eval_concurrency=args.eval_concurrency,
+                                independent_resample=args.independent_resample,
+                                repeat_resample_temperature=args.repeat_resample_temp,
+                                renderer_factory=renderer_factory,
+                                progress_fn=progress,
+                                **harness_eval_kwargs,
+                            )
+                            chunk_results_by_label[d_label].append(c_res)
+                            merged_now = _merge_eval_chunk_summaries(d_label, chunk_results_by_label[d_label])
+                            summary["multi_dcp_evals"][d_label] = merged_now
+                            summary["sft_eval"] = merged_now
+                            _write_json_atomic(summary_path, summary)
+                    # Compute all ordered pairwise deltas once all chunks complete
+                    for i_a in range(len(parsed_dcps)):
+                        lbl_a = parsed_dcps[i_a][0]
+                        ev_a = summary["multi_dcp_evals"][lbl_a]
+                        print(f"[eval-{lbl_a}] SUMMARY: {json.dumps(ev_a)}", flush=True)
+                        if summary["b0_eval"] is not None:
+                            delta_b0 = _paired_delta(summary["b0_eval"], ev_a)
+                            summary["multi_dcp_paired_deltas"][f"b0_vs_{lbl_a}"] = delta_b0
+                            summary["paired_delta"] = delta_b0
+                        for i_b in range(i_a + 1, len(parsed_dcps)):
+                            lbl_b = parsed_dcps[i_b][0]
+                            ev_b = summary["multi_dcp_evals"][lbl_b]
+                            delta_ab = _paired_delta(ev_a, ev_b)
+                            summary["multi_dcp_paired_deltas"][f"{lbl_a}_vs_{lbl_b}"] = delta_ab
+                            print(f"[paired] {lbl_a} vs {lbl_b}: {json.dumps(delta_ab)}", flush=True)
                     _write_json_atomic(summary_path, summary)
+                else:
+                    prev_label: str | None = None
+                    prev_eval: dict[str, Any] | None = None
+                    for idx_dcp, (d_label, d_path) in enumerate(parsed_dcps, start=1):
+                        print(f"[cloud] Loading DCP [{idx_dcp}/{len(parsed_dcps)}] {d_label}: {d_path}", flush=True)
+                        future_result_once(tc.load_state(d_path), 600.0)
+                        s_name = f"s{idx_dcp}"
+                        s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
+                        s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
+                        active_sampler_path = s_path
+                        ev_res = _evaluate_checkpoint(
+                            label=d_label,
+                            checkpoint_path=s_path,
+                            eval_items=eval_items,
+                            guard=guard,
+                            service=service,
+                            tok=tok,
+                            renderer=renderer,
+                            tinker=tinker,
+                            get_text_content=get_text_content,
+                            grader=grader,
+                            harness_mode=hmode,
+                            max_turns=args.max_turns,
+                            max_tokens=args.max_tokens,
+                            max_completion_cap=args.max_completion_cap,
+                            max_wall_clock_s=args.max_wall_clock_s,
+                            temperature=args.eval_temperature,
+                            out_jsonl=out_dir / f"eval_{d_label}.jsonl",
+                            all_traces_jsonl=out_dir / f"all_traces_{d_label}.jsonl",
+                            eval_concurrency=args.eval_concurrency,
+                            independent_resample=args.independent_resample,
+                            repeat_resample_temperature=args.repeat_resample_temp,
+                            renderer_factory=renderer_factory,
+                            progress_fn=progress,
+                            **harness_eval_kwargs,
+                        )
+                        summary["multi_dcp_evals"][d_label] = ev_res
+                        summary["sft_eval"] = ev_res
+                        print(f"[eval-{d_label}] SUMMARY: {json.dumps(ev_res)}", flush=True)
+                        if summary["b0_eval"] is not None:
+                            delta_b0 = _paired_delta(summary["b0_eval"], ev_res)
+                            summary["multi_dcp_paired_deltas"][f"b0_vs_{d_label}"] = delta_b0
+                            summary["paired_delta"] = delta_b0
+                            print(f"[paired] b0 vs {d_label}: {json.dumps(delta_b0)}", flush=True)
+                        if prev_label is not None and prev_eval is not None:
+                            delta_prev = _paired_delta(prev_eval, ev_res)
+                            summary["multi_dcp_paired_deltas"][f"{prev_label}_vs_{d_label}"] = delta_prev
+                            print(f"[paired] {prev_label} vs {d_label}: {json.dumps(delta_prev)}", flush=True)
+                        prev_label, prev_eval = d_label, ev_res
+                        _write_json_atomic(summary_path, summary)
 
             # Optional Expert-Iteration Rollout Harvesting on a DISJOINT training pool at $0!
             if rollout_items and active_sampler_path is not None:

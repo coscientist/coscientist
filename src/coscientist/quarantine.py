@@ -785,6 +785,8 @@ SEMANTIC_EVAL_DENYLIST_IDS: frozenset[str] = frozenset(
         "train_harmonic_geom_ineq",
         "sib_train_harmonic_geom_ineq_drop_hyp_0",
         "false_train_strict_ineq_preserved_by_limit",
+        "false_v10_strict_dist_shrink_has_fixed_point",
+        "prove_v10_exp_weighted_am_gm_strict",
     }
 )
 
@@ -794,6 +796,7 @@ DEFAULT_FROZEN_EVAL_FILENAMES: tuple[str, ...] = (
     "eval_analysis_v3_sealed.jsonl",
     "eval_analysis_v3_sealed_disproved.jsonl",
     "eval_analysis_v3_1_sealed_disproved.jsonl",
+    "eval_analysis_v4_sealed_100.jsonl",
 )
 
 

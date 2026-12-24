@@ -425,28 +425,44 @@ def finalize_episode_segments(
     final_reward: float,
     drop_truncated_segments_on_win: bool = True,
     balance_loss_segments: bool = True,
+    credit_mode: str = "last2_clean",
 ) -> list[Any]:
     """Assemble final `RolloutSample` list for a multi-segment episode.
 
-    - Anti-truncation-reinforcement guard: when `final_reward >= 0.99` (a recovery/splice win!), drop earlier
-      truncated thinking segments if at least one non-truncated segment exists so positive GRPO advantage
-      reinforces concise solutions/recoveries rather than 6k tokens of truncated thinking.
-    - Token-mass balance guard (`balance_loss_segments=True`, Opus 5.6 v9->v10 audit): on losing multi-turn
-      episodes with >2 segments, keep ONLY the first truncated segment (or first segment) and the final segment
-      so negative token mass stays balanced near ~1.0-1.2x positive token mass instead of 1.64x.
+    Credit assignment modes:
+    - `last2_clean` (v11 / Opus 5.6 P2):
+        * Wins (`final_reward >= 0.99`): keep at most the last 2 clean (non-truncated) segments
+          (raises winning-turn credit share ~28% -> ~42% and stops reinforcing early rejected turns).
+        * Losses (`final_reward < 0.99`): keep at most the last 2 clean segments if ANY clean segment
+          exists; keep truncated thinking ONLY when no clean segment exists (eliminates one-sided
+          truncated-thinking length pressure while maintaining ~1.06x neg/pos token mass balance).
+    - `v10` (legacy):
+        * Wins: drop truncated segments if clean exists (keep all clean segments).
+        * Losses: keep first truncated + final segment when >2 segments.
     """
     chosen = [e for e in segment_entries if e.get("turn_records")]
-    if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
-        non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
-        if non_trunc:
-            chosen = non_trunc
-    elif balance_loss_segments and final_reward < 0.99 and len(chosen) > 2:
-        first_trunc_idx = next((i for i, e in enumerate(chosen) if e.get("was_truncated", False)), 0)
-        last_idx = len(chosen) - 1
-        if first_trunc_idx == last_idx:
-            chosen = [chosen[0], chosen[last_idx]]
+    if credit_mode == "last2_clean":
+        clean = [e for e in chosen if not e.get("was_truncated", False)]
+        if final_reward >= 0.99:
+            pool = clean if (drop_truncated_segments_on_win and clean) else chosen
+            chosen = pool[-2:] if len(pool) > 2 else pool
         else:
-            chosen = [chosen[first_trunc_idx], chosen[last_idx]]
+            if clean:
+                chosen = clean[-2:] if len(clean) > 2 else clean
+            elif balance_loss_segments and len(chosen) > 2:
+                chosen = [chosen[0], chosen[-1]]
+    else:
+        if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
+            non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
+            if non_trunc:
+                chosen = non_trunc
+        elif balance_loss_segments and final_reward < 0.99 and len(chosen) > 2:
+            first_trunc_idx = next((i for i, e in enumerate(chosen) if e.get("was_truncated", False)), 0)
+            last_idx = len(chosen) - 1
+            if first_trunc_idx == last_idx:
+                chosen = [chosen[0], chosen[last_idx]]
+            else:
+                chosen = [chosen[first_trunc_idx], chosen[last_idx]]
     return [
         assemble_multiturn_rollout_sample(
             initial_prompt_ids=e["initial_prompt_ids"],
@@ -455,6 +471,70 @@ def finalize_episode_segments(
         )
         for e in chosen
     ]
+
+
+def extract_datum_trainable_tokens(datum: Any) -> float:
+    """Extract active trainable token count from a Fireworks `sdk.Datum` (`loss_fn_inputs['weights'].data`)."""
+    lfi = getattr(datum, "loss_fn_inputs", None)
+    if isinstance(lfi, dict):
+        for key in ("weights", "loss_mask"):
+            tensor = lfi.get(key)
+            if tensor is not None:
+                vals = getattr(tensor, "data", None)
+                if vals is None and isinstance(tensor, (list, tuple)):
+                    vals = tensor
+                if vals is not None:
+                    return float(sum(1 for v in vals if float(v) > 0.0))
+    mask = getattr(datum, "loss_mask", None)
+    if mask is None and isinstance(datum, dict):
+        mask = datum.get("loss_mask")
+    if mask is not None:
+        return float(sum(1 for v in mask if float(v) > 0.0))
+    return 0.0
+
+
+def accumulate_group_token_mass(group: Any, counts: dict[str, Any]) -> None:
+    """Accumulate advantage-weighted positive/negative token mass, winning-turn share,
+    and truncated-thinking negative share directly from a Fireworks `PromptGroup`."""
+    advs = getattr(group, "advantages", None)
+    data = getattr(group, "data", None)
+    if not isinstance(advs, list) or not isinstance(data, list) or len(advs) != len(data):
+        return
+    truncated_flags = list(getattr(group, "truncated", None) or [])
+    run_meta = list(getattr(group, "run_metadata", None) or [])
+
+    # Determine which datum indices correspond to the final (winning) segment of each logical run.
+    final_seg_indices: set[int] = set()
+    if run_meta and all(isinstance(rm, dict) and isinstance(rm.get("num_segments"), int) for rm in run_meta):
+        cursor = 0
+        for rm in run_meta:
+            ns = int(rm["num_segments"])
+            if ns > 0 and (cursor + ns - 1) < len(data):
+                final_seg_indices.add(cursor + ns - 1)
+            cursor += max(0, ns)
+        if cursor != len(data):
+            final_seg_indices.clear()
+
+    for idx, (adv, datum) in enumerate(zip(advs, data)):
+        a = float(adv)
+        if a == 0.0:
+            continue
+        n_tok = extract_datum_trainable_tokens(datum)
+        if n_tok <= 0.0:
+            comp_lens = getattr(group, "completion_lens", None)
+            if isinstance(comp_lens, list) and idx < len(comp_lens):
+                n_tok = float(comp_lens[idx])
+        is_trunc = bool(truncated_flags[idx]) if idx < len(truncated_flags) else False
+        if a > 0.0:
+            mass = a * n_tok
+            counts["pos_token_mass"] += mass
+            if (not final_seg_indices) or (idx in final_seg_indices):
+                counts["winning_turn_pos_mass"] += mass
+        else:
+            mass = (-a) * n_tok
+            counts["neg_token_mass"] += mass
+            if is_trunc:
+                counts["trunc_thinking_neg_mass"] += mass
 
 
 def goedel_v2_dynamic_filter(group: Any) -> bool:
@@ -645,6 +725,7 @@ def make_multiturn_tito_rollout_fn(
     answer_splice_tokens: int = 0,
     drop_truncated_segments_on_win: bool = True,
     balance_loss_segments: bool = True,
+    credit_mode: str = "last2_clean",
     score_candidate_timeout_zero: bool = True,
     wins_jsonl: Path | None = None,
     recoveries_jsonl: Path | None = None,
@@ -1068,6 +1149,7 @@ def make_multiturn_tito_rollout_fn(
             final_reward=final_reward,
             drop_truncated_segments_on_win=drop_truncated_segments_on_win,
             balance_loss_segments=balance_loss_segments,
+            credit_mode=credit_mode,
         )
         if not segments:
             return None
@@ -1199,37 +1281,57 @@ def run_offline_self_test() -> int:
     )
     assert len(seg_single.routing_matrices) == len(seg_single.tokens) - 1
 
-    # Test 2: Multi-segment truncation recovery (win drops truncated seg1; loss keeps BOTH seg1 + seg2!)
+    # Test 2: Multi-segment credit assignment (`last2_clean` vs legacy `v10`)
     comp_trunc = tok.encode("<|message_model|><|content_thinking|>Rambling without closing thinking", add_special_tokens=False)
     rec_msgs = init_msgs + [{"role": "user", "content": "[LENGTH_TRUNCATED] Output concise Lean code now."}]
     p_rec = model_input_to_token_ids(ren_rec.build_generation_prompt(rec_msgs))
-    entries = [
+    entries_trunc_plus_clean = [
         {"initial_prompt_ids": p0, "turn_records": [{"gap_tokens": [], "completion_tokens": comp_trunc, "completion_logprobs": [-0.4] * len(comp_trunc), "raw_logprobs": [-0.4] * len(comp_trunc), "routing_matrices": reference_gaps(len(comp_trunc)), "finish_reason": "length", "text": ""}], "was_truncated": True},
+        {"initial_prompt_ids": p_rec, "turn_records": [{"gap_tokens": [], "completion_tokens": comp1, "completion_logprobs": [-0.3] * len(comp1), "raw_logprobs": [-0.3] * len(comp1), "routing_matrices": reference_gaps(len(comp1)), "finish_reason": "stop", "text": "t2"}], "was_truncated": False},
+        {"initial_prompt_ids": p_rec, "turn_records": [{"gap_tokens": [], "completion_tokens": comp1, "completion_logprobs": [-0.3] * len(comp1), "raw_logprobs": [-0.3] * len(comp1), "routing_matrices": reference_gaps(len(comp1)), "finish_reason": "stop", "text": "t3"}], "was_truncated": False},
         {"initial_prompt_ids": p_rec, "turn_records": [{"gap_tokens": [], "completion_tokens": comp2, "completion_logprobs": [-0.2] * len(comp2), "raw_logprobs": [-0.2] * len(comp2), "routing_matrices": reference_gaps(len(comp2)), "finish_reason": "stop", "text": "ok"}], "was_truncated": False},
     ]
-    win_segs = finalize_episode_segments(entries, final_reward=1.0, drop_truncated_segments_on_win=True)
-    loss_segs = finalize_episode_segments(entries, final_reward=0.0, drop_truncated_segments_on_win=True)
-    assert len(win_segs) == 1, "Winning recovery must drop truncated seg1 so positive gradient only hits recovery!"
-    assert len(loss_segs) == 2, "Losing episode must keep both truncated seg1 and failed seg2!"
+    win_segs = finalize_episode_segments(entries_trunc_plus_clean, final_reward=1.0, credit_mode="last2_clean")
+    loss_segs = finalize_episode_segments(entries_trunc_plus_clean, final_reward=0.0, credit_mode="last2_clean")
+    loss_all_trunc = finalize_episode_segments(entries_trunc_plus_clean[:1], final_reward=0.0, credit_mode="last2_clean")
+    assert len(win_segs) == 2 and all(s.finish_reason != "length" for s in win_segs), "v11 win must keep last 2 clean segs!"
+    assert len(loss_segs) == 2 and all(s.finish_reason != "length" for s in loss_segs), "v11 loss with clean segs must keep last 2 clean segs!"
+    assert len(loss_all_trunc) == 1 and loss_all_trunc[0].finish_reason == "length", "v11 loss with NO clean seg must retain truncated seg!"
 
-    # Test 3: End-to-end heterogeneous multi-segment PromptGroup -> PolicyBatch -> Datums + _group_ground_truth!
-    run_win = RolloutRun(segments=win_segs, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test"})
-    run_loss = RolloutRun(segments=loss_segs, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test"})
+    # Test 3: End-to-end heterogeneous multi-segment PromptGroup -> Datums + _group_ground_truth + exact weights.data token mass!
+    run_win = RolloutRun(segments=win_segs, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test", "num_segments": len(win_segs)})
+    run_loss = RolloutRun(segments=loss_all_trunc, metadata={"ground_truth": "DISPROVED", "problem_id": "p_test", "num_segments": len(loss_all_trunc)})
     pg = rollout_to_prompt_group(Rollout(runs=[run_win, run_loss]))
     assert pg is not None
     assert len(pg.rewards) == 2
-    assert len(pg.data) == 3  # 1 datum from win_segs + 2 datums from loss_segs!
+    assert len(pg.data) == 3  # 2 datums from win_segs + 1 datum from loss_all_trunc!
     assert len(pg.advantages) == 3
-    assert pg.advantages[0] > 0 and pg.advantages[1] < 0 and pg.advantages[2] < 0
+    assert pg.advantages[0] > 0 and pg.advantages[1] > 0 and pg.advantages[2] < 0
     assert _group_ground_truth(pg, []) == "DISPROVED", "_group_ground_truth failed on real PromptGroup!"
+    mass_counts = {"pos_token_mass": 0.0, "neg_token_mass": 0.0, "winning_turn_pos_mass": 0.0, "trunc_thinking_neg_mass": 0.0}
+    accumulate_group_token_mass(pg, mass_counts)
+    assert mass_counts["pos_token_mass"] > 0 and mass_counts["neg_token_mass"] > 0, f"Token mass zero: {mass_counts}"
+    assert 0.0 < mass_counts["winning_turn_pos_mass"] < mass_counts["pos_token_mass"], f"Winning turn share wrong: {mass_counts}"
+    assert mass_counts["trunc_thinking_neg_mass"] > 0, f"Trunc neg share missing: {mass_counts}"
+
+    # Test 4: Exact CosineSchedule decay over max_accepted_steps=16 (2e-5 -> 5e-6)
+    from fireworks.training.sdk.training_spec import CosineSchedule, compute_lr
+    cos_spec = CosineSchedule(warmup_steps=3, min_lr_ratio=0.25)
+    lr1 = compute_lr(cos_spec, step=1, base_lr=2e-5, total_steps=16)
+    lr3 = compute_lr(cos_spec, step=3, base_lr=2e-5, total_steps=16)
+    lr16 = compute_lr(cos_spec, step=16, base_lr=2e-5, total_steps=16)
+    assert abs(lr1 - 2e-5 / 3) < 1e-9 and abs(lr3 - 2e-5) < 1e-9 and abs(lr16 - 5e-6) < 1e-9, (lr1, lr3, lr16)
+
     batch = combine_prompt_groups([pg])
     datums = build_policy_datums(batch)
     assert len(datums) == 3
     print(
-        f"TITO v9 SELF-TEST PASSED: single_seg_len={len(seg_single.tokens)}, "
-        f"win_segs={len(win_segs)} (trunc dropped), loss_segs={len(loss_segs)}, "
+        f"TITO v11 SELF-TEST PASSED: single_seg_len={len(seg_single.tokens)}, "
+        f"win_segs={len(win_segs)}, loss_clean_segs={len(loss_segs)}, loss_trunc_segs={len(loss_all_trunc)}, "
         f"multi_seg_datums={len(datums)}, gt={_group_ground_truth(pg, [])}, "
-        f"trainable_win={count_trainable_tokens(run_win)}, trainable_loss={count_trainable_tokens(run_loss)}"
+        f"pos_mass={mass_counts['pos_token_mass']:.1f}, neg_mass={mass_counts['neg_token_mass']:.1f}, "
+        f"win_turn_share={mass_counts['winning_turn_pos_mass']/mass_counts['pos_token_mass']:.2f}, "
+        f"cos_lr=(s1:{lr1:.2e}, s3:{lr3:.2e}, s16:{lr16:.2e})"
     )
     return 0
 
@@ -1251,9 +1353,13 @@ def main() -> int:
     ap.add_argument("--resume-rows-offset", type=int, default=None)
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
-    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--lr-schedule", choices=("constant", "cosine"), default="cosine")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.25)
     ap.add_argument("--warmup-steps", type=int, default=3)
     ap.add_argument("--grad-clip-norm", type=float, default=0.1)
+    ap.add_argument("--credit-mode", choices=("last2_clean", "v10"), default="last2_clean")
+    ap.add_argument("--compile-timeout-s", type=float, default=45.0)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max-rows", type=int, default=0)
     ap.add_argument("--keep-all-train-rows", action="store_true")
@@ -1389,8 +1495,12 @@ def main() -> int:
                 "init_from_checkpoint": args.init_from_checkpoint,
                 "fresh_optimizer": bool(args.fresh_optimizer),
                 "lr": args.lr,
+                "lr_schedule": args.lr_schedule,
+                "min_lr_ratio": args.min_lr_ratio,
                 "warmup_steps": args.warmup_steps,
                 "grad_clip_norm": args.grad_clip_norm,
+                "credit_mode": args.credit_mode,
+                "compile_timeout_s": args.compile_timeout_s,
                 "max_turns": args.max_turns,
                 "turn1_completion_cap": args.turn1_completion_cap,
                 "max_completion_tokens": args.max_completion_tokens,
@@ -1411,7 +1521,11 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    grader = TrustedGrader(compile_timeout_s=35.0, verify_timeout_s=35.0, spec_timeout_s=45.0)
+    grader = TrustedGrader(
+        compile_timeout_s=float(args.compile_timeout_s),
+        verify_timeout_s=float(args.compile_timeout_s),
+        spec_timeout_s=max(45.0, float(args.compile_timeout_s)),
+    )
     warm_unique: dict[str, dict[str, Any]] = {}
     for r in rl_rows + (probe_rows or []):
         warm_unique.setdefault(r["problem_id"], r)
@@ -1433,7 +1547,7 @@ def main() -> int:
             if err is not None:
                 raise RuntimeError(f"RL prompt Spec failed preflight for {pid}: {err}")
 
-    from fireworks.training.sdk.training_spec import ConstantSchedule
+    from fireworks.training.sdk.training_spec import ConstantSchedule, CosineSchedule
     from training.recipes.experiment import async_rl_loop_serverless
     from training.recipes.experiment.async_rl_loop_serverless import Config
     from training.utils import WandBConfig
@@ -1446,11 +1560,17 @@ def main() -> int:
     if args.init_from_checkpoint and resolved_offset is None:
         resolved_offset = 0
 
+    lr_sched = (
+        CosineSchedule(warmup_steps=args.warmup_steps, min_lr_ratio=args.min_lr_ratio)
+        if args.lr_schedule == "cosine"
+        else ConstantSchedule(warmup_steps=args.warmup_steps)
+    )
+
     cfg = Config(
         base_model=INKLING_BASE_MODEL,
         tokenizer_model=INKLING_TOKENIZER_MODEL,
         learning_rate=args.lr,
-        lr_scheduler=ConstantSchedule(warmup_steps=args.warmup_steps),
+        lr_scheduler=lr_sched,
         grad_clip_norm=args.grad_clip_norm,
         completions_per_prompt=args.completions_per_prompt,
         prompt_groups_per_step=args.prompt_groups_per_step,
@@ -1493,26 +1613,13 @@ def main() -> int:
         "rejected_disproved": 0,
         "pos_token_mass": 0.0,
         "neg_token_mass": 0.0,
+        "winning_turn_pos_mass": 0.0,
+        "trunc_thinking_neg_mass": 0.0,
     }
     direction_log_path = out_dir / "direction_stats.jsonl"
 
     def _accumulate_group_token_mass(group: Any) -> None:
-        advs = getattr(group, "advantages", None)
-        data = getattr(group, "data", None)
-        if not isinstance(advs, list) or not isinstance(data, list) or len(advs) != len(data):
-            return
-        for adv, datum in zip(advs, data):
-            a = float(adv)
-            if a == 0.0:
-                continue
-            mask = getattr(datum, "loss_mask", None)
-            if mask is None and isinstance(datum, dict):
-                mask = datum.get("loss_mask")
-            n_tok = float(sum(1 for m in mask if m)) if mask is not None else 0.0
-            if a > 0.0:
-                direction_counts["pos_token_mass"] += a * n_tok
-            else:
-                direction_counts["neg_token_mass"] += (-a) * n_tok
+        accumulate_group_token_mass(group, direction_counts)
 
     def _check_step1_clip_or_raise() -> None:
         if step1_clip_checked["done"] or args.max_step1_clip_frac <= 0 or not metrics_path.is_file():
@@ -1586,9 +1693,21 @@ def main() -> int:
 
         TrainingClient.load_state_with_optimizer = _weights_only_load  # type: ignore[method-assign]
 
+    # Exact cosine horizon fix (Opus 5.6 P2): override `total_steps` to `max_accepted_steps` so cosine
+    # decays smoothly over the real stop horizon (e.g., 16 steps) rather than `ceil(rows*epochs/groups)`.
+    orig_compute_lr = None
+    if args.lr_schedule == "cosine" and args.max_accepted_steps > 0:
+        orig_compute_lr = async_rl_loop_serverless.compute_lr
+        target_horizon = int(args.max_accepted_steps)
+
+        def _scoped_compute_lr(spec: Any, step: int, base_lr: float, *, total_steps: int | None = None) -> float:
+            return orig_compute_lr(spec, step, base_lr, total_steps=target_horizon)
+
+        async_rl_loop_serverless.compute_lr = _scoped_compute_lr  # type: ignore[assignment]
+
     total_est_steps = args.max_accepted_steps if args.max_accepted_steps > 0 else max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
     captured_session: list[str] = []
-    with TerminalProgress(run_dir=out_dir, title="Coscientist 1 (v9 TITO)", open_page=False) as progress:
+    with TerminalProgress(run_dir=out_dir, title="Coscientist 1 (v11 TITO)", open_page=False) as progress:
         def _tracking_progress(event: str, /, **fields: Any) -> None:
             if event == "session_started" and fields.get("session"):
                 captured_session.append(str(fields["session"]))
@@ -1599,7 +1718,11 @@ def main() -> int:
                 tot_acc = ap_n + ad_n
                 pos_m = float(direction_counts["pos_token_mass"])
                 neg_m = float(direction_counts["neg_token_mass"])
+                win_m = float(direction_counts["winning_turn_pos_mass"])
+                trn_m = float(direction_counts["trunc_thinking_neg_mass"])
                 np_ratio = round(neg_m / pos_m, 3) if pos_m > 0 else None
+                win_share = round(win_m / pos_m, 4) if pos_m > 0 else None
+                trn_share = round(trn_m / neg_m, 4) if neg_m > 0 else None
                 rec_dir = {
                     "step": st,
                     "accepted_proved": ap_n,
@@ -1610,14 +1733,19 @@ def main() -> int:
                     "pos_token_mass": round(pos_m, 1),
                     "neg_token_mass": round(neg_m, 1),
                     "neg_pos_token_ratio": np_ratio,
+                    "winning_turn_pos_share": win_share,
+                    "trunc_thinking_neg_share": trn_share,
                 }
                 with direction_log_path.open("a", encoding="utf-8") as dfh:
                     dfh.write(json.dumps(rec_dir) + "\n")
                 if tot_acc > 0:
                     ratio_s = f"{np_ratio:.2f}x" if np_ratio is not None else "n/a"
+                    win_s = f"{win_share:.1%}" if win_share is not None else "n/a"
+                    trn_s = f"{trn_share:.1%}" if trn_share is not None else "n/a"
                     print(
                         f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} "
-                        f"disproved_share={ad_n/tot_acc:.1%} neg/pos_tok_mass={ratio_s}",
+                        f"disproved_share={ad_n/tot_acc:.1%} neg/pos_tok_mass={ratio_s} "
+                        f"win_turn_pos={win_s} trunc_neg={trn_s}",
                         flush=True,
                     )
                 if st >= 1:
@@ -1651,6 +1779,7 @@ def main() -> int:
                     sticky_low_effort_after_truncation=bool(args.sticky_low_effort),
                     answer_splice_tokens=max(0, int(args.answer_splice_tokens)),
                     balance_loss_segments=bool(args.balance_loss_segments),
+                    credit_mode=str(args.credit_mode),
                     wins_jsonl=out_dir / "harvested_wins.jsonl",
                     recoveries_jsonl=out_dir / "harvested_recoveries.jsonl",
                     all_rollouts_jsonl=out_dir / "all_rollouts.jsonl",
@@ -1679,6 +1808,8 @@ def main() -> int:
             progress_stop(progress, exc)
             raise
         finally:
+            if orig_compute_lr is not None:
+                async_rl_loop_serverless.compute_lr = orig_compute_lr  # type: ignore[assignment]
             if orig_load_with_opt is not None:
                 from fireworks.training.sdk.client import TrainingClient
 

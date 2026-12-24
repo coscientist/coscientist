@@ -1,16 +1,16 @@
 {
-  "updated_at": 1798121928.8141184,
+  "updated_at": 1798122172.9876406,
   "versions": [
     {
       "id": "v10",
       "label": "v10",
       "method": "RLVR",
-      "running": true,
+      "running": false,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 60254.2,
+      "elapsed_s": 63480.3,
       "total_steps": 32,
       "done_steps": 32,
-      "live_phase": "Evaluating the model after step 32 (224)",
+      "live_phase": "Complete",
       "producer": {
         "published_version": 32,
         "in_flight_samples": 0,

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798120710.4536293,
+  "updated_at": 1798121014.781557,
   "versions": [
     {
       "id": "v10",
@@ -10,7 +10,7 @@
       "elapsed_s": 60254.2,
       "total_steps": 32,
       "done_steps": 32,
-      "live_phase": "Evaluating the model after step 32 (127)",
+      "live_phase": "Evaluating the model after step 32 (147)",
       "producer": {
         "published_version": 32,
         "in_flight_samples": 0,

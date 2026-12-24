@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798078393.7157693,
+  "updated_at": 1798078699.3121269,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 19563.6,
       "total_steps": 32,
       "done_steps": 9,
-      "live_phase": "Step 10/73: generating rollouts (65 done, 2/8 groups)",
+      "live_phase": "Step 10/73: generating rollouts (112 done, 5/8 groups)",
       "producer": {
         "published_version": 9,
-        "in_flight_samples": 16,
-        "rows_submitted": 176,
-        "rows_completed": 174,
-        "rows_rejected": 100,
+        "in_flight_samples": 15,
+        "rows_submitted": 182,
+        "rows_completed": 180,
+        "rows_rejected": 102,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 4746755,
         "raw_samples": 1328,
-        "verified_wins": 389,
-        "proved_wins": 183,
-        "disproved_wins": 206,
+        "verified_wins": 399,
+        "proved_wins": 192,
+        "disproved_wins": 207,
         "avg_step_s": 2140.2
       },
       "rl_steps": [
@@ -258,7 +258,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 206
+          "count": 207
         },
         {
           "domain": "Measure Theory",
@@ -270,7 +270,7 @@
         },
         {
           "domain": "Topology",
-          "count": 32
+          "count": 38
         },
         {
           "domain": "Special Functions",
@@ -285,11 +285,11 @@
           "count": 11
         },
         {
-          "domain": "Limits",
-          "count": 3
+          "domain": "Convex Analysis",
+          "count": 6
         },
         {
-          "domain": "Convex Analysis",
+          "domain": "Limits",
           "count": 3
         }
       ],

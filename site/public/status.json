@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798086386.2125366,
+  "updated_at": 1798086569.5646193,
   "versions": [
     {
       "id": "v10",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 26913.0,
+      "elapsed_s": 27882.9,
       "total_steps": 32,
-      "done_steps": 15,
-      "live_phase": "Step 16/73: generating rollouts (89 done, 7/8 groups)",
+      "done_steps": 16,
+      "live_phase": "Saving checkpoint (step 16) Evaluating the model after step 16",
       "producer": {
-        "published_version": 15,
-        "in_flight_samples": 7,
-        "rows_submitted": 299,
-        "rows_completed": 298,
+        "published_version": 16,
+        "in_flight_samples": 16,
+        "rows_submitted": 301,
+        "rows_completed": 299,
         "rows_rejected": 171,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 7853372,
-        "raw_samples": 2296,
+        "trained_tokens": 8271562,
+        "raw_samples": 2392,
         "verified_wins": 629,
         "proved_wins": 325,
         "disproved_wins": 304,
-        "avg_step_s": 1776.5
+        "avg_step_s": 1736.3
       },
       "rl_steps": [
         {
@@ -403,6 +403,31 @@
           "sampler_latency_mean_s": 26.2,
           "sampler_errors": 1,
           "prompt_cache_hit_ratio": 0.0785
+        },
+        {
+          "step": 16,
+          "raw_reward": 0.6146,
+          "filtered_reward": 0.4688,
+          "raw_samples": 96,
+          "filtered_samples": 64,
+          "filter_ratio": 0.3333,
+          "truncated_ratio": 0.1691,
+          "completion_tokens_mean": 1770,
+          "trainable_tokens_min": 180,
+          "trainable_tokens_max": 9756,
+          "target_tokens": 418190,
+          "grad_norm": 0.01996,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 1134.0,
+          "train_time_s": 101.0,
+          "wait_time_s": 1032.9,
+          "train_tokens_per_s": 452.0,
+          "sampler_latency_mean_s": 36.8,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.0861
         }
       ],
       "domain_share": [

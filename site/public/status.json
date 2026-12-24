@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798084314.5239496,
+  "updated_at": 1798084619.1374977,
   "versions": [
     {
       "id": "v10",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 25256.1,
+      "elapsed_s": 25896.2,
       "total_steps": 32,
-      "done_steps": 13,
-      "live_phase": "Step 14/73: generating rollouts (133 done, 5/8 groups)",
+      "done_steps": 14,
+      "live_phase": "Step 15/73: generating rollouts (0 done)",
       "producer": {
-        "published_version": 13,
-        "in_flight_samples": 17,
-        "rows_submitted": 271,
-        "rows_completed": 268,
-        "rows_rejected": 159,
+        "published_version": 14,
+        "in_flight_samples": 16,
+        "rows_submitted": 274,
+        "rows_completed": 272,
+        "rows_rejected": 160,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 6849490,
-        "raw_samples": 2016,
-        "verified_wins": 580,
-        "proved_wins": 295,
+        "trained_tokens": 7410148,
+        "raw_samples": 2176,
+        "verified_wins": 589,
+        "proved_wins": 304,
         "disproved_wins": 285,
-        "avg_step_s": 1915.2
+        "avg_step_s": 1842.5
       },
       "rl_steps": [
         {
@@ -353,6 +353,31 @@
           "sampler_latency_mean_s": 37.1,
           "sampler_errors": 0,
           "prompt_cache_hit_ratio": 0.0855
+        },
+        {
+          "step": 14,
+          "raw_reward": 0.7125,
+          "filtered_reward": 0.5312,
+          "raw_samples": 160,
+          "filtered_samples": 64,
+          "filter_ratio": 0.6,
+          "truncated_ratio": 0.2482,
+          "completion_tokens_mean": 2421,
+          "trainable_tokens_min": 731,
+          "trainable_tokens_max": 8588,
+          "target_tokens": 560658,
+          "grad_norm": 0.01474,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 896.4,
+          "train_time_s": 165.9,
+          "wait_time_s": 730.5,
+          "train_tokens_per_s": 920.3,
+          "sampler_latency_mean_s": 25.9,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.097
         }
       ],
       "domain_share": [
@@ -362,11 +387,11 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 74
+          "count": 77
         },
         {
           "domain": "Topology",
-          "count": 60
+          "count": 63
         },
         {
           "domain": "Calculus",
@@ -378,7 +403,7 @@
         },
         {
           "domain": "Real Analysis",
-          "count": 26
+          "count": 29
         },
         {
           "domain": "Normed Spaces",

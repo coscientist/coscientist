@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798112218.5656443,
+  "updated_at": 1798112524.9114842,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 53544.5,
+      "elapsed_s": 53718.1,
       "total_steps": 32,
       "done_steps": 25,
-      "live_phase": "Step 26/73: generating rollouts (0 done)",
+      "live_phase": "Step 26/73: generating rollouts (40 done, 2/8 groups)",
       "producer": {
         "published_version": 25,
-        "in_flight_samples": 16,
-        "rows_submitted": 469,
-        "rows_completed": 467,
-        "rows_rejected": 267,
+        "in_flight_samples": 19,
+        "rows_submitted": 474,
+        "rows_completed": 471,
+        "rows_rejected": 269,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 13085004,
         "raw_samples": 3736,
-        "verified_wins": 661,
-        "proved_wins": 354,
+        "verified_wins": 663,
+        "proved_wins": 356,
         "disproved_wins": 307,
         "avg_step_s": 2137.7
       },
@@ -674,7 +674,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 53
+          "count": 55
         },
         {
           "domain": "Real Analysis",

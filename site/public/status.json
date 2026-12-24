@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798085471.7342672,
+  "updated_at": 1798085776.607634,
   "versions": [
     {
       "id": "v10",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 26748.9,
+      "elapsed_s": 26913.0,
       "total_steps": 32,
       "done_steps": 15,
-      "live_phase": "Step 16/73: generating rollouts (0 done)",
+      "live_phase": "Step 16/73: generating rollouts (51 done, 4/8 groups)",
       "producer": {
         "published_version": 15,
-        "in_flight_samples": 16,
-        "rows_submitted": 289,
-        "rows_completed": 287,
-        "rows_rejected": 167,
+        "in_flight_samples": 14,
+        "rows_submitted": 295,
+        "rows_completed": 293,
+        "rows_rejected": 169,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 7853372,
         "raw_samples": 2296,
-        "verified_wins": 622,
-        "proved_wins": 322,
-        "disproved_wins": 300,
+        "verified_wins": 629,
+        "proved_wins": 325,
+        "disproved_wins": 304,
         "avg_step_s": 1776.5
       },
       "rl_steps": [
@@ -408,7 +408,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 300
+          "count": 304
         },
         {
           "domain": "Measure Theory",
@@ -432,7 +432,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 24
+          "count": 27
         },
         {
           "domain": "Limits",
@@ -444,6 +444,16 @@
         }
       ],
       "recent_wins": [
+        {
+          "outcome": "PROVED",
+          "domain": "Normed Spaces",
+          "statement": "Isometry ((\u2191) : \u2124 \u2192 \u211d)"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 s : Set \u211d, Dense s \u2192 IsOpen s"
+        },
         {
           "outcome": "PROVED",
           "domain": "Special Functions",
@@ -493,16 +503,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 (x y : \u211d), 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt (x + y) = Real.sqrt x + Real.sqrt y"
-        },
-        {
-          "outcome": "PROVED",
-          "domain": "Real Analysis",
-          "statement": "\u2200 x : \u211d, 0 \u2264 x \u2192 1 - x \u2264 1 / (1 + x) \u2227 1 / (1 + x) \u2264 1 - x + x ^ 2"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 (r : \u211d), exp (r : \u210d[\u211d]) \u2260 \u2191(exp r)"
         }
       ],
       "eval": null

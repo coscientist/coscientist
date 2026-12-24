@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798073809.5643501,
+  "updated_at": 1798074114.7477725,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 14689.9,
       "total_steps": 32,
       "done_steps": 7,
-      "live_phase": "Step 8/73: generating rollouts (62 done, 2/8 groups)",
+      "live_phase": "Step 8/73: generating rollouts (96 done, 2/8 groups)",
       "producer": {
         "published_version": 7,
-        "in_flight_samples": 20,
-        "rows_submitted": 141,
-        "rows_completed": 138,
-        "rows_rejected": 80,
+        "in_flight_samples": 14,
+        "rows_submitted": 145,
+        "rows_completed": 141,
+        "rows_rejected": 83,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3578120,
         "raw_samples": 1048,
-        "verified_wins": 310,
-        "proved_wins": 150,
-        "disproved_wins": 160,
+        "verified_wins": 320,
+        "proved_wins": 157,
+        "disproved_wins": 163,
         "avg_step_s": 2059.4
       },
       "rl_steps": [
@@ -208,11 +208,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 160
+          "count": 163
         },
         {
           "domain": "Measure Theory",
-          "count": 39
+          "count": 43
         },
         {
           "domain": "Calculus",
@@ -227,12 +227,12 @@
           "count": 24
         },
         {
-          "domain": "Normed Spaces",
-          "count": 8
+          "domain": "Real Analysis",
+          "count": 10
         },
         {
-          "domain": "Real Analysis",
-          "count": 7
+          "domain": "Normed Spaces",
+          "count": 8
         },
         {
           "domain": "Limits",
@@ -244,6 +244,16 @@
         }
       ],
       "recent_wins": [
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 x y : \u211d, x \u2260 y \u2192 ((x + y) / 2) ^ 4 < (x ^ 4 + y ^ 4) / 2"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 a : \u2115 \u2192 \u211d, (\u2200 n, 0 < a n) \u2192 0 < \u2a05 n, a n"
+        },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
@@ -283,11 +293,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, LipschitzWith 1 f \u2192 Differentiable \u211d f"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 (x y : \u211d), ((x + y) / 2) ^ 2 < (x ^ 2 + y ^ 2) / 2"
         }
       ],
       "eval": null

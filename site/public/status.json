@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798115032.950487,
+  "updated_at": 1798115337.8550503,
   "versions": [
     {
       "id": "v10",
@@ -10,13 +10,13 @@
       "elapsed_s": 56350.0,
       "total_steps": 32,
       "done_steps": 28,
-      "live_phase": "Step 29/73: generating rollouts (0 done)",
+      "live_phase": "Step 29/73: generating rollouts (40 done)",
       "producer": {
         "published_version": 28,
         "in_flight_samples": 16,
-        "rows_submitted": 517,
-        "rows_completed": 515,
-        "rows_rejected": 291,
+        "rows_submitted": 522,
+        "rows_completed": 520,
+        "rows_rejected": 296,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },

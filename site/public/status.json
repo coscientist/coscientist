@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798075032.0008743,
+  "updated_at": 1798075338.1595607,
   "versions": [
     {
       "id": "v10",
@@ -7,15 +7,15 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 16346.3,
+      "elapsed_s": 16537.2,
       "total_steps": 32,
       "done_steps": 8,
-      "live_phase": "Saving checkpoint (step 8) Evaluating the model after step 8",
+      "live_phase": "Step 9/73: generating rollouts (20 done, 1/8 groups) Evaluating the model after step 8 (10)",
       "producer": {
         "published_version": 8,
-        "in_flight_samples": 16,
-        "rows_submitted": 151,
-        "rows_completed": 149,
+        "in_flight_samples": 13,
+        "rows_submitted": 153,
+        "rows_completed": 150,
         "rows_rejected": 85,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 4176688,
         "raw_samples": 1192,
-        "verified_wins": 333,
-        "proved_wins": 162,
+        "verified_wins": 342,
+        "proved_wins": 171,
         "disproved_wins": 171,
         "avg_step_s": 2030.5
       },
@@ -237,19 +237,19 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 43
+          "count": 46
         },
         {
           "domain": "Calculus",
-          "count": 37
+          "count": 39
         },
         {
           "domain": "Topology",
-          "count": 29
+          "count": 31
         },
         {
           "domain": "Special Functions",
-          "count": 29
+          "count": 31
         },
         {
           "domain": "Real Analysis",

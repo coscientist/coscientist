@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798083337.405072,
+  "updated_at": 1798083641.9121208,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 24010.3,
+      "elapsed_s": 24956.0,
       "total_steps": 32,
       "done_steps": 12,
-      "live_phase": "Step 13/73: generating rollouts (132 done, 5/8 groups)",
+      "live_phase": "Step 13/73: training",
       "producer": {
         "published_version": 12,
-        "in_flight_samples": 20,
-        "rows_submitted": 251,
-        "rows_completed": 248,
-        "rows_rejected": 147,
+        "in_flight_samples": 0,
+        "rows_submitted": 252,
+        "rows_completed": 252,
+        "rows_rejected": 148,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 6255714,
         "raw_samples": 1856,
-        "verified_wins": 540,
-        "proved_wins": 272,
+        "verified_wins": 544,
+        "proved_wins": 276,
         "disproved_wins": 268,
         "avg_step_s": 1966.3
       },
@@ -349,7 +349,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 38
+          "count": 42
         },
         {
           "domain": "Normed Spaces",

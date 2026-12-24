@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798105514.6125624,
+  "updated_at": 1798105819.1971447,
   "versions": [
     {
       "id": "v10",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 46511.8,
+      "elapsed_s": 46920.3,
       "total_steps": 32,
       "done_steps": 23,
-      "live_phase": "Step 24/73: generating rollouts (13 done)",
+      "live_phase": "Step 24/73: generating rollouts (39 done, 2/8 groups)",
       "producer": {
         "published_version": 23,
-        "in_flight_samples": 19,
-        "rows_submitted": 439,
-        "rows_completed": 436,
-        "rows_rejected": 252,
+        "in_flight_samples": 17,
+        "rows_submitted": 442,
+        "rows_completed": 439,
+        "rows_rejected": 253,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 12060376,
         "raw_samples": 3480,
-        "verified_wins": 650,
-        "proved_wins": 343,
+        "verified_wins": 654,
+        "proved_wins": 347,
         "disproved_wins": 307,
         "avg_step_s": 2017.8
       },
@@ -612,11 +612,11 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 91
+          "count": 93
         },
         {
           "domain": "Topology",
-          "count": 68
+          "count": 69
         },
         {
           "domain": "Calculus",
@@ -632,7 +632,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 27
+          "count": 28
         },
         {
           "domain": "Convex Analysis",

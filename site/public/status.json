@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798080961.2348475,
+  "updated_at": 1798081267.0956306,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 21939.7,
       "total_steps": 32,
       "done_steps": 11,
-      "live_phase": "Step 12/73: generating rollouts (88 done, 3/8 groups)",
+      "live_phase": "Step 12/73: generating rollouts (122 done, 4/8 groups)",
       "producer": {
         "published_version": 11,
-        "in_flight_samples": 16,
-        "rows_submitted": 219,
-        "rows_completed": 217,
-        "rows_rejected": 126,
+        "in_flight_samples": 15,
+        "rows_submitted": 223,
+        "rows_completed": 219,
+        "rows_rejected": 127,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 5802169,
         "raw_samples": 1648,
-        "verified_wins": 477,
-        "proved_wins": 232,
-        "disproved_wins": 245,
+        "verified_wins": 485,
+        "proved_wins": 238,
+        "disproved_wins": 247,
         "avg_step_s": 1959.8
       },
       "rl_steps": [
@@ -308,19 +308,19 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 245
+          "count": 247
         },
         {
           "domain": "Measure Theory",
           "count": 58
         },
         {
-          "domain": "Calculus",
-          "count": 47
+          "domain": "Topology",
+          "count": 51
         },
         {
-          "domain": "Topology",
-          "count": 45
+          "domain": "Calculus",
+          "count": 47
         },
         {
           "domain": "Special Functions",

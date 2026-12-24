@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798118878.74698,
+  "updated_at": 1798119183.7841687,
   "versions": [
     {
       "id": "v10",
@@ -7,10 +7,10 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 60183.7,
+      "elapsed_s": 60254.2,
       "total_steps": 32,
       "done_steps": 32,
-      "live_phase": "Saving checkpoint (step 32) Evaluating the model after step 32",
+      "live_phase": "Evaluating the model after step 32 (18)",
       "producer": {
         "published_version": 32,
         "in_flight_samples": 0,

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798113809.9935734,
+  "updated_at": 1798113993.541783,
   "versions": [
     {
       "id": "v10",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 54458.6,
+      "elapsed_s": 55300.9,
       "total_steps": 32,
-      "done_steps": 26,
-      "live_phase": "Step 27/73: generating rollouts (162 done, 7/8 groups)",
+      "done_steps": 27,
+      "live_phase": "Step 28/73: generating rollouts (0 done)",
       "producer": {
-        "published_version": 26,
-        "in_flight_samples": 6,
-        "rows_submitted": 499,
-        "rows_completed": 498,
+        "published_version": 27,
+        "in_flight_samples": 16,
+        "rows_submitted": 501,
+        "rows_completed": 499,
         "rows_rejected": 283,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 13575642,
-        "raw_samples": 3824,
+        "trained_tokens": 14083285,
+        "raw_samples": 3992,
         "verified_wins": 667,
         "proved_wins": 358,
         "disproved_wins": 309,
-        "avg_step_s": 2081.4
+        "avg_step_s": 2044.4
       },
       "rl_steps": [
         {
@@ -678,6 +678,31 @@
           "sampler_latency_mean_s": 30.8,
           "sampler_errors": 0,
           "prompt_cache_hit_ratio": 0.0867
+        },
+        {
+          "step": 27,
+          "raw_reward": 0.75,
+          "filtered_reward": 0.5156,
+          "raw_samples": 168,
+          "filtered_samples": 64,
+          "filter_ratio": 0.619,
+          "truncated_ratio": 0.1141,
+          "completion_tokens_mean": 1934,
+          "trainable_tokens_min": 1294,
+          "trainable_tokens_max": 9379,
+          "target_tokens": 507643,
+          "grad_norm": 0.02064,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 1083.5,
+          "train_time_s": 143.5,
+          "wait_time_s": 940.0,
+          "train_tokens_per_s": 614.1,
+          "sampler_latency_mean_s": 29.8,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.0816
         }
       ],
       "domain_share": [

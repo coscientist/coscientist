@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798079372.750879,
+  "updated_at": 1798079677.726399,
   "versions": [
     {
       "id": "v10",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 20376.7,
+      "elapsed_s": 20830.4,
       "total_steps": 32,
       "done_steps": 10,
-      "live_phase": "Step 11/73: generating rollouts (31 done)",
+      "live_phase": "Step 11/73: generating rollouts (96 done, 3/8 groups)",
       "producer": {
         "published_version": 10,
-        "in_flight_samples": 17,
-        "rows_submitted": 190,
-        "rows_completed": 187,
-        "rows_rejected": 107,
+        "in_flight_samples": 16,
+        "rows_submitted": 198,
+        "rows_completed": 195,
+        "rows_rejected": 112,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 5279774,
         "raw_samples": 1472,
-        "verified_wins": 416,
-        "proved_wins": 204,
-        "disproved_wins": 212,
+        "verified_wins": 433,
+        "proved_wins": 209,
+        "disproved_wins": 224,
         "avg_step_s": 2027.5
       },
       "rl_steps": [
@@ -283,11 +283,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 212
+          "count": 224
         },
         {
           "domain": "Measure Theory",
-          "count": 49
+          "count": 52
         },
         {
           "domain": "Calculus",
@@ -299,7 +299,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 32
+          "count": 33
         },
         {
           "domain": "Real Analysis",
@@ -307,7 +307,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 14
+          "count": 15
         },
         {
           "domain": "Convex Analysis",
@@ -327,7 +327,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), (\u2200 x : \u211d, |deriv f x| \u2264 1) \u2192 \u2203 M : \u211d, \u2200 x : \u211d, |f x| \u2264 M"
+          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 (s \\ t).Nonempty \u2192 IsConnected (s \\ t)"
         },
         {
           "outcome": "PROVED",
@@ -337,7 +337,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (a b x y : \u211d), (a ^ 2 + b ^ 2) * (x ^ 2 + y ^ 2) \u2264 (a * x + b * y) ^ 2"
+          "statement": "\u2200 (x y : \u211d), (x ^ 2 + y ^ 2) / 2 \u2264 ((x + y) / 2) ^ 2"
         },
         {
           "outcome": "PROVED",
@@ -347,7 +347,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, ConvexOn \u211d Set.univ f \u2192 (\u2203 m, \u2200 x, m \u2264 f x) \u2192 \u2203 x0, \u2200 x, f x0 \u2264 f x"
+          "statement": "\u2200 (x y : \u211d), Real.exp (x + y) = Real.exp x + Real.exp y"
         },
         {
           "outcome": "PROVED",
@@ -357,17 +357,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (x y : \u211d), 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt (x + y) < Real.sqrt x + Real.sqrt y"
+          "statement": "\u2200 x y : \u211d, 0 \u2264 x \u2192 0 \u2264 y \u2192 Real.sqrt ((x ^ 2 + y ^ 2) / 2) \u2264 (x + y) / 2"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, interior (s \u222a t) = interior s \u222a interior t"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), (\u2200 x : \u211d, |deriv f x| \u2264 1) \u2192 \u2203 M : \u211d, \u2200 x : \u211d, |f x| \u2264 M"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (x y : \u211d), |x + y| = |x| + |y|"
+          "statement": "\u2200 (a b x y : \u211d), (a ^ 2 + b ^ 2) * (x ^ 2 + y ^ 2) \u2264 (a * x + b * y) ^ 2"
         }
       ],
       "eval": null

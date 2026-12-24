@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798117410.9825823,
+  "updated_at": 1798117717.3577933,
   "versions": [
     {
       "id": "v10",
@@ -10,21 +10,21 @@
       "elapsed_s": 58612.4,
       "total_steps": 32,
       "done_steps": 30,
-      "live_phase": "Step 31/73: generating rollouts (49 done, 2/8 groups)",
+      "live_phase": "Step 31/73: generating rollouts (110 done, 5/8 groups)",
       "producer": {
         "published_version": 30,
-        "in_flight_samples": 15,
-        "rows_submitted": 558,
-        "rows_completed": 555,
-        "rows_rejected": 313,
+        "in_flight_samples": 10,
+        "rows_submitted": 565,
+        "rows_completed": 562,
+        "rows_rejected": 317,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 15643088,
         "raw_samples": 4400,
-        "verified_wins": 678,
-        "proved_wins": 369,
+        "verified_wins": 681,
+        "proved_wins": 372,
         "disproved_wins": 309,
         "avg_step_s": 1943.6
       },
@@ -795,11 +795,11 @@
         },
         {
           "domain": "Calculus",
-          "count": 66
+          "count": 68
         },
         {
           "domain": "Special Functions",
-          "count": 56
+          "count": 57
         },
         {
           "domain": "Real Analysis",

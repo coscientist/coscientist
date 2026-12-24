@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798071670.8391721,
+  "updated_at": 1798071733.4206853,
   "versions": [
     {
       "id": "v10",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 12934.7,
+      "elapsed_s": 13029.7,
       "total_steps": 32,
-      "done_steps": 5,
-      "live_phase": "Step 6/73: training",
+      "done_steps": 6,
+      "live_phase": "Step 7/73: generating rollouts (0 done)",
       "producer": {
-        "published_version": 5,
-        "in_flight_samples": 0,
-        "rows_submitted": 114,
+        "published_version": 6,
+        "in_flight_samples": 16,
+        "rows_submitted": 116,
         "rows_completed": 114,
         "rows_rejected": 66,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 2507484,
-        "raw_samples": 744,
-        "verified_wins": 251,
+        "trained_tokens": 3046836,
+        "raw_samples": 912,
+        "verified_wins": 254,
         "proved_wins": 129,
-        "disproved_wins": 122,
-        "avg_step_s": 2151.6
+        "disproved_wins": 125,
+        "avg_step_s": 2154.6
       },
       "rl_steps": [
         {
@@ -153,12 +153,37 @@
           "sampler_latency_mean_s": 36.4,
           "sampler_errors": 0,
           "prompt_cache_hit_ratio": 0.0895
+        },
+        {
+          "step": 6,
+          "raw_reward": 0.6071,
+          "filtered_reward": 0.4688,
+          "raw_samples": 168,
+          "filtered_samples": 64,
+          "filter_ratio": 0.619,
+          "truncated_ratio": 0.1781,
+          "completion_tokens_mean": 2194,
+          "trainable_tokens_min": 898,
+          "trainable_tokens_max": 9811,
+          "target_tokens": 539352,
+          "grad_norm": 0.01593,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 2169.9,
+          "train_time_s": 376.4,
+          "wait_time_s": 1793.6,
+          "train_tokens_per_s": 314.6,
+          "sampler_latency_mean_s": 58.7,
+          "sampler_errors": 0,
+          "prompt_cache_hit_ratio": 0.068
         }
       ],
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 122
+          "count": 125
         },
         {
           "domain": "Measure Theory",
@@ -202,12 +227,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), deriv f 0 = 0 \u2192 \u2200 x : \u211d, f 0 \u2264 f x"
+          "statement": "\u2200 (x y : \u211d), Real.exp x \u2264 Real.exp y"
         },
         {
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), deriv f 0 = 0 \u2192 \u2200 x : \u211d, f 0 \u2264 f x"
         },
         {
           "outcome": "DISPROVED",
@@ -228,11 +258,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 x : \u211d, |Real.sin x| + |Real.cos x| \u2265 2"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (-x) = f x) \u2192 DifferentiableAt \u211d f 0"
         }
       ],
       "eval": null

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798075338.1595607,
+  "updated_at": 1798075643.896836,
   "versions": [
     {
       "id": "v10",
@@ -10,22 +10,22 @@
       "elapsed_s": 16537.2,
       "total_steps": 32,
       "done_steps": 8,
-      "live_phase": "Step 9/73: generating rollouts (20 done, 1/8 groups) Evaluating the model after step 8 (10)",
+      "live_phase": "Step 9/73: generating rollouts (57 done, 4/8 groups) Evaluating the model after step 8 (25)",
       "producer": {
         "published_version": 8,
-        "in_flight_samples": 13,
-        "rows_submitted": 153,
-        "rows_completed": 150,
-        "rows_rejected": 85,
+        "in_flight_samples": 15,
+        "rows_submitted": 158,
+        "rows_completed": 156,
+        "rows_rejected": 88,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 4176688,
         "raw_samples": 1192,
-        "verified_wins": 342,
-        "proved_wins": 171,
-        "disproved_wins": 171,
+        "verified_wins": 349,
+        "proved_wins": 175,
+        "disproved_wins": 174,
         "avg_step_s": 2030.5
       },
       "rl_steps": [
@@ -233,7 +233,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 171
+          "count": 174
         },
         {
           "domain": "Measure Theory",
@@ -241,11 +241,11 @@
         },
         {
           "domain": "Calculus",
-          "count": 39
+          "count": 41
         },
         {
           "domain": "Topology",
-          "count": 31
+          "count": 32
         },
         {
           "domain": "Special Functions",
@@ -253,7 +253,7 @@
         },
         {
           "domain": "Real Analysis",
-          "count": 10
+          "count": 11
         },
         {
           "domain": "Normed Spaces",
@@ -277,7 +277,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, StrictConvexOn \u211d Set.univ f \u2192 \u2203 x0 : \u211d, \u2200 x : \u211d, f x0 \u2264 f x"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), (\u2200 x : \u211d, f x > x) \u2192 \u2203 M : \u211d, \u2200 x : \u211d, f x - x \u2264 M"
         },
         {
           "outcome": "PROVED",
@@ -287,7 +287,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 a : \u2115 \u2192 \u211d, (\u2200 n, 0 < a n) \u2192 0 < \u2a05 n, a n"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, StrictConvexOn \u211d Set.univ f \u2192 \u2203 x0 : \u211d, \u2200 x : \u211d, f x0 \u2264 f x"
         },
         {
           "outcome": "PROVED",
@@ -297,12 +297,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous f \u2192 \u2203 x : \u211d, 0 < x \u2227 x < 1 \u2227 \u2200 y : \u211d, 0 < y \u2192 y < 1 \u2192 f y \u2264 f x"
+          "statement": "\u2200 a : \u2115 \u2192 \u211d, (\u2200 n, 0 < a n) \u2192 0 < \u2a05 n, a n"
         },
         {
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous f \u2192 \u2203 x : \u211d, 0 < x \u2227 x < 1 \u2227 \u2200 y : \u211d, 0 < y \u2192 y < 1 \u2192 f y \u2264 f x"
         },
         {
           "outcome": "DISPROVED",
@@ -313,11 +318,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 (a b \u03b5 : \u211d), a * b \u2264 (\u03b5 / 2) * a ^ 2 + (1 / (2 * \u03b5)) * b ^ 2"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, Convex \u211d s \u2192 Convex \u211d t \u2192 Convex \u211d (s \u222a t)"
         }
       ],
       "eval": null

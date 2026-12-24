@@ -1,16 +1,16 @@
 {
-  "updated_at": 1798156082.3296947,
+  "updated_at": 1798156205.322474,
   "versions": [
     {
       "id": "v11",
       "label": "v11",
       "method": "RLVR",
-      "running": true,
-      "started_at": null,
-      "elapsed_s": 0,
+      "running": false,
+      "started_at": 1798156188.0828352,
+      "elapsed_s": 0.0,
       "total_steps": 16,
       "done_steps": 0,
-      "live_phase": "",
+      "live_phase": "Complete",
       "producer": {},
       "totals": {
         "trained_tokens": 0,

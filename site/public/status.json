@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798106975.5568013,
+  "updated_at": 1798107280.4080193,
   "versions": [
     {
       "id": "v10",
@@ -7,16 +7,16 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 47967.2,
+      "elapsed_s": 48539.6,
       "total_steps": 32,
       "done_steps": 24,
-      "live_phase": "Evaluating the model after step 24 (20)",
+      "live_phase": "Step 25/73: generating rollouts (60 done, 1/8 groups) Evaluating the model after step 24 (32)",
       "producer": {
         "published_version": 24,
-        "in_flight_samples": 14,
-        "rows_submitted": 453,
-        "rows_completed": 450,
-        "rows_rejected": 258,
+        "in_flight_samples": 20,
+        "rows_submitted": 457,
+        "rows_completed": 454,
+        "rows_rejected": 261,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },

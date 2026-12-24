@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798082424.9209723,
+  "updated_at": 1798082728.8147538,
   "versions": [
     {
       "id": "v10",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 23697.9,
+      "elapsed_s": 24010.3,
       "total_steps": 32,
       "done_steps": 12,
-      "live_phase": "Step 13/73: generating rollouts (5 done)",
+      "live_phase": "Step 13/73: generating rollouts (56 done, 1/8 groups)",
       "producer": {
         "published_version": 12,
-        "in_flight_samples": 19,
-        "rows_submitted": 235,
-        "rows_completed": 232,
-        "rows_rejected": 136,
+        "in_flight_samples": 17,
+        "rows_submitted": 241,
+        "rows_completed": 238,
+        "rows_rejected": 141,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 6255714,
         "raw_samples": 1856,
-        "verified_wins": 509,
-        "proved_wins": 253,
-        "disproved_wins": 256,
+        "verified_wins": 524,
+        "proved_wins": 259,
+        "disproved_wins": 265,
         "avg_step_s": 1966.3
       },
       "rl_steps": [
@@ -333,11 +333,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 256
+          "count": 265
         },
         {
           "domain": "Measure Theory",
-          "count": 61
+          "count": 67
         },
         {
           "domain": "Topology",
@@ -377,7 +377,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), StrictMono f \u2192 Differentiable \u211d f \u2192 \u2200 x : \u211d, 0 < deriv f x"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Differentiable \u211d f \u2192 (\u2200 x, 0 < deriv f x) \u2192 \u2200 M : \u211d, \u2203 x, M < f x"
         },
         {
           "outcome": "PROVED",
@@ -387,7 +387,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 f 0 = 0 \u2192 (\u2200 x, 0 \u2264 f x) \u2192 \u2203 C : \u211d, \u2200 x : \u211d, f x \u2264 C * |x|"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), StrictMono f \u2192 Differentiable \u211d f \u2192 \u2200 x : \u211d, 0 < deriv f x"
         },
         {
           "outcome": "PROVED",
@@ -397,12 +397,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (x : \u211d), Real.sqrt (x ^ 2) = x"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 f 0 = 0 \u2192 (\u2200 x, 0 \u2264 f x) \u2192 \u2203 C : \u211d, \u2200 x : \u211d, f x \u2264 C * |x|"
         },
         {
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (x : \u211d), Real.sqrt (x ^ 2) = x"
         },
         {
           "outcome": "DISPROVED",
@@ -413,11 +418,6 @@
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, ContDiff \u211d \u22a4 f \u2192 \u2203 M : \u211d, \u2200 x : \u211d, |deriv f x| \u2264 M"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 \u2200 s : Set \u211d, IsBounded s \u2192 IsBounded (f \u207b\u00b9' s)"
         }
       ],
       "eval": null

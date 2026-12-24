@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798106671.2236285,
+  "updated_at": 1798106975.5568013,
   "versions": [
     {
       "id": "v10",
@@ -10,13 +10,13 @@
       "elapsed_s": 47967.2,
       "total_steps": 32,
       "done_steps": 24,
-      "live_phase": "Evaluating the model after step 24 (1)",
+      "live_phase": "Evaluating the model after step 24 (20)",
       "producer": {
         "published_version": 24,
-        "in_flight_samples": 13,
-        "rows_submitted": 449,
-        "rows_completed": 447,
-        "rows_rejected": 255,
+        "in_flight_samples": 14,
+        "rows_submitted": 453,
+        "rows_completed": 450,
+        "rows_rejected": 258,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },

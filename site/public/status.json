@@ -1,6 +1,30 @@
 {
-  "updated_at": 1798123821.7432446,
+  "updated_at": 1798156082.3296947,
   "versions": [
+    {
+      "id": "v11",
+      "label": "v11",
+      "method": "RLVR",
+      "running": true,
+      "started_at": null,
+      "elapsed_s": 0,
+      "total_steps": 16,
+      "done_steps": 0,
+      "live_phase": "",
+      "producer": {},
+      "totals": {
+        "trained_tokens": 0,
+        "raw_samples": 0,
+        "verified_wins": 0,
+        "proved_wins": 0,
+        "disproved_wins": 0,
+        "avg_step_s": 0.0
+      },
+      "rl_steps": [],
+      "domain_share": [],
+      "recent_wins": [],
+      "eval": null
+    },
     {
       "id": "v10",
       "label": "v10",

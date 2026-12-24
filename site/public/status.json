@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798088398.5833325,
+  "updated_at": 1798088703.4453046,
   "versions": [
     {
       "id": "v10",
@@ -10,7 +10,7 @@
       "elapsed_s": 29260.7,
       "total_steps": 32,
       "done_steps": 16,
-      "live_phase": "Step 17/73: waiting for evaluation Evaluating the model after step 16 (62)",
+      "live_phase": "Step 17/73: waiting for evaluation Evaluating the model after step 16 (65)",
       "producer": {
         "published_version": 16,
         "in_flight_samples": 0,

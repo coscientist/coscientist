@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798083033.4219742,
+  "updated_at": 1798083337.405072,
   "versions": [
     {
       "id": "v10",
@@ -10,21 +10,21 @@
       "elapsed_s": 24010.3,
       "total_steps": 32,
       "done_steps": 12,
-      "live_phase": "Step 13/73: generating rollouts (97 done, 2/8 groups)",
+      "live_phase": "Step 13/73: generating rollouts (132 done, 5/8 groups)",
       "producer": {
         "published_version": 12,
-        "in_flight_samples": 16,
-        "rows_submitted": 246,
-        "rows_completed": 243,
-        "rows_rejected": 145,
+        "in_flight_samples": 20,
+        "rows_submitted": 251,
+        "rows_completed": 248,
+        "rows_rejected": 147,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 6255714,
         "raw_samples": 1856,
-        "verified_wins": 530,
-        "proved_wins": 262,
+        "verified_wins": 540,
+        "proved_wins": 272,
         "disproved_wins": 268,
         "avg_step_s": 1966.3
       },
@@ -337,7 +337,7 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 67
+          "count": 71
         },
         {
           "domain": "Topology",
@@ -353,11 +353,11 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 21
+          "count": 24
         },
         {
           "domain": "Real Analysis",
-          "count": 20
+          "count": 23
         },
         {
           "domain": "Convex Analysis",
@@ -372,7 +372,7 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "\u2200 x y : \u211d, x \u2260 y \u2192 ((x + y) / 2) ^ 4 < (x ^ 4 + y ^ 4) / 2"
+          "statement": "\u2200 x : \u211d, \u2203 d : \u211d, HasDerivAt (fun t : \u211d => t / (1 + t ^ 2)) d x \u2227 |d| \u2264 1"
         },
         {
           "outcome": "DISPROVED",
@@ -382,12 +382,22 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "\u2200 x : \u211d, 0 \u2264 x \u2192 1 - x \u2264 1 / (1 + x) \u2227 1 / (1 + x) \u2264 1 - x + x ^ 2"
+          "statement": "\u2200 x y : \u211d, x \u2260 y \u2192 ((x + y) / 2) ^ 4 < (x ^ 4 + y ^ 4) / 2"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, Differentiable \u211d f \u2192 (\u2200 x, 0 < deriv f x) \u2192 \u2200 M : \u211d, \u2203 x, M < f x"
+        },
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 x : \u211d, 0 \u2264 x \u2192 1 - x \u2264 1 / (1 + x) \u2227 1 / (1 + x) \u2264 1 - x + x ^ 2"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), StrictMono f \u2192 Differentiable \u211d f \u2192 \u2200 x : \u211d, 0 < deriv f x"
         },
         {
           "outcome": "PROVED",
@@ -397,17 +407,12 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), StrictMono f \u2192 Differentiable \u211d f \u2192 \u2200 x : \u211d, 0 < deriv f x"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 f 0 = 0 \u2192 (\u2200 x, 0 \u2264 f x) \u2192 \u2203 C : \u211d, \u2200 x : \u211d, f x \u2264 C * |x|"
         },
         {
           "outcome": "PROVED",
           "domain": "Topology",
           "statement": "Isometry NNReal.toReal"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 f 0 = 0 \u2192 (\u2200 x, 0 \u2264 f x) \u2192 \u2203 C : \u211d, \u2200 x : \u211d, f x \u2264 C * |x|"
         },
         {
           "outcome": "DISPROVED",

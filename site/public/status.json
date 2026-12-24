@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798076256.7844281,
+  "updated_at": 1798076562.0597506,
   "versions": [
     {
       "id": "v10",
@@ -7,15 +7,15 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 16537.2,
+      "elapsed_s": 17852.7,
       "total_steps": 32,
       "done_steps": 8,
-      "live_phase": "Step 9/73: generating rollouts (128 done, 7/8 groups) Evaluating the model after step 8 (58)",
+      "live_phase": "Step 9/73: waiting for evaluation Evaluating the model after step 8 (77)",
       "producer": {
         "published_version": 8,
-        "in_flight_samples": 8,
+        "in_flight_samples": 0,
         "rows_submitted": 166,
-        "rows_completed": 165,
+        "rows_completed": 166,
         "rows_rejected": 94,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,9 +23,9 @@
       "totals": {
         "trained_tokens": 4176688,
         "raw_samples": 1192,
-        "verified_wins": 369,
+        "verified_wins": 371,
         "proved_wins": 183,
-        "disproved_wins": 186,
+        "disproved_wins": 188,
         "avg_step_s": 2030.5
       },
       "rl_steps": [
@@ -233,7 +233,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 186
+          "count": 188
         },
         {
           "domain": "Measure Theory",

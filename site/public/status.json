@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798083704.1677656,
+  "updated_at": 1798084009.5683887,
   "versions": [
     {
       "id": "v10",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798058667.0977483,
-      "elapsed_s": 24999.8,
+      "elapsed_s": 25256.1,
       "total_steps": 32,
       "done_steps": 13,
-      "live_phase": "Step 14/73: generating rollouts (5 done)",
+      "live_phase": "Step 14/73: generating rollouts (47 done, 1/8 groups)",
       "producer": {
         "published_version": 13,
-        "in_flight_samples": 18,
-        "rows_submitted": 255,
-        "rows_completed": 252,
-        "rows_rejected": 148,
+        "in_flight_samples": 17,
+        "rows_submitted": 260,
+        "rows_completed": 257,
+        "rows_rejected": 152,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 6849490,
         "raw_samples": 2016,
-        "verified_wins": 547,
-        "proved_wins": 276,
-        "disproved_wins": 271,
+        "verified_wins": 555,
+        "proved_wins": 279,
+        "disproved_wins": 276,
         "avg_step_s": 1915.2
       },
       "rl_steps": [
@@ -358,7 +358,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 271
+          "count": 276
         },
         {
           "domain": "Measure Theory",
@@ -374,7 +374,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 42
+          "count": 45
         },
         {
           "domain": "Normed Spaces",

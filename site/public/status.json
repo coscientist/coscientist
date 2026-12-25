@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798190760.8246367,
+  "updated_at": 1798191065.7731802,
   "versions": [
     {
       "id": "v11",
@@ -10,21 +10,21 @@
       "elapsed_s": 460.5,
       "total_steps": 8,
       "done_steps": 0,
-      "live_phase": "Step 1/23: generating rollouts (63 done, 4/8 groups) Evaluating the original model (65)",
+      "live_phase": "Step 1/23: generating rollouts (76 done, 5/8 groups) Evaluating the original model (71)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 1,
-        "rows_submitted": 8,
-        "rows_completed": 7,
-        "rows_rejected": 3,
+        "in_flight_samples": 4,
+        "rows_submitted": 10,
+        "rows_completed": 9,
+        "rows_rejected": 4,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 21,
-        "proved_wins": 6,
+        "verified_wins": 27,
+        "proved_wins": 12,
         "disproved_wins": 15,
         "avg_step_s": 0.0
       },
@@ -36,10 +36,19 @@
         },
         {
           "domain": "Real Analysis",
-          "count": 6
+          "count": 9
+        },
+        {
+          "domain": "Measure Theory",
+          "count": 3
         }
       ],
       "recent_wins": [
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 f g : \u211d \u2192 \u211d, ContDiff \u211d 2 f \u2192 ContDiff \u211d 2 g \u2192 ContDiff \u211d 2 (fun x => f (g x) * g x)"
+        },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",

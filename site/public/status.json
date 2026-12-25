@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798180516.958313,
+  "updated_at": 1798180821.5465758,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 23732.0,
       "total_steps": 16,
       "done_steps": 6,
-      "live_phase": "Step 7/46: generating rollouts (48 done, 3/8 groups)",
+      "live_phase": "Step 7/46: generating rollouts (62 done, 4/8 groups)",
       "producer": {
         "published_version": 6,
-        "in_flight_samples": 8,
-        "rows_submitted": 91,
-        "rows_completed": 90,
+        "in_flight_samples": 1,
+        "rows_submitted": 92,
+        "rows_completed": 91,
         "rows_rejected": 39,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 2766372,
         "raw_samples": 672,
-        "verified_wins": 223,
-        "proved_wins": 133,
+        "verified_wins": 227,
+        "proved_wins": 137,
         "disproved_wins": 90,
         "avg_step_s": 3905.2
       },
@@ -187,11 +187,11 @@
         },
         {
           "domain": "Calculus",
-          "count": 25
+          "count": 28
         },
         {
           "domain": "Real Analysis",
-          "count": 24
+          "count": 25
         },
         {
           "domain": "Topology",
@@ -218,7 +218,7 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "\u2200 c : \u211d, LipschitzWith 1 (fun x : \u211d => max x c)"
+          "statement": "StrictConcaveOn \u211d (Set.Ici (0 : \u211d)) (fun x : \u211d => x / (1 + x))"
         },
         {
           "outcome": "DISPROVED",
@@ -228,7 +228,7 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "ContDiff \u211d \u22a4 (fun x : \u211d => (1 + (x - 1) ^ 2)\u207b\u00b9)"
+          "statement": "\u2200 c : \u211d, LipschitzWith 1 (fun x : \u211d => max x c)"
         },
         {
           "outcome": "DISPROVED",
@@ -238,12 +238,22 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "\u2200 x y : \u211d, |x / (1 + |x|) - y / (1 + |y|)| \u2264 |x - y|"
+          "statement": "ContDiff \u211d \u22a4 (fun x : \u211d => (1 + (x - 1) ^ 2)\u207b\u00b9)"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
+        },
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 x y : \u211d, |x / (1 + |x|) - y / (1 + |y|)| \u2264 |x - y|"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 s : Set \u211d, IsClosed s \u2192 IsCompact s"
         },
         {
           "outcome": "PROVED",
@@ -253,22 +263,12 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s : Set \u211d, IsClosed s \u2192 IsCompact s"
-        },
-        {
-          "outcome": "PROVED",
-          "domain": "Convex Analysis",
-          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 2)"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
           "statement": "\u2200 s t : Set \u211d, interior (s \u222a t) = interior s \u222a interior t"
         },
         {
           "outcome": "PROVED",
           "domain": "Convex Analysis",
-          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 4 + x ^ 2)"
+          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 2)"
         },
         {
           "outcome": "DISPROVED",

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798157180.548896,
+  "updated_at": 1798157485.3455222,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 844.8,
       "total_steps": 16,
       "done_steps": 0,
-      "live_phase": "Step 1/46: generating rollouts (24 done, 0/8 groups) Evaluating the original model (23)",
+      "live_phase": "Step 1/46: generating rollouts (48 done, 3/8 groups) Evaluating the original model (42)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 2,
-        "rows_submitted": 3,
-        "rows_completed": 2,
-        "rows_rejected": 2,
+        "in_flight_samples": 8,
+        "rows_submitted": 7,
+        "rows_completed": 6,
+        "rows_rejected": 3,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 6,
-        "proved_wins": 6,
-        "disproved_wins": 0,
+        "verified_wins": 11,
+        "proved_wins": 8,
+        "disproved_wins": 3,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
@@ -37,6 +37,18 @@
         {
           "domain": "Topology",
           "count": 3
+        },
+        {
+          "domain": "Counterexample",
+          "count": 3
+        },
+        {
+          "domain": "Measure Theory",
+          "count": 1
+        },
+        {
+          "domain": "Special Functions",
+          "count": 1
         }
       ],
       "recent_wins": [

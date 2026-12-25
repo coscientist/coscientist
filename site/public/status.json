@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798201796.4597604,
+  "updated_at": 1798202102.1410987,
   "versions": [
     {
       "id": "v11",
@@ -10,21 +10,21 @@
       "elapsed_s": 12761.3,
       "total_steps": 8,
       "done_steps": 7,
-      "live_phase": "Step 8/23: generating rollouts (43 done, 3/8 groups)",
+      "live_phase": "Step 8/23: generating rollouts (71 done, 5/8 groups)",
       "producer": {
         "published_version": 7,
-        "in_flight_samples": 5,
-        "rows_submitted": 80,
-        "rows_completed": 79,
-        "rows_rejected": 20,
+        "in_flight_samples": 1,
+        "rows_submitted": 83,
+        "rows_completed": 82,
+        "rows_rejected": 21,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3200090,
         "raw_samples": 592,
-        "verified_wins": 186,
-        "proved_wins": 109,
+        "verified_wins": 195,
+        "proved_wins": 118,
         "disproved_wins": 77,
         "avg_step_s": 1784.3
       },
@@ -212,19 +212,19 @@
         },
         {
           "domain": "Measure Theory",
-          "count": 31
+          "count": 34
+        },
+        {
+          "domain": "Topology",
+          "count": 21
         },
         {
           "domain": "Real Analysis",
           "count": 18
         },
         {
-          "domain": "Topology",
-          "count": 18
-        },
-        {
           "domain": "Special Functions",
-          "count": 13
+          "count": 16
         },
         {
           "domain": "Calculus",

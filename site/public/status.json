@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798163455.6197886,
+  "updated_at": 1798163759.877275,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 5906.9,
       "total_steps": 16,
       "done_steps": 1,
-      "live_phase": "Step 2/46: generating rollouts (42 done, 4/8 groups)",
+      "live_phase": "Step 2/46: generating rollouts (48 done, 5/8 groups)",
       "producer": {
         "published_version": 1,
-        "in_flight_samples": 6,
-        "rows_submitted": 19,
-        "rows_completed": 18,
+        "in_flight_samples": 8,
+        "rows_submitted": 20,
+        "rows_completed": 19,
         "rows_rejected": 6,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 473562,
         "raw_samples": 104,
-        "verified_wins": 36,
-        "proved_wins": 30,
+        "verified_wins": 37,
+        "proved_wins": 31,
         "disproved_wins": 6,
         "avg_step_s": 5481.7
       },
@@ -70,7 +70,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 5
+          "count": 6
         },
         {
           "domain": "Measure Theory",

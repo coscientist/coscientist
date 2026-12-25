@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798194904.930095,
+  "updated_at": 1798195209.8731174,
   "versions": [
     {
       "id": "v11",
@@ -7,13 +7,13 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798188627.384339,
-      "elapsed_s": 6219.4,
+      "elapsed_s": 6580.2,
       "total_steps": 8,
       "done_steps": 1,
-      "live_phase": "Step 2/23: generating rollouts (0 done)",
+      "live_phase": "Step 2/23: generating rollouts (8 done, 0/8 groups)",
       "producer": {
         "published_version": 1,
-        "in_flight_samples": 8,
+        "in_flight_samples": 1,
         "rows_submitted": 15,
         "rows_completed": 14,
         "rows_rejected": 6,
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 466985,
         "raw_samples": 112,
-        "verified_wins": 39,
-        "proved_wins": 18,
+        "verified_wins": 40,
+        "proved_wins": 19,
         "disproved_wins": 21,
         "avg_step_s": 6177.4
       },
@@ -67,6 +67,10 @@
         {
           "domain": "Measure Theory",
           "count": 6
+        },
+        {
+          "domain": "Calculus",
+          "count": 1
         }
       ],
       "recent_wins": [

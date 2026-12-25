@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798200516.0506117,
+  "updated_at": 1798200820.801138,
   "versions": [
     {
       "id": "v11",
@@ -10,21 +10,21 @@
       "elapsed_s": 11358.1,
       "total_steps": 8,
       "done_steps": 6,
-      "live_phase": "Step 7/23: generating rollouts (46 done, 3/8 groups)",
+      "live_phase": "Step 7/23: generating rollouts (70 done, 6/8 groups)",
       "producer": {
         "published_version": 6,
-        "in_flight_samples": 2,
-        "rows_submitted": 67,
-        "rows_completed": 66,
-        "rows_rejected": 15,
+        "in_flight_samples": 8,
+        "rows_submitted": 71,
+        "rows_completed": 70,
+        "rows_rejected": 16,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2695619,
         "raw_samples": 488,
-        "verified_wins": 162,
-        "proved_wins": 94,
+        "verified_wins": 168,
+        "proved_wins": 100,
         "disproved_wins": 68,
         "avg_step_s": 1864.4
       },
@@ -195,15 +195,15 @@
         },
         {
           "domain": "Topology",
-          "count": 15
+          "count": 18
+        },
+        {
+          "domain": "Special Functions",
+          "count": 12
         },
         {
           "domain": "Normed Spaces",
           "count": 10
-        },
-        {
-          "domain": "Special Functions",
-          "count": 9
         },
         {
           "domain": "Calculus",

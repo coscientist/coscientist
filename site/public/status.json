@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798156875.8577492,
+  "updated_at": 1798157180.548896,
   "versions": [
     {
       "id": "v11",
@@ -7,24 +7,24 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798156330.1434278,
-      "elapsed_s": 92.6,
+      "elapsed_s": 844.8,
       "total_steps": 16,
       "done_steps": 0,
-      "live_phase": "Step 1/46: generating rollouts (12 done) Evaluating the original model (11)",
+      "live_phase": "Step 1/46: generating rollouts (24 done, 0/8 groups) Evaluating the original model (23)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 4,
-        "rows_submitted": 2,
-        "rows_completed": 1,
-        "rows_rejected": 1,
+        "in_flight_samples": 2,
+        "rows_submitted": 3,
+        "rows_completed": 2,
+        "rows_rejected": 2,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 3,
-        "proved_wins": 3,
+        "verified_wins": 6,
+        "proved_wins": 6,
         "disproved_wins": 0,
         "avg_step_s": 0.0
       },
@@ -32,6 +32,10 @@
       "domain_share": [
         {
           "domain": "Real Analysis",
+          "count": 3
+        },
+        {
+          "domain": "Topology",
           "count": 3
         }
       ],

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798176004.0143242,
+  "updated_at": 1798176307.7849488,
   "versions": [
     {
       "id": "v11",
@@ -10,10 +10,10 @@
       "elapsed_s": 18414.1,
       "total_steps": 16,
       "done_steps": 4,
-      "live_phase": "Step 5/46: generating rollouts (48 done, 3/8 groups)",
+      "live_phase": "Step 5/46: generating rollouts (55 done, 3/8 groups)",
       "producer": {
         "published_version": 4,
-        "in_flight_samples": 8,
+        "in_flight_samples": 1,
         "rows_submitted": 64,
         "rows_completed": 63,
         "rows_rejected": 28,
@@ -23,9 +23,9 @@
       "totals": {
         "trained_tokens": 1882003,
         "raw_samples": 456,
-        "verified_wins": 154,
+        "verified_wins": 157,
         "proved_wins": 98,
-        "disproved_wins": 56,
+        "disproved_wins": 59,
         "avg_step_s": 4513.5
       },
       "rl_steps": [
@@ -133,7 +133,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 56
+          "count": 59
         },
         {
           "domain": "Topology",

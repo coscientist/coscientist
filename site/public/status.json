@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798176917.6942246,
+  "updated_at": 1798177221.8715549,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 18414.1,
       "total_steps": 16,
       "done_steps": 4,
-      "live_phase": "Step 5/46: generating rollouts (79 done, 5/8 groups)",
+      "live_phase": "Step 5/46: generating rollouts (86 done, 6/8 groups)",
       "producer": {
         "published_version": 4,
         "in_flight_samples": 1,
-        "rows_submitted": 67,
-        "rows_completed": 66,
+        "rows_submitted": 68,
+        "rows_completed": 67,
         "rows_rejected": 29,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 1882003,
         "raw_samples": 456,
-        "verified_wins": 165,
-        "proved_wins": 103,
+        "verified_wins": 168,
+        "proved_wins": 106,
         "disproved_wins": 62,
         "avg_step_s": 4513.5
       },
@@ -152,12 +152,12 @@
           "count": 15
         },
         {
-          "domain": "Normed Spaces",
-          "count": 12
+          "domain": "Measure Theory",
+          "count": 13
         },
         {
-          "domain": "Measure Theory",
-          "count": 10
+          "domain": "Normed Spaces",
+          "count": 12
         },
         {
           "domain": "Convex Analysis",

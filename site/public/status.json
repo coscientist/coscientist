@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798201492.2641895,
+  "updated_at": 1798201796.4597604,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 12761.3,
       "total_steps": 8,
       "done_steps": 7,
-      "live_phase": "Step 8/23: generating rollouts (24 done, 1/8 groups)",
+      "live_phase": "Step 8/23: generating rollouts (43 done, 3/8 groups)",
       "producer": {
         "published_version": 7,
-        "in_flight_samples": 2,
-        "rows_submitted": 77,
-        "rows_completed": 76,
-        "rows_rejected": 19,
+        "in_flight_samples": 5,
+        "rows_submitted": 80,
+        "rows_completed": 79,
+        "rows_rejected": 20,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3200090,
         "raw_samples": 592,
-        "verified_wins": 182,
-        "proved_wins": 108,
-        "disproved_wins": 74,
+        "verified_wins": 186,
+        "proved_wins": 109,
+        "disproved_wins": 77,
         "avg_step_s": 1784.3
       },
       "rl_steps": [
@@ -208,7 +208,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 74
+          "count": 77
         },
         {
           "domain": "Measure Theory",
@@ -224,7 +224,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 12
+          "count": 13
         },
         {
           "domain": "Calculus",

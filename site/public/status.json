@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798172286.1403866,
+  "updated_at": 1798172590.650298,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 14688.8,
       "total_steps": 16,
       "done_steps": 3,
-      "live_phase": "Step 4/46: generating rollouts (55 done, 3/8 groups)",
+      "live_phase": "Step 4/46: generating rollouts (64 done, 4/8 groups)",
       "producer": {
         "published_version": 3,
-        "in_flight_samples": 1,
-        "rows_submitted": 50,
-        "rows_completed": 49,
-        "rows_rejected": 22,
+        "in_flight_samples": 8,
+        "rows_submitted": 52,
+        "rows_completed": 51,
+        "rows_rejected": 23,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 1433693,
         "raw_samples": 344,
-        "verified_wins": 117,
+        "verified_wins": 120,
         "proved_wins": 79,
-        "disproved_wins": 38,
+        "disproved_wins": 41,
         "avg_step_s": 4777.4
       },
       "rl_steps": [
@@ -108,7 +108,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 38
+          "count": 41
         },
         {
           "domain": "Topology",
@@ -148,7 +148,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, Function.Surjective (f \u2218 g) \u2192 Function.Surjective g"
         },
         {
           "outcome": "PROVED",
@@ -158,7 +158,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 IsConnected (s \u222a t)"
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
         },
         {
           "outcome": "PROVED",
@@ -168,12 +168,17 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
+          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 IsConnected (s \u222a t)"
         },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "StrictConcaveOn \u211d Set.univ (fun x : \u211d => -(x ^ 2))"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
         }
       ],
       "eval": null

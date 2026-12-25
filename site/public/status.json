@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798191370.3012826,
+  "updated_at": 1798191674.4830663,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 460.5,
       "total_steps": 8,
       "done_steps": 0,
-      "live_phase": "Step 1/23: generating rollouts (80 done, 6/8 groups) Evaluating the original model (79)",
+      "live_phase": "Step 1/23: generating rollouts (94 done, 7/8 groups) Evaluating the original model (100)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 8,
-        "rows_submitted": 11,
-        "rows_completed": 10,
+        "in_flight_samples": 1,
+        "rows_submitted": 12,
+        "rows_completed": 11,
         "rows_rejected": 4,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 27,
-        "proved_wins": 12,
+        "verified_wins": 33,
+        "proved_wins": 18,
         "disproved_wins": 15,
         "avg_step_s": 0.0
       },
@@ -36,11 +36,11 @@
         },
         {
           "domain": "Real Analysis",
-          "count": 9
+          "count": 12
         },
         {
           "domain": "Measure Theory",
-          "count": 3
+          "count": 6
         }
       ],
       "recent_wins": [

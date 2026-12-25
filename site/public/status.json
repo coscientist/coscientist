@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798163149.570316,
+  "updated_at": 1798163455.6197886,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 5906.9,
       "total_steps": 16,
       "done_steps": 1,
-      "live_phase": "Step 2/46: generating rollouts (34 done, 3/8 groups)",
+      "live_phase": "Step 2/46: generating rollouts (42 done, 4/8 groups)",
       "producer": {
         "published_version": 1,
         "in_flight_samples": 6,
-        "rows_submitted": 18,
-        "rows_completed": 17,
+        "rows_submitted": 19,
+        "rows_completed": 18,
         "rows_rejected": 6,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 473562,
         "raw_samples": 104,
-        "verified_wins": 33,
-        "proved_wins": 27,
+        "verified_wins": 36,
+        "proved_wins": 30,
         "disproved_wins": 6,
         "avg_step_s": 5481.7
       },
@@ -66,6 +66,10 @@
         },
         {
           "domain": "Calculus",
+          "count": 6
+        },
+        {
+          "domain": "Normed Spaces",
           "count": 5
         },
         {
@@ -79,22 +83,23 @@
         {
           "domain": "Special Functions",
           "count": 3
-        },
-        {
-          "domain": "Normed Spaces",
-          "count": 3
         }
       ],
       "recent_wins": [
         {
           "outcome": "PROVED",
-          "domain": "Real Analysis",
-          "statement": "StrictConcaveOn \u211d Set.univ (fun x : \u211d => -(x ^ 2))"
+          "domain": "Normed Spaces",
+          "statement": "Isometry ((\u2191) : \u2124 \u2192 \u211d)"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
+        },
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "StrictConcaveOn \u211d Set.univ (fun x : \u211d => -(x ^ 2))"
         }
       ],
       "eval": null

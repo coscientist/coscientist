@@ -1,19 +1,19 @@
 {
-  "updated_at": 1798204974.1825478,
+  "updated_at": 1798205097.5243537,
   "versions": [
     {
       "id": "v11",
       "label": "v11",
       "method": "RLVR",
-      "running": true,
+      "running": false,
       "started_at": 1798188627.384339,
       "elapsed_s": 16325.5,
-      "total_steps": 8,
+      "total_steps": 9,
       "done_steps": 9,
-      "live_phase": "Step 10/23: generating rollouts (0 done)",
+      "live_phase": "Complete",
       "producer": {
         "published_version": 9,
-        "in_flight_samples": 8,
+        "in_flight_samples": 0,
         "rows_submitted": 101,
         "rows_completed": 100,
         "rows_rejected": 28,

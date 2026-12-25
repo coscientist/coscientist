@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798187527.185237,
+  "updated_at": 1798187832.7452586,
   "versions": [
     {
       "id": "v11",
@@ -7,15 +7,15 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798156330.1434278,
-      "elapsed_s": 31148.1,
+      "elapsed_s": 31342.7,
       "total_steps": 16,
       "done_steps": 9,
-      "live_phase": "Step 10/46: generating rollouts (0 done)",
+      "live_phase": "Step 10/46: generating rollouts (14 done, 1/8 groups)",
       "producer": {
         "published_version": 9,
-        "in_flight_samples": 8,
-        "rows_submitted": 123,
-        "rows_completed": 122,
+        "in_flight_samples": 2,
+        "rows_submitted": 124,
+        "rows_completed": 123,
         "rows_rejected": 50,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 3998550,
         "raw_samples": 976,
-        "verified_wins": 310,
-        "proved_wins": 188,
+        "verified_wins": 316,
+        "proved_wins": 194,
         "disproved_wins": 122,
         "avg_step_s": 3450.6
       },
@@ -270,7 +270,7 @@
         },
         {
           "domain": "Topology",
-          "count": 30
+          "count": 33
         },
         {
           "domain": "Measure Theory",
@@ -282,7 +282,7 @@
         },
         {
           "domain": "Normed Spaces",
-          "count": 15
+          "count": 18
         },
         {
           "domain": "Convex Analysis",

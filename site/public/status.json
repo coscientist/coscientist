@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798157485.3455222,
+  "updated_at": 1798157789.9563441,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 844.8,
       "total_steps": 16,
       "done_steps": 0,
-      "live_phase": "Step 1/46: generating rollouts (48 done, 3/8 groups) Evaluating the original model (42)",
+      "live_phase": "Step 1/46: generating rollouts (67 done, 5/8 groups) Evaluating the original model (64)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 8,
-        "rows_submitted": 7,
-        "rows_completed": 6,
+        "in_flight_samples": 6,
+        "rows_submitted": 9,
+        "rows_completed": 8,
         "rows_rejected": 3,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,19 +23,19 @@
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 11,
-        "proved_wins": 8,
+        "verified_wins": 18,
+        "proved_wins": 15,
         "disproved_wins": 3,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
       "domain_share": [
         {
-          "domain": "Real Analysis",
-          "count": 3
+          "domain": "Topology",
+          "count": 5
         },
         {
-          "domain": "Topology",
+          "domain": "Real Analysis",
           "count": 3
         },
         {
@@ -43,11 +43,15 @@
           "count": 3
         },
         {
-          "domain": "Measure Theory",
-          "count": 1
+          "domain": "Special Functions",
+          "count": 3
         },
         {
-          "domain": "Special Functions",
+          "domain": "Calculus",
+          "count": 3
+        },
+        {
+          "domain": "Measure Theory",
           "count": 1
         }
       ],

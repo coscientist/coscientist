@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798165891.0435126,
+  "updated_at": 1798166194.954509,
   "versions": [
     {
       "id": "v11",
@@ -10,21 +10,21 @@
       "elapsed_s": 5906.9,
       "total_steps": 16,
       "done_steps": 1,
-      "live_phase": "Step 2/46: generating rollouts (104 done, 6/8 groups)",
+      "live_phase": "Step 2/46: generating rollouts (120 done, 7/8 groups)",
       "producer": {
         "published_version": 1,
-        "in_flight_samples": 1,
-        "rows_submitted": 26,
-        "rows_completed": 25,
-        "rows_rejected": 11,
+        "in_flight_samples": 8,
+        "rows_submitted": 29,
+        "rows_completed": 28,
+        "rows_rejected": 13,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 473562,
         "raw_samples": 104,
-        "verified_wins": 52,
-        "proved_wins": 37,
+        "verified_wins": 58,
+        "proved_wins": 43,
         "disproved_wins": 15,
         "avg_step_s": 5481.7
       },
@@ -62,11 +62,15 @@
         },
         {
           "domain": "Topology",
-          "count": 9
+          "count": 12
         },
         {
           "domain": "Calculus",
           "count": 9
+        },
+        {
+          "domain": "Real Analysis",
+          "count": 6
         },
         {
           "domain": "Special Functions",
@@ -79,22 +83,23 @@
         {
           "domain": "Measure Theory",
           "count": 4
-        },
-        {
-          "domain": "Real Analysis",
-          "count": 3
         }
       ],
       "recent_wins": [
         {
           "outcome": "PROVED",
-          "domain": "Normed Spaces",
-          "statement": "Isometry ((\u2191) : \u2124 \u2192 \u211d)"
+          "domain": "Real Analysis",
+          "statement": "\u2200 (a b c : \u211d), (\u222b _ in a..b, c) = (b - a) * c"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
+        },
+        {
+          "outcome": "PROVED",
+          "domain": "Normed Spaces",
+          "statement": "Isometry ((\u2191) : \u2124 \u2192 \u211d)"
         },
         {
           "outcome": "PROVED",

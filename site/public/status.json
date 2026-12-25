@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798158094.8935606,
+  "updated_at": 1798158398.705651,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 844.8,
       "total_steps": 16,
       "done_steps": 0,
-      "live_phase": "Step 1/46: generating rollouts (85 done, 6/8 groups) Evaluating the original model (77)",
+      "live_phase": "Step 1/46: generating rollouts (98 done, 7/8 groups) Evaluating the original model (114)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 2,
-        "rows_submitted": 11,
-        "rows_completed": 10,
-        "rows_rejected": 4,
+        "in_flight_samples": 8,
+        "rows_submitted": 13,
+        "rows_completed": 12,
+        "rows_rejected": 5,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 18,
-        "proved_wins": 15,
-        "disproved_wins": 3,
+        "verified_wins": 23,
+        "proved_wins": 18,
+        "disproved_wins": 5,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
@@ -35,11 +35,15 @@
           "count": 5
         },
         {
-          "domain": "Real Analysis",
-          "count": 3
+          "domain": "Counterexample",
+          "count": 5
         },
         {
-          "domain": "Counterexample",
+          "domain": "Measure Theory",
+          "count": 4
+        },
+        {
+          "domain": "Real Analysis",
           "count": 3
         },
         {
@@ -49,10 +53,6 @@
         {
           "domain": "Calculus",
           "count": 3
-        },
-        {
-          "domain": "Measure Theory",
-          "count": 1
         }
       ],
       "recent_wins": [
@@ -60,6 +60,11 @@
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "StrictConcaveOn \u211d Set.univ (fun x : \u211d => -(x ^ 2))"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
         }
       ],
       "eval": null

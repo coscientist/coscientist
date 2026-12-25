@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798175394.1414287,
+  "updated_at": 1798175699.427708,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 18414.1,
       "total_steps": 16,
       "done_steps": 4,
-      "live_phase": "Step 5/46: generating rollouts (24 done, 1/8 groups)",
+      "live_phase": "Step 5/46: generating rollouts (40 done, 2/8 groups)",
       "producer": {
         "published_version": 4,
         "in_flight_samples": 8,
-        "rows_submitted": 61,
-        "rows_completed": 60,
-        "rows_rejected": 27,
+        "rows_submitted": 63,
+        "rows_completed": 62,
+        "rows_rejected": 28,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 1882003,
         "raw_samples": 456,
-        "verified_wins": 147,
-        "proved_wins": 97,
-        "disproved_wins": 50,
+        "verified_wins": 151,
+        "proved_wins": 98,
+        "disproved_wins": 53,
         "avg_step_s": 4513.5
       },
       "rl_steps": [
@@ -133,7 +133,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 50
+          "count": 53
         },
         {
           "domain": "Topology",
@@ -149,7 +149,7 @@
         },
         {
           "domain": "Special Functions",
-          "count": 12
+          "count": 13
         },
         {
           "domain": "Normed Spaces",
@@ -173,7 +173,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, closure (s \u2229 t) = closure s \u2229 closure t"
+          "statement": "\u2200 f : \u2115 \u2192 \u2115, Function.Surjective f \u2192 Function.Injective f"
         },
         {
           "outcome": "PROVED",
@@ -183,7 +183,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
+          "statement": "\u2200 s t : Set \u211d, closure (s \u2229 t) = closure s \u2229 closure t"
         },
         {
           "outcome": "PROVED",
@@ -193,7 +193,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, AntilipschitzWith 1 f \u2192 Function.Surjective f"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 (\u2200 x, f (x + 1) = f x) \u2192 \u2200 x y, f x = f y"
         },
         {
           "outcome": "PROVED",
@@ -203,7 +203,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f g : \u2115 \u2192 \u2115, Function.Surjective (f \u2218 g) \u2192 Function.Surjective g"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, AntilipschitzWith 1 f \u2192 Function.Surjective f"
         },
         {
           "outcome": "PROVED",
@@ -213,7 +213,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, Function.Surjective (f \u2218 g) \u2192 Function.Surjective g"
         },
         {
           "outcome": "PROVED",
@@ -223,7 +223,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, IsConnected s \u2192 IsConnected t \u2192 IsConnected (s \u222a t)"
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
         }
       ],
       "eval": null

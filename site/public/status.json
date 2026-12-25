@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798174785.2813363,
+  "updated_at": 1798175089.5449438,
   "versions": [
     {
       "id": "v11",
@@ -10,10 +10,10 @@
       "elapsed_s": 18414.1,
       "total_steps": 16,
       "done_steps": 4,
-      "live_phase": "Step 5/46: generating rollouts (8 done, 1/8 groups)",
+      "live_phase": "Step 5/46: generating rollouts (14 done, 1/8 groups)",
       "producer": {
         "published_version": 4,
-        "in_flight_samples": 8,
+        "in_flight_samples": 2,
         "rows_submitted": 59,
         "rows_completed": 58,
         "rows_rejected": 25,
@@ -23,8 +23,8 @@
       "totals": {
         "trained_tokens": 1882003,
         "raw_samples": 456,
-        "verified_wins": 141,
-        "proved_wins": 91,
+        "verified_wins": 144,
+        "proved_wins": 94,
         "disproved_wins": 50,
         "avg_step_s": 4513.5
       },
@@ -161,14 +161,14 @@
         },
         {
           "domain": "Convex Analysis",
-          "count": 4
+          "count": 7
         }
       ],
       "recent_wins": [
         {
           "outcome": "PROVED",
           "domain": "Convex Analysis",
-          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 4 + x ^ 2)"
+          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 2)"
         },
         {
           "outcome": "DISPROVED",
@@ -177,8 +177,8 @@
         },
         {
           "outcome": "PROVED",
-          "domain": "Real Analysis",
-          "statement": "\u2200 u v : \u2115 \u2192 \u211d, CauchySeq u \u2192 CauchySeq v \u2192 CauchySeq (fun n => u n + v n)"
+          "domain": "Convex Analysis",
+          "statement": "StrictConvexOn \u211d Set.univ (fun x : \u211d => x ^ 4 + x ^ 2)"
         },
         {
           "outcome": "DISPROVED",
@@ -188,12 +188,22 @@
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
-          "statement": "\u2200 (a b c : \u211d), (\u222b _ in a..b, c) = (b - a) * c"
+          "statement": "\u2200 u v : \u2115 \u2192 \u211d, CauchySeq u \u2192 CauchySeq v \u2192 CauchySeq (fun n => u n + v n)"
         },
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
           "statement": "\u2200 f : \u211d \u2192 \u211d, AntilipschitzWith 1 f \u2192 Function.Surjective f"
+        },
+        {
+          "outcome": "PROVED",
+          "domain": "Real Analysis",
+          "statement": "\u2200 (a b c : \u211d), (\u222b _ in a..b, c) = (b - a) * c"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, Function.Surjective (f \u2218 g) \u2192 Function.Surjective g"
         },
         {
           "outcome": "PROVED",
@@ -203,17 +213,12 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f g : \u2115 \u2192 \u2115, Function.Surjective (f \u2218 g) \u2192 Function.Surjective g"
+          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
         },
         {
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "StrictConcaveOn \u211d Set.univ (fun x : \u211d => -(x ^ 2))"
-        },
-        {
-          "outcome": "DISPROVED",
-          "domain": "Counterexample",
-          "statement": "\u2200 f g : \u2115 \u2192 \u2115, (\u2200 n, g (f n) = n) \u2192 \u2200 n, f (g n) = n"
         },
         {
           "outcome": "DISPROVED",

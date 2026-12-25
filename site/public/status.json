@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798203082.0619988,
+  "updated_at": 1798203388.0716317,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 13953.5,
       "total_steps": 8,
       "done_steps": 8,
-      "live_phase": "Step 9/23: generating rollouts (49 done, 4/8 groups) Evaluating the model after step 8 (45)",
+      "live_phase": "Step 9/23: generating rollouts (81 done, 5/8 groups) Evaluating the model after step 8 (68)",
       "producer": {
         "published_version": 8,
         "in_flight_samples": 7,
-        "rows_submitted": 94,
-        "rows_completed": 93,
-        "rows_rejected": 25,
+        "rows_submitted": 98,
+        "rows_completed": 97,
+        "rows_rejected": 28,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 3663862,
         "raw_samples": 696,
-        "verified_wins": 219,
+        "verified_wins": 220,
         "proved_wins": 128,
-        "disproved_wins": 91,
+        "disproved_wins": 92,
         "avg_step_s": 1724.9
       },
       "rl_steps": [
@@ -233,7 +233,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 91
+          "count": 92
         },
         {
           "domain": "Measure Theory",

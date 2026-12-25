@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798199907.6538043,
+  "updated_at": 1798200212.237687,
   "versions": [
     {
       "id": "v11",
@@ -7,25 +7,25 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798188627.384339,
-      "elapsed_s": 11228.6,
+      "elapsed_s": 11358.1,
       "total_steps": 8,
       "done_steps": 6,
-      "live_phase": "Step 7/23: generating rollouts (0 done)",
+      "live_phase": "Step 7/23: generating rollouts (24 done, 2/8 groups)",
       "producer": {
         "published_version": 6,
         "in_flight_samples": 8,
-        "rows_submitted": 62,
-        "rows_completed": 61,
-        "rows_rejected": 13,
+        "rows_submitted": 65,
+        "rows_completed": 64,
+        "rows_rejected": 14,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2695619,
         "raw_samples": 488,
-        "verified_wins": 152,
-        "proved_wins": 90,
-        "disproved_wins": 62,
+        "verified_wins": 158,
+        "proved_wins": 93,
+        "disproved_wins": 65,
         "avg_step_s": 1864.4
       },
       "rl_steps": [
@@ -183,11 +183,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 62
+          "count": 65
         },
         {
           "domain": "Measure Theory",
-          "count": 28
+          "count": 31
         },
         {
           "domain": "Real Analysis",

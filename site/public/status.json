@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798178073.8733044,
+  "updated_at": 1798178378.839857,
   "versions": [
     {
       "id": "v11",
@@ -10,21 +10,21 @@
       "elapsed_s": 21415.0,
       "total_steps": 16,
       "done_steps": 5,
-      "live_phase": "Step 6/46: generating rollouts (8 done)",
+      "live_phase": "Step 6/46: generating rollouts (16 done)",
       "producer": {
         "published_version": 5,
         "in_flight_samples": 8,
-        "rows_submitted": 71,
-        "rows_completed": 70,
-        "rows_rejected": 30,
+        "rows_submitted": 72,
+        "rows_completed": 71,
+        "rows_rejected": 31,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 2313575,
         "raw_samples": 552,
-        "verified_wins": 174,
-        "proved_wins": 106,
+        "verified_wins": 177,
+        "proved_wins": 109,
         "disproved_wins": 68,
         "avg_step_s": 4264.5
       },
@@ -186,7 +186,7 @@
         },
         {
           "domain": "Convex Analysis",
-          "count": 7
+          "count": 10
         }
       ],
       "recent_wins": [

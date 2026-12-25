@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798188628.8806212,
+  "updated_at": 1798188932.7626848,
   "versions": [
     {
       "id": "v11",
@@ -7,21 +7,34 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798188627.384339,
-      "elapsed_s": 0.0,
+      "elapsed_s": 42.0,
       "total_steps": 8,
       "done_steps": 0,
-      "live_phase": "Finishing up",
-      "producer": {},
+      "live_phase": "Step 1/23: generating rollouts (7 done) Evaluating the original model (9)",
+      "producer": {
+        "published_version": 0,
+        "in_flight_samples": 8,
+        "rows_submitted": 2,
+        "rows_completed": 1,
+        "rows_rejected": 1,
+        "buffered_groups": 0,
+        "recoverable_errors": 0
+      },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 0,
+        "verified_wins": 3,
         "proved_wins": 0,
-        "disproved_wins": 0,
+        "disproved_wins": 3,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
-      "domain_share": [],
+      "domain_share": [
+        {
+          "domain": "Counterexample",
+          "count": 3
+        }
+      ],
       "recent_wins": [],
       "eval": null
     },

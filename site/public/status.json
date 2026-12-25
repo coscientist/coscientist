@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798202407.57369,
+  "updated_at": 1798202469.7415955,
   "versions": [
     {
       "id": "v11",
@@ -7,26 +7,26 @@
       "method": "RLVR",
       "running": true,
       "started_at": 1798188627.384339,
-      "elapsed_s": 12761.3,
+      "elapsed_s": 13841.5,
       "total_steps": 8,
-      "done_steps": 7,
-      "live_phase": "Step 8/23: generating rollouts (96 done, 7/8 groups)",
+      "done_steps": 8,
+      "live_phase": "Saving checkpoint (step 8) Evaluating the model after step 8",
       "producer": {
         "published_version": 7,
-        "in_flight_samples": 8,
+        "in_flight_samples": 0,
         "rows_submitted": 87,
-        "rows_completed": 86,
+        "rows_completed": 87,
         "rows_rejected": 23,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
-        "trained_tokens": 3200090,
-        "raw_samples": 592,
-        "verified_wins": 204,
+        "trained_tokens": 3663862,
+        "raw_samples": 696,
+        "verified_wins": 206,
         "proved_wins": 124,
-        "disproved_wins": 80,
-        "avg_step_s": 1784.3
+        "disproved_wins": 82,
+        "avg_step_s": 1724.9
       },
       "rl_steps": [
         {
@@ -203,12 +203,37 @@
           "sampler_latency_mean_s": 18.7,
           "sampler_errors": 1,
           "prompt_cache_hit_ratio": 0.2655
+        },
+        {
+          "step": 8,
+          "raw_reward": 0.5577,
+          "filtered_reward": 0.4375,
+          "raw_samples": 104,
+          "filtered_samples": 64,
+          "filter_ratio": 0.3846,
+          "truncated_ratio": 0.0081,
+          "completion_tokens_mean": 1305,
+          "trainable_tokens_min": 267,
+          "trainable_tokens_max": 6117,
+          "target_tokens": 463772,
+          "grad_norm": 0.03586,
+          "ppo_kl": 0.0,
+          "ppo_clip_frac": 0.0,
+          "ppo_ratio_mean": 1.0,
+          "inference_k3": 0.0,
+          "step_time_s": 1309.6,
+          "train_time_s": 66.1,
+          "wait_time_s": 1243.4,
+          "train_tokens_per_s": 431.3,
+          "sampler_latency_mean_s": 16.4,
+          "sampler_errors": 1,
+          "prompt_cache_hit_ratio": 0.3089
         }
       ],
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 80
+          "count": 82
         },
         {
           "domain": "Measure Theory",

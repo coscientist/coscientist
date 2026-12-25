@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798191674.4830663,
+  "updated_at": 1798191978.4859476,
   "versions": [
     {
       "id": "v11",
@@ -10,29 +10,29 @@
       "elapsed_s": 460.5,
       "total_steps": 8,
       "done_steps": 0,
-      "live_phase": "Step 1/23: generating rollouts (94 done, 7/8 groups) Evaluating the original model (100)",
+      "live_phase": "Step 1/23: generating rollouts (104 done, 7/8 groups) Evaluating the original model (122)",
       "producer": {
         "published_version": 0,
-        "in_flight_samples": 1,
-        "rows_submitted": 12,
-        "rows_completed": 11,
-        "rows_rejected": 4,
+        "in_flight_samples": 8,
+        "rows_submitted": 14,
+        "rows_completed": 13,
+        "rows_rejected": 6,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 0,
         "raw_samples": 0,
-        "verified_wins": 33,
+        "verified_wins": 36,
         "proved_wins": 18,
-        "disproved_wins": 15,
+        "disproved_wins": 18,
         "avg_step_s": 0.0
       },
       "rl_steps": [],
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 15
+          "count": 18
         },
         {
           "domain": "Real Analysis",
@@ -48,6 +48,11 @@
           "outcome": "PROVED",
           "domain": "Real Analysis",
           "statement": "\u2200 f g : \u211d \u2192 \u211d, ContDiff \u211d 2 f \u2192 ContDiff \u211d 2 g \u2192 ContDiff \u211d 2 (fun x => f (g x) * g x)"
+        },
+        {
+          "outcome": "DISPROVED",
+          "domain": "Counterexample",
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 Function.Surjective f \u2192 f 0 = 0 \u2192 Function.Injective f"
         },
         {
           "outcome": "PROVED",

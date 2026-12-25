@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798171981.848737,
+  "updated_at": 1798172286.1403866,
   "versions": [
     {
       "id": "v11",
@@ -10,22 +10,22 @@
       "elapsed_s": 14688.8,
       "total_steps": 16,
       "done_steps": 3,
-      "live_phase": "Step 4/46: generating rollouts (42 done, 3/8 groups)",
+      "live_phase": "Step 4/46: generating rollouts (55 done, 3/8 groups)",
       "producer": {
         "published_version": 3,
-        "in_flight_samples": 6,
-        "rows_submitted": 49,
-        "rows_completed": 48,
-        "rows_rejected": 21,
+        "in_flight_samples": 1,
+        "rows_submitted": 50,
+        "rows_completed": 49,
+        "rows_rejected": 22,
         "buffered_groups": 0,
         "recoverable_errors": 0
       },
       "totals": {
         "trained_tokens": 1433693,
         "raw_samples": 344,
-        "verified_wins": 113,
-        "proved_wins": 76,
-        "disproved_wins": 37,
+        "verified_wins": 117,
+        "proved_wins": 79,
+        "disproved_wins": 38,
         "avg_step_s": 4777.4
       },
       "rl_steps": [
@@ -108,7 +108,11 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 37
+          "count": 38
+        },
+        {
+          "domain": "Topology",
+          "count": 18
         },
         {
           "domain": "Calculus",
@@ -116,10 +120,6 @@
         },
         {
           "domain": "Real Analysis",
-          "count": 15
-        },
-        {
-          "domain": "Topology",
           "count": 15
         },
         {

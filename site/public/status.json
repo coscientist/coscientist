@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798179298.444379,
+  "updated_at": 1798179603.4496405,
   "versions": [
     {
       "id": "v11",
@@ -10,12 +10,12 @@
       "elapsed_s": 22135.1,
       "total_steps": 16,
       "done_steps": 5,
-      "live_phase": "Step 6/46: generating rollouts (78 done, 3/8 groups)",
+      "live_phase": "Step 6/46: generating rollouts (100 done, 5/8 groups)",
       "producer": {
         "published_version": 5,
-        "in_flight_samples": 8,
-        "rows_submitted": 80,
-        "rows_completed": 79,
+        "in_flight_samples": 4,
+        "rows_submitted": 82,
+        "rows_completed": 81,
         "rows_rejected": 36,
         "buffered_groups": 0,
         "recoverable_errors": 0
@@ -23,9 +23,9 @@
       "totals": {
         "trained_tokens": 2313575,
         "raw_samples": 552,
-        "verified_wins": 194,
-        "proved_wins": 111,
-        "disproved_wins": 83,
+        "verified_wins": 201,
+        "proved_wins": 115,
+        "disproved_wins": 86,
         "avg_step_s": 4264.5
       },
       "rl_steps": [
@@ -158,7 +158,7 @@
       "domain_share": [
         {
           "domain": "Counterexample",
-          "count": 83
+          "count": 86
         },
         {
           "domain": "Topology",
@@ -166,11 +166,11 @@
         },
         {
           "domain": "Calculus",
-          "count": 19
+          "count": 22
         },
         {
           "domain": "Special Functions",
-          "count": 16
+          "count": 17
         },
         {
           "domain": "Real Analysis",
@@ -198,7 +198,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 F : \u2115 \u2192 Set \u211d, (\u2200 n, IsCompact (F n)) \u2192 IsCompact (\u22c3 n, F n)"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, Continuous f \u2192 \u2200 s : Set \u211d, IsBounded s \u2192 IsBounded (f \u207b\u00b9' s)"
         },
         {
           "outcome": "PROVED",
@@ -208,7 +208,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
+          "statement": "\u2200 F : \u2115 \u2192 Set \u211d, (\u2200 n, IsCompact (F n)) \u2192 IsCompact (\u22c3 n, F n)"
         },
         {
           "outcome": "PROVED",
@@ -218,7 +218,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s : Set \u211d, IsClosed s \u2192 IsCompact s"
+          "statement": "\u2200 (f : \u211d \u2192 \u211d), Continuous (fun x => (f x) ^ 2) \u2192 Continuous f"
         },
         {
           "outcome": "PROVED",
@@ -228,7 +228,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 s t : Set \u211d, interior (s \u222a t) = interior s \u222a interior t"
+          "statement": "\u2200 s : Set \u211d, IsClosed s \u2192 IsCompact s"
         },
         {
           "outcome": "PROVED",
@@ -238,7 +238,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u211d \u2192 \u211d, LipschitzWith 1 f \u2192 Differentiable \u211d f"
+          "statement": "\u2200 s t : Set \u211d, interior (s \u222a t) = interior s \u222a interior t"
         },
         {
           "outcome": "PROVED",
@@ -248,7 +248,7 @@
         {
           "outcome": "DISPROVED",
           "domain": "Counterexample",
-          "statement": "\u2200 f : \u2115 \u2192 \u2115, Function.Surjective f \u2192 Function.Injective f"
+          "statement": "\u2200 f : \u211d \u2192 \u211d, LipschitzWith 1 f \u2192 Differentiable \u211d f"
         }
       ],
       "eval": null

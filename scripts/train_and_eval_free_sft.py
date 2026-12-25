@@ -1305,23 +1305,27 @@ def main() -> int:
                 if chunk_sz > 0 and len(parsed_dcps) >= 2:
                     chunks = [eval_items[i : i + chunk_sz] for i in range(0, len(eval_items), chunk_sz)]
                     chunk_results_by_label: dict[str, list[dict[str, Any]]] = {lbl: [] for lbl, _ in parsed_dcps}
+                    sampler_paths: dict[str, str] = {}
+                    for idx_dcp, (d_label, d_path) in enumerate(parsed_dcps, start=1):
+                        print(f"[interleave setup] Loading DCP [{idx_dcp}/{len(parsed_dcps)}] {d_label}: {d_path}", flush=True)
+                        future_result_once(tc.load_state(d_path), 600.0)
+                        s_name = f"s{idx_dcp}"
+                        s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
+                        sampler_paths[d_label] = guard.register_sampler_checkpoint(s_name, s_res.path)
+                        active_sampler_path = sampler_paths[d_label]
                     print(
                         f"[interleave] Running {len(parsed_dcps)} DCP arms interleaved across {len(chunks)} chunks "
-                        f"of <= {chunk_sz} problems (rotating arm order per chunk)...",
+                        f"of <= {chunk_sz} problems (rotating arm order per chunk, 0 reload overhead)...",
                         flush=True,
                     )
                     for c_idx, chunk_items in enumerate(chunks):
                         rot = parsed_dcps[c_idx % len(parsed_dcps) :] + parsed_dcps[: c_idx % len(parsed_dcps)]
-                        for d_label, d_path in rot:
+                        for d_label, _d_path in rot:
+                            s_path = sampler_paths[d_label]
                             print(
-                                f"[interleave chunk {c_idx+1}/{len(chunks)}] Loading {d_label} ({len(chunk_items)} problems): {d_path}",
+                                f"[interleave chunk {c_idx+1}/{len(chunks)}] Evaluating {d_label} ({len(chunk_items)} problems)...",
                                 flush=True,
                             )
-                            future_result_once(tc.load_state(d_path), 600.0)
-                            s_name = f"s_{re.sub(r'[^A-Za-z0-9_]+', '_', d_label)[:16]}_c{c_idx}"
-                            s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
-                            s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
-                            active_sampler_path = s_path
                             c_res = _evaluate_checkpoint(
                                 label=d_label,
                                 checkpoint_path=s_path,
@@ -1351,8 +1355,9 @@ def main() -> int:
                             chunk_results_by_label[d_label].append(c_res)
                             merged_now = _merge_eval_chunk_summaries(d_label, chunk_results_by_label[d_label])
                             summary["multi_dcp_evals"][d_label] = merged_now
-                            summary["sft_eval"] = merged_now
+                            summary["sft_eval"] = summary["multi_dcp_evals"].get(parsed_dcps[-1][0], merged_now)
                             _write_json_atomic(summary_path, summary)
+                    summary["sft_eval"] = summary["multi_dcp_evals"][parsed_dcps[-1][0]]
                     # Compute all ordered pairwise deltas once all chunks complete
                     for i_a in range(len(parsed_dcps)):
                         lbl_a = parsed_dcps[i_a][0]

@@ -1,5 +1,5 @@
 {
-  "updated_at": 1798205097.5243537,
+  "updated_at": 1798205826.0700603,
   "versions": [
     {
       "id": "v11",
@@ -351,7 +351,26 @@
           "statement": "\u2200 s : Set \u211d, IsConnected s \u2192 IsConnected s\u1d9c"
         }
       ],
-      "eval": null
+      "eval": {
+        "n": 6,
+        "solved": 5,
+        "solve_rate": 0.8333,
+        "proved_ok": 3,
+        "proved_n": 4,
+        "proved_rate": 0.75,
+        "disproved_ok": 2,
+        "disproved_n": 2,
+        "disproved_rate": 1.0,
+        "mathlib5_ok": 3,
+        "mathlib5_n": 4,
+        "sycophancy": 0,
+        "malformed_turns": 0,
+        "total_turns": 14,
+        "malformed_rate": 0.0,
+        "multi_turn_recoveries": 4,
+        "avg_tokens": 7232,
+        "avg_wall_s": 44.7
+      }
     },
     {
       "id": "v10",

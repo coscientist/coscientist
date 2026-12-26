@@ -35,6 +35,7 @@ DEFAULT_GITHUB_BRANCH = "main"
 REMOTE_STATUS_PATH = "site/public/status.json"
 
 RLVR_DIR_RE = re.compile(r"^rlvr-v(\d+)-")
+DISTILL_DIR_RE = re.compile(r"^(?:eval-v(\d+)-distill|distill-v(\d+))-")
 VERSION_ID_RE = re.compile(r"^v(\d+)$")
 
 FORBIDDEN_PATTERNS = (
@@ -105,6 +106,71 @@ def _latest_dir(glob_pat: str, runs_dirs: list[Path] | None = None) -> Path | No
         return None
     cands.sort(key=_dir_activity_mtime, reverse=True)
     return cands[0]
+
+
+def _discover_distill_dirs(runs_dirs: list[Path]) -> dict[int, Path]:
+    by_ver: dict[int, list[Path]] = {}
+    for base in runs_dirs:
+        if not base.is_dir():
+            continue
+        for p in base.iterdir():
+            if not p.is_dir():
+                continue
+            m = DISTILL_DIR_RE.match(p.name)
+            if not m:
+                continue
+            # Exclude pairwise K=16 eval runs (e.g. eval-v12-distill-vs-b0-dev77-k16-*) that have no SFT training curve
+            if "-vs-" in p.name or not (p / "step_metrics.jsonl").is_file():
+                continue
+            ver_num = int(m.group(1) or m.group(2))
+            by_ver.setdefault(ver_num, []).append(p)
+    out: dict[int, Path] = {}
+    for ver_num, cands in by_ver.items():
+        cands.sort(key=_dir_activity_mtime, reverse=True)
+        out[ver_num] = cands[0]
+    return out
+
+
+def _load_distill_version(
+    ver_id: str,
+    label: str,
+    run_dir: Path,
+    *,
+    fallback_eval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    curve = _load_sft_curve(run_dir)
+    eval_file: Path | None = None
+    for cand in sorted(run_dir.glob("eval_*.jsonl")):
+        if cand.name != "eval_b0.jsonl":
+            eval_file = cand
+            break
+    ev = _load_eval_summary(eval_file) if eval_file is not None else fallback_eval
+    summary_p = run_dir / "summary.json"
+    summary_data: dict[str, Any] = {}
+    if summary_p.is_file():
+        try:
+            summary_data = json.loads(summary_p.read_text(encoding="utf-8"))
+        except Exception:
+            summary_data = {}
+    running = False
+    if not summary_data.get("session_deleted", False) and (time.time() - _dir_activity_mtime(run_dir)) < 900:
+        running = True
+    total_steps = max(len(curve), int(summary_data.get("steps_completed") or 0))
+    return {
+        "id": ver_id,
+        "label": label,
+        "method": "Distill-SFT",
+        "running": running,
+        "total_steps": total_steps,
+        "done_steps": len(curve),
+        "totals": {
+            "trained_tokens": sum(p["tokens"] for p in curve),
+            "final_loss": curve[-1]["loss"] if curve else None,
+            "final_grad_norm": curve[-1]["grad_norm"] if curve else None,
+        },
+        "sft_steps": curve,
+        "eval": ev,
+    }
 
 
 def _discover_rlvr_dirs(runs_dirs: list[Path]) -> dict[int, Path]:
@@ -522,20 +588,24 @@ def build_site_payload(
             versions.append(chosen)
             seen.add(ver_id)
 
-    # Dynamically discover all rlvr-vN runs on disk + preserve all RLVR vN versions from existing status.json
+    # Dynamically discover all rlvr-vN AND distill-vN runs on disk + preserve existing versions from status.json
     disk_rlvr = _discover_rlvr_dirs(resolved_dirs)
-    rlvr_nums: set[int] = set(disk_rlvr.keys())
+    disk_distill = _discover_distill_dirs(resolved_dirs)
+    all_nums: set[int] = set(disk_rlvr.keys()) | set(disk_distill.keys())
     for vid, v in existing.items():
         m = VERSION_ID_RE.match(vid)
-        if m and (v.get("method") == "RLVR" or int(m.group(1)) >= 4):
-            rlvr_nums.add(int(m.group(1)))
+        if m and (v.get("method") in ("RLVR", "Distill-SFT") or int(m.group(1)) >= 4):
+            all_nums.add(int(m.group(1)))
 
-    for ver_num in sorted(rlvr_nums, reverse=True):
+    for ver_num in sorted(all_nums, reverse=True):
         ver_id = f"v{ver_num}"
         rdir = disk_rlvr.get(ver_num)
+        ddir = disk_distill.get(ver_num)
         prev_eval = (existing.get(ver_id) or {}).get("eval")
-        loaded = (
-            _load_rl_version(
+        if ddir is not None and (rdir is None or _dir_activity_mtime(ddir) >= _dir_activity_mtime(rdir)):
+            loaded = _load_distill_version(ver_id, ver_id, ddir, fallback_eval=prev_eval)
+        elif rdir is not None:
+            loaded = _load_rl_version(
                 ver_id,
                 ver_id,
                 rdir,
@@ -543,9 +613,8 @@ def build_site_payload(
                 runs_dirs=resolved_dirs,
                 fallback_eval=prev_eval,
             )
-            if rdir is not None
-            else None
-        )
+        else:
+            loaded = None
         _add(ver_id, loaded)
 
     for args in (

@@ -588,6 +588,70 @@ def _paired_bootstrap_ci(b0_rates: list[float], cand_rates: list[float], *, n_bo
     return (round(means[int(0.025 * len(means))], 4), round(means[int(0.975 * len(means))], 4))
 
 
+def _paired_sign_flip_perm_p(b0_rates: list[float], cand_rates: list[float], *, n_perm: int = 10000, seed: int = 42) -> float:
+    """Two-sided paired sign-flip permutation p-value over per-problem pass-rate differences."""
+    n = min(len(b0_rates), len(cand_rates))
+    if n == 0:
+        return 1.0
+    diffs = [cand_rates[i] - b0_rates[i] for i in range(n) if abs(cand_rates[i] - b0_rates[i]) > 1e-12]
+    if not diffs:
+        return 1.0
+    obs = abs(sum(diffs))
+    rng = random.Random(seed)
+    ge = 0
+    for _ in range(n_perm):
+        s = 0.0
+        for d in diffs:
+            s += d if rng.getrandbits(1) else -d
+        if abs(s) >= obs - 1e-12:
+            ge += 1
+    return round((ge + 1) / (n_perm + 1), 6)
+
+
+def _prepare_eval_dcp_sampler_paths(
+    parsed_dcps: list[tuple[str, str]],
+    *,
+    tc: Any,
+    guard: Any,
+    wait_fn: Any,
+    existing_b0_sampler_path: str | None = None,
+    has_mutated_weights: bool = False,
+) -> dict[str, str]:
+    """Prepare Fireworks sampler checkpoints for `--eval-dcps`, supporting `label=BASE` sentinel.
+
+    CRITICAL ORDERING: Any `BASE` arm MUST be snapshotted BEFORE calling `tc.load_state(...)`
+    on any DCP arm (because `load_state` mutates LoRA/unembed weights in-place).
+    """
+    sampler_paths: dict[str, str] = {}
+    base_arms = [(lbl, path) for lbl, path in parsed_dcps if path.strip().upper() == "BASE"]
+    dcp_arms = [(lbl, path) for lbl, path in parsed_dcps if path.strip().upper() != "BASE"]
+
+    if base_arms:
+        if has_mutated_weights:
+            raise ValueError(
+                "Cannot evaluate `BASE` sentinel in `--eval-dcps` after weights were already mutated "
+                "by `--resume-dcp` or SFT training."
+            )
+        if existing_b0_sampler_path is not None:
+            base_sampler_path = existing_b0_sampler_path
+            print(f"[eval-dcps setup] Reusing existing base b0 sampler snapshot: {base_sampler_path}", flush=True)
+        else:
+            print(f"[eval-dcps setup] Snapshotting unmodified BASE weights BEFORE any load_state...", flush=True)
+            b_res = wait_fn(tc.save_weights_for_sampler("b0"), 600.0)
+            base_sampler_path = guard.register_sampler_checkpoint("b0", b_res.path)
+        for lbl, _ in base_arms:
+            sampler_paths[lbl] = base_sampler_path
+
+    for idx_dcp, (d_label, d_path) in enumerate(dcp_arms, start=1):
+        print(f"[eval-dcps setup] Loading DCP [{idx_dcp}/{len(dcp_arms)}] {d_label}: {d_path}", flush=True)
+        wait_fn(tc.load_state(d_path), 600.0)
+        s_name = f"s{idx_dcp}"
+        s_res = wait_fn(tc.save_weights_for_sampler(s_name), 600.0)
+        sampler_paths[d_label] = guard.register_sampler_checkpoint(s_name, s_res.path)
+
+    return sampler_paths
+
+
 def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
     b0_map = b0.get("solved_by_id") or {}
     sft_map = sft.get("solved_by_id") or {}
@@ -609,6 +673,7 @@ def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
     sft_list = [float(sft_pr[k]) for k in common]
     mean_delta_pr = round((sum(sft_list) - sum(b0_list)) / n, 4)
     lo95, hi95 = _paired_bootstrap_ci(b0_list, sft_list)
+    perm_p = _paired_sign_flip_perm_p(b0_list, sft_list)
     return {
         "paired_n": len(common),
         "sft_wins_over_b0": len(wins),
@@ -620,6 +685,7 @@ def _paired_delta(b0: dict[str, Any], sft: dict[str, Any]) -> dict[str, Any]:
         "mean_pass_rate_delta": mean_delta_pr,
         "paired_boot_lo95": lo95,
         "paired_boot_hi95": hi95,
+        "perm_p_two_sided": perm_p,
         "mcnemar_p_two_sided": round(exact_mcnemar_two_sided_p(len(wins), len(losses)), 6),
         "delta_proved_rate": round(sft["proved_rate"] - b0["proved_rate"], 4),
         "delta_disproved_rate": round(sft["disproved_rate"] - b0["disproved_rate"], 4),
@@ -955,9 +1021,11 @@ def main() -> int:
             }
 
             # Optional step-0 b0 baseline evaluation in the SAME $0 session
+            existing_b0_sampler_path: str | None = None
             if args.eval_b0:
                 b0_res = future_result_once(tc.save_weights_for_sampler("b0"), 600.0)
                 b0_path = guard.register_sampler_checkpoint("b0", b0_res.path)
+                existing_b0_sampler_path = b0_path
                 progress("evaluation_started", step=0)
                 print(f"[eval-b0] Evaluating base b0 ({b0_path}) on {len(eval_items)} held-out problems...", flush=True)
                 summary["b0_eval"] = _evaluate_checkpoint(
@@ -1301,20 +1369,22 @@ def main() -> int:
                     d_label, d_path = spec_str.split("=", 1)
                     parsed_dcps.append((d_label.strip(), d_path.strip()))
 
+                sampler_paths = _prepare_eval_dcp_sampler_paths(
+                    parsed_dcps,
+                    tc=tc,
+                    guard=guard,
+                    wait_fn=future_result_once,
+                    existing_b0_sampler_path=existing_b0_sampler_path,
+                    has_mutated_weights=bool(args.resume_dcp or datums),
+                )
+                active_sampler_path = sampler_paths[parsed_dcps[-1][0]]
+
                 chunk_sz = int(args.interleave_chunk_size or 0)
                 if chunk_sz > 0 and len(parsed_dcps) >= 2:
                     chunks = [eval_items[i : i + chunk_sz] for i in range(0, len(eval_items), chunk_sz)]
                     chunk_results_by_label: dict[str, list[dict[str, Any]]] = {lbl: [] for lbl, _ in parsed_dcps}
-                    sampler_paths: dict[str, str] = {}
-                    for idx_dcp, (d_label, d_path) in enumerate(parsed_dcps, start=1):
-                        print(f"[interleave setup] Loading DCP [{idx_dcp}/{len(parsed_dcps)}] {d_label}: {d_path}", flush=True)
-                        future_result_once(tc.load_state(d_path), 600.0)
-                        s_name = f"s{idx_dcp}"
-                        s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
-                        sampler_paths[d_label] = guard.register_sampler_checkpoint(s_name, s_res.path)
-                        active_sampler_path = sampler_paths[d_label]
                     print(
-                        f"[interleave] Running {len(parsed_dcps)} DCP arms interleaved across {len(chunks)} chunks "
+                        f"[interleave] Running {len(parsed_dcps)} DCP/BASE arms interleaved across {len(chunks)} chunks "
                         f"of <= {chunk_sz} problems (rotating arm order per chunk, 0 reload overhead)...",
                         flush=True,
                     )
@@ -1355,6 +1425,8 @@ def main() -> int:
                             chunk_results_by_label[d_label].append(c_res)
                             merged_now = _merge_eval_chunk_summaries(d_label, chunk_results_by_label[d_label])
                             summary["multi_dcp_evals"][d_label] = merged_now
+                            if _d_path.strip().upper() == "BASE" and summary["b0_eval"] is None:
+                                summary["b0_eval"] = merged_now
                             summary["sft_eval"] = summary["multi_dcp_evals"].get(parsed_dcps[-1][0], merged_now)
                             _write_json_atomic(summary_path, summary)
                     summary["sft_eval"] = summary["multi_dcp_evals"][parsed_dcps[-1][0]]
@@ -1363,7 +1435,7 @@ def main() -> int:
                         lbl_a = parsed_dcps[i_a][0]
                         ev_a = summary["multi_dcp_evals"][lbl_a]
                         print(f"[eval-{lbl_a}] SUMMARY: {json.dumps(ev_a)}", flush=True)
-                        if summary["b0_eval"] is not None:
+                        if summary["b0_eval"] is not None and lbl_a != "b0" and parsed_dcps[i_a][1].strip().upper() != "BASE":
                             delta_b0 = _paired_delta(summary["b0_eval"], ev_a)
                             summary["multi_dcp_paired_deltas"][f"b0_vs_{lbl_a}"] = delta_b0
                             summary["paired_delta"] = delta_b0
@@ -1378,11 +1450,7 @@ def main() -> int:
                     prev_label: str | None = None
                     prev_eval: dict[str, Any] | None = None
                     for idx_dcp, (d_label, d_path) in enumerate(parsed_dcps, start=1):
-                        print(f"[cloud] Loading DCP [{idx_dcp}/{len(parsed_dcps)}] {d_label}: {d_path}", flush=True)
-                        future_result_once(tc.load_state(d_path), 600.0)
-                        s_name = f"s{idx_dcp}"
-                        s_res = future_result_once(tc.save_weights_for_sampler(s_name), 600.0)
-                        s_path = guard.register_sampler_checkpoint(s_name, s_res.path)
+                        s_path = sampler_paths[d_label]
                         active_sampler_path = s_path
                         ev_res = _evaluate_checkpoint(
                             label=d_label,
@@ -1411,9 +1479,11 @@ def main() -> int:
                             **harness_eval_kwargs,
                         )
                         summary["multi_dcp_evals"][d_label] = ev_res
+                        if d_path.strip().upper() == "BASE" and summary["b0_eval"] is None:
+                            summary["b0_eval"] = ev_res
                         summary["sft_eval"] = ev_res
                         print(f"[eval-{d_label}] SUMMARY: {json.dumps(ev_res)}", flush=True)
-                        if summary["b0_eval"] is not None:
+                        if summary["b0_eval"] is not None and d_label != "b0" and d_path.strip().upper() != "BASE":
                             delta_b0 = _paired_delta(summary["b0_eval"], ev_res)
                             summary["multi_dcp_paired_deltas"][f"b0_vs_{d_label}"] = delta_b0
                             summary["paired_delta"] = delta_b0

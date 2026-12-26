@@ -583,12 +583,14 @@ def apply_turn_verified_split_credit(
         else:
             rec_items.append((idx, rew))
 
-    def _norm_advs(items: list[tuple[int, float]]) -> tuple[bool, list[tuple[int, float]]]:
+    def _norm_advs(items: list[tuple[int, float]], *, max_pass_rate: float | None = None) -> tuple[bool, list[tuple[int, float]]]:
         if len(items) < 2:
             return False, [(i, 0.0) for i, _ in items]
         rs = [r for _, r in items]
         wins = sum(1 for r in rs if r >= 0.99)
         if wins == 0 or wins == len(rs):
+            return False, [(i, 0.0) for i, _ in items]
+        if max_pass_rate is not None and len(rs) >= 8 and (wins / len(rs)) > max_pass_rate:
             return False, [(i, 0.0) for i, _ in items]
         mean_r = sum(rs) / len(rs)
         var = sum((r - mean_r) ** 2 for r in rs) / max(1, len(rs) - 1)
@@ -597,8 +599,8 @@ def apply_turn_verified_split_credit(
             std = 1.0
         return True, [(i, (r - mean_r) / (std + eps)) for i, r in items]
 
-    t1_var, t1_advs = _norm_advs(t1_items)
-    rec_var, rec_advs = _norm_advs(rec_items)
+    t1_var, t1_advs = _norm_advs(t1_items, max_pass_rate=0.75)
+    rec_var, rec_advs = _norm_advs(rec_items, max_pass_rate=None)
     if not (t1_var or rec_var):
         return False
 
@@ -636,7 +638,42 @@ def apply_turn_verified_split_credit(
             if a < 0.0:
                 new_advs[idx] = a * scale
 
+    orig_n = len(data)
+    keep_idx = [i for i, a in enumerate(new_advs) if abs(a) > 1e-12]
+    if not keep_idx:
+        return False
+
     group.advantages[:] = new_advs
+    if len(keep_idx) < orig_n:
+        # Prune zero-advantage datums across ALL parallel PromptGroup fields so zero-adv turns
+        # neither dilute GradAccNormalization.NUM_LOSS_TOKENS nor waste forward/backward compute!
+        for attr in (
+            "data",
+            "advantages",
+            "inf_logprobs",
+            "raw_inf_logprobs",
+            "top_sampling_references",
+            "sampling_mask_references",
+            "sample_extra_references",
+            "completion_lens",
+            "truncated",
+            "completions",
+            "prompt_lens",
+        ):
+            val = getattr(group, attr, None)
+            if isinstance(val, list) and len(val) == orig_n:
+                val[:] = [val[i] for i in keep_idx]
+        keep_set = set(keep_idx)
+        cursor = 0
+        for rm in run_meta:
+            if not isinstance(rm, dict):
+                continue
+            sm = rm.get("segment_meta")
+            if isinstance(sm, list):
+                kept_sm = [m for off, m in enumerate(sm) if (cursor + off) in keep_set]
+                cursor += len(sm)
+                rm["segment_meta"] = kept_sm
+                rm["num_segments"] = len(kept_sm)
     return True
 
 
@@ -1541,13 +1578,51 @@ def run_offline_self_test() -> int:
     lr16 = compute_lr(cos_spec, step=16, base_lr=2e-5, total_steps=16)
     assert abs(lr1 - 2e-5 / 3) < 1e-9 and abs(lr3 - 2e-5) < 1e-9 and abs(lr16 - 5e-6) < 1e-9, (lr1, lr3, lr16)
 
+    # Test 5: v12 turn_verified_split zero-advantage pruning + build_policy_datums end-to-end!
+    v12_e1 = {
+        "initial_prompt_ids": p0,
+        "turn_records": [{"gap_tokens": [], "completion_tokens": comp1, "completion_logprobs": [-0.3] * len(comp1), "raw_logprobs": [-0.3] * len(comp1), "routing_matrices": reference_gaps(len(comp1)), "finish_reason": "stop", "text": "t1_fail"}],
+        "turn_index": 1,
+        "verified": False,
+        "was_truncated": False,
+    }
+    v12_e2_win = {
+        "initial_prompt_ids": p_rec,
+        "turn_records": [{"gap_tokens": [], "completion_tokens": comp2, "completion_logprobs": [-0.2] * len(comp2), "raw_logprobs": [-0.2] * len(comp2), "routing_matrices": reference_gaps(len(comp2)), "finish_reason": "stop", "text": "t2_win"}],
+        "turn_index": 2,
+        "verified": True,
+        "was_truncated": False,
+    }
+    v12_e2_loss = {
+        "initial_prompt_ids": p_rec,
+        "turn_records": [{"gap_tokens": [], "completion_tokens": comp1, "completion_logprobs": [-0.3] * len(comp1), "raw_logprobs": [-0.3] * len(comp1), "routing_matrices": reference_gaps(len(comp1)), "finish_reason": "stop", "text": "t2_loss"}],
+        "turn_index": 2,
+        "verified": False,
+        "was_truncated": False,
+    }
+    v12_sw, v12_mw = finalize_episode_segments_with_meta([v12_e1, v12_e2_win], final_reward=1.0, credit_mode="turn_verified_split")
+    v12_sl, v12_ml = finalize_episode_segments_with_meta([v12_e1, v12_e2_loss], final_reward=0.0, credit_mode="turn_verified_split")
+    pg_v12 = rollout_to_prompt_group(
+        Rollout(
+            runs=[
+                RolloutRun(segments=v12_sw, metadata={"ground_truth": "PROVED", "num_segments": len(v12_sw), "segment_meta": v12_mw}),
+                RolloutRun(segments=v12_sl, metadata={"ground_truth": "PROVED", "num_segments": len(v12_sl), "segment_meta": v12_ml}),
+            ]
+        )
+    )
+    assert pg_v12 is not None and len(pg_v12.data) == 4
+    assert apply_turn_verified_split_credit(pg_v12, max_neg_pos_ratio=1.2) is True
+    assert len(pg_v12.data) == 2, f"Expected 2 pruned datums, got {len(pg_v12.data)}"
+    v12_datums = build_policy_datums(combine_prompt_groups([pg_v12]))
+    assert len(v12_datums) == 2
+
     batch = combine_prompt_groups([pg])
     datums = build_policy_datums(batch)
     assert len(datums) == 3
     print(
-        f"TITO v11 SELF-TEST PASSED: single_seg_len={len(seg_single.tokens)}, "
+        f"TITO v12 SELF-TEST PASSED: single_seg_len={len(seg_single.tokens)}, "
         f"win_segs={len(win_segs)}, loss_clean_segs={len(loss_segs)}, loss_trunc_segs={len(loss_all_trunc)}, "
-        f"multi_seg_datums={len(datums)}, gt={_group_ground_truth(pg, [])}, "
+        f"multi_seg_datums={len(datums)}, v12_pruned_datums={len(v12_datums)}, gt={_group_ground_truth(pg, [])}, "
         f"pos_mass={mass_counts['pos_token_mass']:.1f}, neg_mass={mass_counts['neg_token_mass']:.1f}, "
         f"win_turn_share={mass_counts['winning_turn_pos_mass']/mass_counts['pos_token_mass']:.2f}, "
         f"cos_lr=(s1:{lr1:.2e}, s3:{lr3:.2e}, s16:{lr16:.2e})"
@@ -1930,7 +2005,7 @@ def main() -> int:
 
     total_est_steps = args.max_accepted_steps if args.max_accepted_steps > 0 else max(1, (len(rl_rows) * args.epochs) // args.prompt_groups_per_step)
     captured_session: list[str] = []
-    with TerminalProgress(run_dir=out_dir, title="Coscientist 1 (v11 TITO)", open_page=False) as progress:
+    with TerminalProgress(run_dir=out_dir, title=f"Coscientist 1 ({args.run_name})", open_page=False) as progress:
         def _tracking_progress(event: str, /, **fields: Any) -> None:
             if event == "session_started" and fields.get("session"):
                 captured_session.append(str(fields["session"]))

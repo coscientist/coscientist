@@ -513,7 +513,7 @@ def test_turn_verified_split_credit_zero_rejected_pos_and_split_baselines() -> N
     assert abs(counts["winning_turn_pos_mass"] - counts["pos_token_mass"]) < 1e-6
     assert counts["neg_token_mass"] <= 1.201 * counts["pos_token_mass"]
 
-    # Case 2: ALL Turn-1s fail, recovery has variance -> T1 advantages MUST all be 0.0, recovery accepted!
+    # Case 2: ALL Turn-1s fail, recovery has variance -> T1 datums PRUNED (0 dilution in NUM_LOSS_TOKENS!), recovery accepted!
     pg2 = rollout_to_prompt_group(
         Rollout(
             runs=[
@@ -522,9 +522,85 @@ def test_turn_verified_split_credit_zero_rejected_pos_and_split_baselines() -> N
             ]
         )
     )
-    assert pg2 is not None
+    assert pg2 is not None and len(pg2.data) == 4
     assert tito.apply_turn_verified_split_credit(pg2, max_neg_pos_ratio=1.2) is True
-    assert pg2.advantages[0] == 0.0 and pg2.advantages[2] == 0.0  # Both Turn-1s masked to 0!
-    assert pg2.advantages[1] > 0.0 and pg2.advantages[3] < 0.0    # Only Turn-3 win vs Turn-3 loss trained!
+    assert len(pg2.data) == 2 and len(pg2.advantages) == 2 and len(pg2.completion_lens) == 2
+    assert pg2.advantages[0] > 0.0 and pg2.advantages[1] < 0.0    # Only Turn-3 win vs Turn-3 loss retained!
+    counts2 = {"pos_token_mass": 0.0, "neg_token_mass": 0.0, "winning_turn_pos_mass": 0.0, "rejected_turn_pos_mass": 0.0, "trunc_thinking_neg_mass": 0.0}
+    tito.accumulate_group_token_mass(pg2, counts2)
+    assert counts2["rejected_turn_pos_mass"] == 0.0
+    assert abs(counts2["winning_turn_pos_mass"] - counts2["pos_token_mass"]) < 1e-6
+
+
+def test_eval_dcps_base_sentinel_snapshots_before_load_state() -> None:
+    import pytest
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "train_and_eval_free_sft.py"
+    spec = importlib.util.spec_from_file_location("train_and_eval_free_sft", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_and_eval_free_sft"] = mod
+    spec.loader.exec_module(mod)
+
+    events: list[tuple[str, str]] = []
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+    class _FakeResult:
+        def __init__(self, path: str):
+            self.path = path
+
+    class _FakeTC:
+        def save_weights_for_sampler(self, name: str):
+            events.append(("save_sampler", name))
+            return _FakeFuture(_FakeResult(f"acc/run/{name}-sid"))
+
+        def load_state(self, dcp: str):
+            events.append(("load_state", dcp))
+            return _FakeFuture(None)
+
+    class _FakeGuard:
+        def register_sampler_checkpoint(self, name: str, path: str) -> str:
+            events.append(("register", name))
+            return path
+
+    # Even when BASE is passed AFTER a DCP on the CLI, BASE MUST be snapshotted BEFORE any load_state!
+    paths = mod._prepare_eval_dcp_sampler_paths(
+        [("v6-step16", "acc/run-v6/async-rl-state-step-16"), ("b0", "BASE")],
+        tc=_FakeTC(),
+        guard=_FakeGuard(),
+        wait_fn=lambda fut, _t: fut._val,
+    )
+    assert paths == {
+        "b0": "acc/run/b0-sid",
+        "v6-step16": "acc/run/s1-sid",
+    }
+    assert events == [
+        ("save_sampler", "b0"),
+        ("register", "b0"),
+        ("load_state", "acc/run-v6/async-rl-state-step-16"),
+        ("save_sampler", "s1"),
+        ("register", "s1"),
+    ]
+
+    # Guard: BASE after mutated weights must raise ValueError!
+    with pytest.raises(ValueError, match="mutated"):
+        mod._prepare_eval_dcp_sampler_paths(
+            [("b0", "BASE")],
+            tc=_FakeTC(),
+            guard=_FakeGuard(),
+            wait_fn=lambda fut, _t: fut._val,
+            has_mutated_weights=True,
+        )
+
+    # Verify _paired_delta includes perm_p_two_sided!
+    d = mod._paired_delta(
+        {"solved_by_id": {f"p{i}": i < 2 for i in range(10)}, "pass_rate_by_id": {f"p{i}": 0.2 for i in range(10)}, "proved_rate": 0.2, "disproved_rate": 0.2},
+        {"solved_by_id": {f"p{i}": i < 8 for i in range(10)}, "pass_rate_by_id": {f"p{i}": 0.8 for i in range(10)}, "proved_rate": 0.8, "disproved_rate": 0.8},
+    )
+    assert "perm_p_two_sided" in d and 0.0 < d["perm_p_two_sided"] < 0.01
+
 
 

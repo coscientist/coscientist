@@ -638,6 +638,23 @@ def _paired_sign_flip_perm_p(b0_rates: list[float], cand_rates: list[float], *, 
     return round((ge + 1) / (n_perm + 1), 6)
 
 
+def _load_state_with_retry(tc: Any, dcp_path: str, wait_fn: Any, *, max_attempts: int = 4) -> None:
+    """Retry transient Fireworks durable-storage hiccups on `tc.load_state(dcp_path)`."""
+    for att in range(1, max_attempts + 1):
+        try:
+            wait_fn(tc.load_state(dcp_path), 600.0)
+            return
+        except Exception as exc:
+            if isinstance(exc, BillingGuardError) or att >= max_attempts:
+                raise
+            msg = f"{type(exc).__name__}: {exc}"
+            if "durable storage" not in msg.lower() and "retry the request" not in msg.lower() and "HTTP 5" not in msg:
+                raise
+            wait_s = 15.0 * att
+            print(f"[cloud] Transient load_state failure ({att}/{max_attempts}, sleep {wait_s:.0f}s): {msg[:200]}", flush=True)
+            time.sleep(wait_s)
+
+
 def _prepare_eval_dcp_sampler_paths(
     parsed_dcps: list[tuple[str, str]],
     *,
@@ -674,7 +691,7 @@ def _prepare_eval_dcp_sampler_paths(
 
     for idx_dcp, (d_label, d_path) in enumerate(dcp_arms, start=1):
         print(f"[eval-dcps setup] Loading DCP [{idx_dcp}/{len(dcp_arms)}] {d_label}: {d_path}", flush=True)
-        wait_fn(tc.load_state(d_path), 600.0)
+        _load_state_with_retry(tc, d_path, wait_fn)
         s_name = f"s{idx_dcp}"
         s_res = wait_fn(tc.save_weights_for_sampler(s_name), 600.0)
         sampler_paths[d_label] = guard.register_sampler_checkpoint(s_name, s_res.path)
@@ -1213,7 +1230,7 @@ def main() -> int:
 
             if args.resume_dcp:
                 print(f"[cloud] Loading prior DCP checkpoint: {args.resume_dcp}", flush=True)
-                future_result_once(tc.load_state(args.resume_dcp), 600.0)
+                _load_state_with_retry(tc, args.resume_dcp, future_result_once)
 
             active_sampler_path: str | None = None
 

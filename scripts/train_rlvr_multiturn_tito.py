@@ -31,6 +31,7 @@ import asyncio
 import concurrent.futures
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -299,6 +300,7 @@ def grade_turn_and_build_feedback(
         obstruction=obstruction,
         repeated_submission=repeated,
         suggestions=suggestions,
+        candidate_code=extraction.code,
     )
 
     return {
@@ -419,6 +421,110 @@ def assemble_multiturn_rollout_sample(
     )
 
 
+def _select_episode_segment_entries(
+    segment_entries: list[dict[str, Any]],
+    *,
+    final_reward: float,
+    drop_truncated_segments_on_win: bool = True,
+    balance_loss_segments: bool = True,
+    credit_mode: str = "turn_verified_split",
+) -> list[dict[str, Any]]:
+    """Select segment entries to train on according to `credit_mode`.
+
+    - `turn_verified_split` (v12 / Opus 5.6):
+        * Turn-1 baseline: at most 1 Turn-1 segment (verified spliced if won, else clean if present, else truncated).
+        * Later-turn recovery baseline (`turn_index >= 2`):
+            - Win on Turn >= 2: ONLY the single kernel-verified final segment (0% rejected-turn positive credit!).
+            - Loss on Turn >= 2: at most 1 losing recovery segment (final clean if present, else final truncated).
+    - `last2_clean` (v11):
+        * Wins keep last 2 clean segments; losses keep last 2 clean segments (or truncated only if none clean).
+    - `v10` (legacy):
+        * Wins keep all clean segments; losses keep first truncated + final segment when >2 segments.
+    """
+    chosen = [e for e in segment_entries if e.get("turn_records")]
+    if credit_mode == "turn_verified_split":
+        t1_entries = [e for e in chosen if int(e.get("turn_index", 1)) == 1]
+        rec_entries = [e for e in chosen if int(e.get("turn_index", 1)) >= 2]
+        selected: list[dict[str, Any]] = []
+        if t1_entries:
+            t1_verified = [e for e in t1_entries if e.get("verified")]
+            t1_clean = [e for e in t1_entries if not e.get("was_truncated", False)]
+            if t1_verified:
+                selected.append(t1_verified[-1])
+            elif t1_clean:
+                selected.append(t1_clean[-1])
+            else:
+                selected.append(t1_entries[-1])
+        if rec_entries:
+            rec_verified = [e for e in rec_entries if e.get("verified")]
+            if rec_verified:
+                # ONLY the kernel-verifying segment gets positive credit on later-turn wins!
+                selected.append(rec_verified[-1])
+            else:
+                rec_clean = [e for e in rec_entries if not e.get("was_truncated", False)]
+                if rec_clean:
+                    selected.append(rec_clean[-1])
+                else:
+                    selected.append(rec_entries[-1])
+        return selected
+    if credit_mode == "last2_clean":
+        clean = [e for e in chosen if not e.get("was_truncated", False)]
+        if final_reward >= 0.99:
+            pool = clean if (drop_truncated_segments_on_win and clean) else chosen
+            return pool[-2:] if len(pool) > 2 else pool
+        if clean:
+            return clean[-2:] if len(clean) > 2 else clean
+        if balance_loss_segments and len(chosen) > 2:
+            return [chosen[0], chosen[-1]]
+        return chosen
+    if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
+        non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
+        if non_trunc:
+            return non_trunc
+    elif balance_loss_segments and final_reward < 0.99 and len(chosen) > 2:
+        first_trunc_idx = next((i for i, e in enumerate(chosen) if e.get("was_truncated", False)), 0)
+        last_idx = len(chosen) - 1
+        if first_trunc_idx == last_idx:
+            return [chosen[0], chosen[last_idx]]
+        return [chosen[first_trunc_idx], chosen[last_idx]]
+    return chosen
+
+
+def finalize_episode_segments_with_meta(
+    segment_entries: list[dict[str, Any]],
+    *,
+    final_reward: float,
+    drop_truncated_segments_on_win: bool = True,
+    balance_loss_segments: bool = True,
+    credit_mode: str = "turn_verified_split",
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Assemble final `RolloutSample` list + aligned per-segment metadata."""
+    chosen = _select_episode_segment_entries(
+        segment_entries,
+        final_reward=final_reward,
+        drop_truncated_segments_on_win=drop_truncated_segments_on_win,
+        balance_loss_segments=balance_loss_segments,
+        credit_mode=credit_mode,
+    )
+    samples = [
+        assemble_multiturn_rollout_sample(
+            initial_prompt_ids=e["initial_prompt_ids"],
+            turn_records=e["turn_records"],
+            reward=final_reward,
+        )
+        for e in chosen
+    ]
+    seg_meta = [
+        {
+            "turn_index": int(e.get("turn_index", 1)),
+            "verified": bool(e.get("verified", False)),
+            "was_truncated": bool(e.get("was_truncated", False)),
+        }
+        for e in chosen
+    ]
+    return samples, seg_meta
+
+
 def finalize_episode_segments(
     segment_entries: list[dict[str, Any]],
     *,
@@ -427,50 +533,111 @@ def finalize_episode_segments(
     balance_loss_segments: bool = True,
     credit_mode: str = "last2_clean",
 ) -> list[Any]:
-    """Assemble final `RolloutSample` list for a multi-segment episode.
+    """Assemble final `RolloutSample` list for a multi-segment episode."""
+    samples, _ = finalize_episode_segments_with_meta(
+        segment_entries,
+        final_reward=final_reward,
+        drop_truncated_segments_on_win=drop_truncated_segments_on_win,
+        balance_loss_segments=balance_loss_segments,
+        credit_mode=credit_mode,
+    )
+    return samples
 
-    Credit assignment modes:
-    - `last2_clean` (v11 / Opus 5.6 P2):
-        * Wins (`final_reward >= 0.99`): keep at most the last 2 clean (non-truncated) segments
-          (raises winning-turn credit share ~28% -> ~42% and stops reinforcing early rejected turns).
-        * Losses (`final_reward < 0.99`): keep at most the last 2 clean segments if ANY clean segment
-          exists; keep truncated thinking ONLY when no clean segment exists (eliminates one-sided
-          truncated-thinking length pressure while maintaining ~1.06x neg/pos token mass balance).
-    - `v10` (legacy):
-        * Wins: drop truncated segments if clean exists (keep all clean segments).
-        * Losses: keep first truncated + final segment when >2 segments.
+
+def apply_turn_verified_split_credit(
+    group: Any,
+    *,
+    max_neg_pos_ratio: float = 1.2,
+    eps: float = 1e-8,
+) -> bool:
+    """Apply Opus 5.6 `v12` zero-rejected-turn credit with separate Turn-1 & Later-turn baselines.
+
+    - Turn-1 segments (`turn_index == 1`) are scored ONLY on Turn-1 verification (`r_T1 ∈ {0, 1}`):
+      a rejected Turn 1 NEVER receives positive advantage even if Turn >= 2 later solves.
+    - Later-turn segments (`turn_index >= 2`) are scored on later-turn verification (`r_rec ∈ {0, 1}`):
+      ONLY the kernel-verifying segment gets positive advantage (`0.0%` rejected-turn positive credit).
+    - Accepts the group iff EITHER baseline has mixed outcomes (`0 < wins < n`) and `pos_mass > 0`.
+    - Caps aggregate negative token mass to `<= max_neg_pos_ratio * pos_token_mass`.
     """
-    chosen = [e for e in segment_entries if e.get("turn_records")]
-    if credit_mode == "last2_clean":
-        clean = [e for e in chosen if not e.get("was_truncated", False)]
-        if final_reward >= 0.99:
-            pool = clean if (drop_truncated_segments_on_win and clean) else chosen
-            chosen = pool[-2:] if len(pool) > 2 else pool
+    data = getattr(group, "data", None)
+    advs = getattr(group, "advantages", None)
+    run_meta = list(getattr(group, "run_metadata", None) or [])
+    if not isinstance(data, list) or not isinstance(advs, list) or len(data) != len(advs) or not data:
+        return False
+
+    flat_meta: list[dict[str, Any]] = []
+    for rm in run_meta:
+        sm = rm.get("segment_meta") if isinstance(rm, dict) else None
+        if isinstance(sm, list):
+            flat_meta.extend(sm)
+    if len(flat_meta) != len(data):
+        return False
+
+    t1_items: list[tuple[int, float]] = []
+    rec_items: list[tuple[int, float]] = []
+    for idx, sm in enumerate(flat_meta):
+        ti = int(sm.get("turn_index", 1))
+        rew = 1.0 if bool(sm.get("verified", False)) else 0.0
+        if ti == 1:
+            t1_items.append((idx, rew))
         else:
-            if clean:
-                chosen = clean[-2:] if len(clean) > 2 else clean
-            elif balance_loss_segments and len(chosen) > 2:
-                chosen = [chosen[0], chosen[-1]]
-    else:
-        if drop_truncated_segments_on_win and final_reward >= 0.99 and len(chosen) > 1:
-            non_trunc = [e for e in chosen if not e.get("was_truncated", False)]
-            if non_trunc:
-                chosen = non_trunc
-        elif balance_loss_segments and final_reward < 0.99 and len(chosen) > 2:
-            first_trunc_idx = next((i for i, e in enumerate(chosen) if e.get("was_truncated", False)), 0)
-            last_idx = len(chosen) - 1
-            if first_trunc_idx == last_idx:
-                chosen = [chosen[0], chosen[last_idx]]
-            else:
-                chosen = [chosen[first_trunc_idx], chosen[last_idx]]
-    return [
-        assemble_multiturn_rollout_sample(
-            initial_prompt_ids=e["initial_prompt_ids"],
-            turn_records=e["turn_records"],
-            reward=final_reward,
-        )
-        for e in chosen
-    ]
+            rec_items.append((idx, rew))
+
+    def _norm_advs(items: list[tuple[int, float]]) -> tuple[bool, list[tuple[int, float]]]:
+        if len(items) < 2:
+            return False, [(i, 0.0) for i, _ in items]
+        rs = [r for _, r in items]
+        wins = sum(1 for r in rs if r >= 0.99)
+        if wins == 0 or wins == len(rs):
+            return False, [(i, 0.0) for i, _ in items]
+        mean_r = sum(rs) / len(rs)
+        var = sum((r - mean_r) ** 2 for r in rs) / max(1, len(rs) - 1)
+        std = math.sqrt(var)
+        if std < eps:
+            std = 1.0
+        return True, [(i, (r - mean_r) / (std + eps)) for i, r in items]
+
+    t1_var, t1_advs = _norm_advs(t1_items)
+    rec_var, rec_advs = _norm_advs(rec_items)
+    if not (t1_var or rec_var):
+        return False
+
+    new_advs = [0.0] * len(data)
+    for idx, a in t1_advs:
+        new_advs[idx] = float(a)
+    for idx, a in rec_advs:
+        new_advs[idx] = float(a)
+
+    # Hard invariant: ZERO positive credit on any non-verified segment!
+    for idx, a in enumerate(new_advs):
+        if a > 0.0 and not bool(flat_meta[idx].get("verified", False)):
+            new_advs[idx] = 0.0
+
+    # Balance negative vs positive token mass cleanly to <= max_neg_pos_ratio
+    pos_mass = 0.0
+    neg_mass = 0.0
+    comp_lens = getattr(group, "completion_lens", None)
+    for idx, a in enumerate(new_advs):
+        if a == 0.0:
+            continue
+        n_tok = extract_datum_trainable_tokens(data[idx])
+        if n_tok <= 0.0 and isinstance(comp_lens, list) and idx < len(comp_lens):
+            n_tok = float(comp_lens[idx])
+        if a > 0.0:
+            pos_mass += a * n_tok
+        else:
+            neg_mass += (-a) * n_tok
+
+    if pos_mass <= 0.0:
+        return False
+    if max_neg_pos_ratio > 0.0 and neg_mass > max_neg_pos_ratio * pos_mass:
+        scale = (max_neg_pos_ratio * pos_mass) / neg_mass
+        for idx, a in enumerate(new_advs):
+            if a < 0.0:
+                new_advs[idx] = a * scale
+
+    group.advantages[:] = new_advs
+    return True
 
 
 def extract_datum_trainable_tokens(datum: Any) -> float:
@@ -503,7 +670,14 @@ def accumulate_group_token_mass(group: Any, counts: dict[str, Any]) -> None:
     truncated_flags = list(getattr(group, "truncated", None) or [])
     run_meta = list(getattr(group, "run_metadata", None) or [])
 
-    # Determine which datum indices correspond to the final (winning) segment of each logical run.
+    # Determine verified segments (from segment_meta when available, else final segment of each run).
+    flat_seg_meta: list[dict[str, Any]] = []
+    for rm in run_meta:
+        sm = rm.get("segment_meta") if isinstance(rm, dict) else None
+        if isinstance(sm, list):
+            flat_seg_meta.extend(sm)
+    has_seg_meta = len(flat_seg_meta) == len(data)
+
     final_seg_indices: set[int] = set()
     if run_meta and all(isinstance(rm, dict) and isinstance(rm.get("num_segments"), int) for rm in run_meta):
         cursor = 0
@@ -524,12 +698,23 @@ def accumulate_group_token_mass(group: Any, counts: dict[str, Any]) -> None:
             comp_lens = getattr(group, "completion_lens", None)
             if isinstance(comp_lens, list) and idx < len(comp_lens):
                 n_tok = float(comp_lens[idx])
-        is_trunc = bool(truncated_flags[idx]) if idx < len(truncated_flags) else False
+        is_trunc = (
+            bool(flat_seg_meta[idx].get("was_truncated", False))
+            if has_seg_meta
+            else (bool(truncated_flags[idx]) if idx < len(truncated_flags) else False)
+        )
         if a > 0.0:
             mass = a * n_tok
             counts["pos_token_mass"] += mass
-            if (not final_seg_indices) or (idx in final_seg_indices):
+            is_verified_seg = (
+                bool(flat_seg_meta[idx].get("verified", False))
+                if has_seg_meta
+                else ((not final_seg_indices) or (idx in final_seg_indices))
+            )
+            if is_verified_seg:
                 counts["winning_turn_pos_mass"] += mass
+            else:
+                counts["rejected_turn_pos_mass"] = counts.get("rejected_turn_pos_mass", 0.0) + mass
         else:
             mass = (-a) * n_tok
             counts["neg_token_mass"] += mass
@@ -793,6 +978,7 @@ def make_multiturn_tito_rollout_fn(
 
         seen_codes: set[str] = set()
         turn_logs: list[dict[str, Any]] = []
+        win_turn_token_records: list[dict[str, Any]] = []
         chat_history: list[dict[str, Any]] = [dict(m) for m in initial_msgs]
         memory = ExternalProofMemory()
 
@@ -824,6 +1010,9 @@ def make_multiturn_tito_rollout_fn(
                 think_cap=cap,
                 raw_rem=raw_rem,
                 answer_splice_tokens=answer_splice_tokens,
+                turn_index=turn_idx,
+                max_turns=max_turns,
+                reserve_final_turn_tokens=reserve_final_turn_tokens,
             )
 
             sk: dict[str, Any] = dict(setup.sample_kwargs or {})
@@ -893,6 +1082,8 @@ def make_multiturn_tito_rollout_fn(
                         {
                             "initial_prompt_ids": cur_seg_init_ids,
                             "turn_records": cur_turn_records,
+                            "turn_index": turn_idx,
+                            "verified": False,
                             "was_truncated": True,
                         }
                     )
@@ -968,6 +1159,15 @@ def make_multiturn_tito_rollout_fn(
 
             cur_turn_records.append(t_rec)
 
+            win_turn_token_records.append(
+                {
+                    "turn_index": turn_idx,
+                    "prompt_token_ids": list(running_prompt_ids),
+                    "completion_token_ids": list(out_tokens),
+                    "spliced_answer": spliced_this_turn,
+                    "verified": bool(grade_info["verified"]),
+                }
+            )
             turn_logs.append(
                 {
                     "turn_index": turn_idx,
@@ -1014,6 +1214,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": True,
                         "was_truncated": False,
                     }
                 )
@@ -1025,6 +1227,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": bool((not parse_ok) and (not spliced_this_turn)),
                     }
                 )
@@ -1040,6 +1244,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": bool(not spliced_this_turn),
                     }
                 )
@@ -1066,6 +1272,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": False,
                     }
                 )
@@ -1083,6 +1291,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": False,
                     }
                 )
@@ -1094,12 +1304,14 @@ def make_multiturn_tito_rollout_fn(
                 continue
 
             if per_turn_segments:
-                # Harness V3 parity (Opus 5.6 v9->v10 audit): close this turn's segment cleanly and open the next turn
-                # with ONLY visible assistant answer (`text`, thinking dropped!) + Lean compiler feedback — 100% matching eval!
+                # Harness V3/V4.1 parity: close this turn's segment cleanly and open the next turn
+                # with ONLY visible assistant answer (`text`, thinking dropped!) + Lean compiler feedback!
                 segment_entries.append(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": False,
                     }
                 )
@@ -1122,6 +1334,8 @@ def make_multiturn_tito_rollout_fn(
                     {
                         "initial_prompt_ids": cur_seg_init_ids,
                         "turn_records": cur_turn_records,
+                        "turn_index": turn_idx,
+                        "verified": False,
                         "was_truncated": False,
                     }
                 )
@@ -1137,6 +1351,8 @@ def make_multiturn_tito_rollout_fn(
                 {
                     "initial_prompt_ids": cur_seg_init_ids,
                     "turn_records": cur_turn_records,
+                    "turn_index": max(1, initial_turns_used + turns_executed),
+                    "verified": bool(final_reward >= 0.99),
                     "was_truncated": False,
                 }
             )
@@ -1144,7 +1360,7 @@ def make_multiturn_tito_rollout_fn(
         if not segment_entries:
             return None
 
-        segments = finalize_episode_segments(
+        segments, seg_meta = finalize_episode_segments_with_meta(
             segment_entries,
             final_reward=final_reward,
             drop_truncated_segments_on_win=drop_truncated_segments_on_win,
@@ -1186,14 +1402,16 @@ def make_multiturn_tito_rollout_fn(
                     fh.write(json.dumps(log_payload, default=str) + "\n")
                     fh.flush()
             if (not evaluation) and final_reward >= 0.99:
+                win_payload = dict(log_payload)
+                win_payload["turn_token_records"] = win_turn_token_records
                 if wins_jsonl is not None and win_counts.get(pid, 0) < 3:
                     win_counts[pid] = win_counts.get(pid, 0) + 1
                     with wins_jsonl.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(log_payload, default=str) + "\n")
+                        fh.write(json.dumps(win_payload, default=str) + "\n")
                         fh.flush()
                 if recoveries_jsonl is not None and (turns_executed >= 2 or is_recovery_start):
                     with recoveries_jsonl.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(log_payload, default=str) + "\n")
+                        fh.write(json.dumps(win_payload, default=str) + "\n")
                         fh.flush()
 
         return RolloutRun(
@@ -1203,6 +1421,7 @@ def make_multiturn_tito_rollout_fn(
                 "problem_id": pid,
                 "turns_used": turns_executed,
                 "num_segments": len(segments),
+                "segment_meta": seg_meta,
                 "had_truncation": had_truncation,
                 "recovered_from_truncation": bool(had_truncation and final_reward >= 0.99),
                 "episode_completion_tokens": episode_comp_tokens,
@@ -1358,7 +1577,7 @@ def main() -> int:
     ap.add_argument("--min-lr-ratio", type=float, default=0.25)
     ap.add_argument("--warmup-steps", type=int, default=3)
     ap.add_argument("--grad-clip-norm", type=float, default=0.1)
-    ap.add_argument("--credit-mode", choices=("last2_clean", "v10"), default="last2_clean")
+    ap.add_argument("--credit-mode", choices=("turn_verified_split", "last2_clean", "v10"), default="turn_verified_split")
     ap.add_argument("--compile-timeout-s", type=float, default=45.0)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max-rows", type=int, default=0)
@@ -1614,6 +1833,7 @@ def main() -> int:
         "pos_token_mass": 0.0,
         "neg_token_mass": 0.0,
         "winning_turn_pos_mass": 0.0,
+        "rejected_turn_pos_mass": 0.0,
         "trunc_thinking_neg_mass": 0.0,
     }
     direction_log_path = out_dir / "direction_stats.jsonl"
@@ -1643,7 +1863,10 @@ def main() -> int:
         tgt = stop_state["target"]
         if tgt > 0 and stop_state["dcp_saved_at_target"] and stop_state["probe_done_at_target"]:
             raise MaxAcceptedStepsReached(tgt)
-        accepted = bool(base_filter(group))
+        if args.credit_mode == "turn_verified_split":
+            accepted = apply_turn_verified_split_credit(group, max_neg_pos_ratio=1.2)
+        else:
+            accepted = bool(base_filter(group))
         gt = _group_ground_truth(group, rl_rows)
         if gt == "PROVED":
             direction_counts["accepted_proved" if accepted else "rejected_proved"] += 1
@@ -1719,9 +1942,11 @@ def main() -> int:
                 pos_m = float(direction_counts["pos_token_mass"])
                 neg_m = float(direction_counts["neg_token_mass"])
                 win_m = float(direction_counts["winning_turn_pos_mass"])
+                rej_m = float(direction_counts.get("rejected_turn_pos_mass", 0.0))
                 trn_m = float(direction_counts["trunc_thinking_neg_mass"])
                 np_ratio = round(neg_m / pos_m, 3) if pos_m > 0 else None
                 win_share = round(win_m / pos_m, 4) if pos_m > 0 else None
+                rej_share = round(rej_m / pos_m, 4) if pos_m > 0 else None
                 trn_share = round(trn_m / neg_m, 4) if neg_m > 0 else None
                 rec_dir = {
                     "step": st,
@@ -1734,6 +1959,7 @@ def main() -> int:
                     "neg_token_mass": round(neg_m, 1),
                     "neg_pos_token_ratio": np_ratio,
                     "winning_turn_pos_share": win_share,
+                    "rejected_turn_pos_share": rej_share,
                     "trunc_thinking_neg_share": trn_share,
                 }
                 with direction_log_path.open("a", encoding="utf-8") as dfh:
@@ -1741,11 +1967,12 @@ def main() -> int:
                 if tot_acc > 0:
                     ratio_s = f"{np_ratio:.2f}x" if np_ratio is not None else "n/a"
                     win_s = f"{win_share:.1%}" if win_share is not None else "n/a"
+                    rej_s = f"{rej_share:.1%}" if rej_share is not None else "n/a"
                     trn_s = f"{trn_share:.1%}" if trn_share is not None else "n/a"
                     print(
                         f"[direction step={st}] accepted_proved={ap_n} accepted_disproved={ad_n} "
                         f"disproved_share={ad_n/tot_acc:.1%} neg/pos_tok_mass={ratio_s} "
-                        f"win_turn_pos={win_s} trunc_neg={trn_s}",
+                        f"win_turn_pos={win_s} rej_turn_pos={rej_s} trunc_neg={trn_s}",
                         flush=True,
                     )
                 if st >= 1:

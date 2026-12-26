@@ -2,7 +2,7 @@ import Lean
 open Lean Meta
 
 /-- Fast Lean 4.36.0 declaration lookup strictly over a Spec's allowed `imports` (Harness V4).
-    - Splits camelCase identifiers (e.g. `strictConvexOn_exp` -> `strict`, `convex`, `exp`).
+    - Splits camelCase identifiers (e.g. `continuousOn_comp` -> `continuous`, `on`, `comp`).
     - Weights distinctive/longer tokens higher and drops `shortBonus` (which wrongly promoted `Real.exp`).
     - Explicit Mathlib 4.36 alias table so renamed lemmas (`div_lt_iff` -> `div_lt_iff₀`,
       `abs_add` -> `abs_add_le`, `Real.pi_gt_three` -> `Real.two_le_pi`, etc.) rank #1. -/
@@ -71,9 +71,6 @@ private def aliasTargets (qRaw : String) : List String :=
   | "div_mul_cancel" => ["div_mul_cancel₀"]
   | "pi_gt_three" => ["Real.two_le_pi", "Real.pi_gt_d2", "Real.pi_gt_314", "Real.pi_pos"]
   | "pi_lt_four" => ["Real.pi_lt_four", "Real.pi_le_four", "Real.pi_lt_d2"]
-  | "strictconvexon_exp" => ["strictConvexOn_of_slope_strict_mono_adjacent", "strictConvexOn_of_deriv2_pos", "strictConvexOn_exp"]
-  | "strictconcaveon_log" | "strictconcaveon_log_ioi" => ["strictConcaveOn_of_slope_strict_anti_adjacent", "strictConcaveOn_of_deriv2_neg", "strictConcaveOn_log_Ioi"]
-  | "convexon_abs" => ["convexOn_univ_abs", "convexOn_abs", "ConvexOn"]
   | _ => []
 
 private def tokWeight (t : String) : Nat :=

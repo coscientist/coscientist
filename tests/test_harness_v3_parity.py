@@ -386,21 +386,145 @@ def test_interleaved_eval_chunk_summary_merge() -> None:
 
 
 def test_compute_turn_splice_budget_never_overruns_and_handles_lean_label() -> None:
-    # Turn 1: plenty of headroom -> untouched 6144 think + full 2048 splice
-    t1, s1 = compute_turn_splice_budget(think_cap=6144, raw_rem=15800, answer_splice_tokens=2048)
+    # Turn 1: plenty of headroom -> untouched 6144 think + full 2048 splice, leaving >= 3500 reserve intact!
+    t1, s1 = compute_turn_splice_budget(
+        think_cap=6144, raw_rem=15800, answer_splice_tokens=2048, turn_index=1, max_turns=4, reserve_final_turn_tokens=3500
+    )
     assert t1 == 6144 and s1 == 2048
-    assert t1 + 3 + s1 <= 15800
+    assert t1 + 3 + s1 <= 15800 - 3500
 
-    # Late turn with tight budget (3600 remaining): carves splice cleanly inside 3600 (ZERO budget_overrun!)
-    t_late, s_late = compute_turn_splice_budget(think_cap=3600, raw_rem=3600, answer_splice_tokens=2048)
-    assert t_late >= 1200 and s_late >= 512
-    assert t_late + 3 + s_late <= 3600
+    # Turn 2+: Harness V4.1 disables post-Turn-1 splicing so late turns are NEVER starved!
+    t2, s2 = compute_turn_splice_budget(
+        think_cap=3600, raw_rem=7000, answer_splice_tokens=2048, turn_index=2, max_turns=4, reserve_final_turn_tokens=3500
+    )
+    assert t2 == 3600 and s2 == 0
 
-    # Very tight budget (900 remaining): disables splice rather than starving thinking or overrunning
-    t_tiny, s_tiny = compute_turn_splice_budget(think_cap=900, raw_rem=900, answer_splice_tokens=2048)
-    assert t_tiny == 900 and s_tiny == 0
+    # Turn 1 with tight budget where splicing would eat into reserve -> disables splice rather than starving reserve
+    t_tight, s_tight = compute_turn_splice_budget(
+        think_cap=6144, raw_rem=9500, answer_splice_tokens=2048, turn_index=1, max_turns=4, reserve_final_turn_tokens=3500
+    )
+    assert t_tight == 6144 and s_tight == 0
 
     # Fence with extra info tag (` ```lean submission `) extracts cleanly
     ext = extract_lean_submission("```lean submission\nimport Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by trivial\nend Submission\n```")
     assert ext.status == "ok" and ext.claim_mode == ClaimMode.PROOF
+
+
+def test_harness_v41_all_five_opus_fixes() -> None:
+    from coscientist.harness import _clean_lean_stderr, extract_lean_v4_hints
+
+    # Defect #1: Strip ANY absolute temp dir prefix (including NVMe ~/.cache/coscientist-tmp/...)
+    leaked = "/home/sc/.cache/coscientist-tmp/coscientist_cand_xyz99/Candidate.lean:12:4: error: type mismatch"
+    cleaned = _clean_lean_stderr(leaked)
+    assert cleaned == "Candidate.lean:12:4: error: type mismatch"
+    assert "/home/sc/" not in cleaned and "coscientist-tmp" not in cleaned
+
+    # Defect #3: No false-positive `sorry` hint when Lean prints `sorry` in stderr without `sorry` in candidate!
+    h_fp = extract_lean_v4_hints(
+        "Candidate.lean:5:2: error: failed to synthesize instance for sorry-free goal",
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by rfl\nend Submission",
+    )
+    assert "sorry" not in h_fp.lower()
+    h_tp = extract_lean_v4_hints(
+        "Candidate.lean:5:2: error: type mismatch",
+        candidate_code="import Spec\nnamespace Submission\ntheorem proof : Spec.TargetStatement := by sorry\nend Submission",
+    )
+    assert "sorry" in h_tp.lower()
+
+    # Defect #4: Prompt explicitly warns that Spec prelude `open`s do NOT auto-propagate into submission
+    msgs = build_initial_prompt_messages(
+        problem_id="p_open_test",
+        imports=["Mathlib.Tactic"],
+        prelude_code="open Filter Topology Set",
+        target_statement="True",
+        system_prompt=SYSTEM_PROMPT_PERSISTENT,
+    )
+    assert "do NOT automatically carry" in msgs[1]["content"]
+
+    # Defect #5: Zero benchmark-specific dev77 aliases in scripts/suggest_lemmas.lean
+    suggest_src = (Path(__file__).resolve().parents[1] / "scripts" / "suggest_lemmas.lean").read_text(encoding="utf-8")
+    for banned in ("strictconvexon_exp", "strictconcaveon_log", "convexon_abs"):
+        assert banned not in suggest_src.lower(), f"Benchmark-specific alias leaked: {banned}"
+
+
+def test_turn_verified_split_credit_zero_rejected_pos_and_split_baselines() -> None:
+    from training.utils.rl.rollout.types import Rollout, RolloutRun, rollout_to_prompt_group
+
+    tito = _load_tito_module()
+
+    def mk_entry(turn_idx: int, verified: bool, n_toks: int, trunc: bool = False) -> dict:
+        return {
+            "initial_prompt_ids": [1, 2, 3],
+            "turn_records": [
+                {
+                    "gap_tokens": [],
+                    "completion_tokens": [10 + i for i in range(n_toks)],
+                    "completion_logprobs": [-0.1] * n_toks,
+                    "raw_logprobs": [-0.1] * n_toks,
+                    "routing_matrices": None,
+                    "finish_reason": "length" if trunc else "stop",
+                    "text": "ok" if verified else "fail",
+                }
+            ],
+            "turn_index": turn_idx,
+            "verified": verified,
+            "was_truncated": trunc,
+        }
+
+    # Case 1: Mixed Turn-1 AND mixed Later-turn recovery
+    # Run A: wins Turn 1 (20 toks)
+    segs_a, meta_a = tito.finalize_episode_segments_with_meta([mk_entry(1, True, 20)], final_reward=1.0, credit_mode="turn_verified_split")
+    # Run B: fails Turn 1 (30 toks), fails Turn 2 (25 toks -> DROPPED!), wins Turn 3 (22 toks)
+    segs_b, meta_b = tito.finalize_episode_segments_with_meta(
+        [mk_entry(1, False, 30), mk_entry(2, False, 25), mk_entry(3, True, 22)],
+        final_reward=1.0,
+        credit_mode="turn_verified_split",
+    )
+    # Run C: fails Turn 1 (40 toks), fails Turn 2 (35 toks -> DROPPED!), fails Turn 3 (38 toks)
+    segs_c, meta_c = tito.finalize_episode_segments_with_meta(
+        [mk_entry(1, False, 40), mk_entry(2, False, 35), mk_entry(3, False, 38)],
+        final_reward=0.0,
+        credit_mode="turn_verified_split",
+    )
+    assert len(segs_a) == 1 and len(segs_b) == 2 and len(segs_c) == 2
+
+    pg = rollout_to_prompt_group(
+        Rollout(
+            runs=[
+                RolloutRun(segments=segs_a, metadata={"ground_truth": "PROVED", "num_segments": len(segs_a), "segment_meta": meta_a}),
+                RolloutRun(segments=segs_b, metadata={"ground_truth": "PROVED", "num_segments": len(segs_b), "segment_meta": meta_b}),
+                RolloutRun(segments=segs_c, metadata={"ground_truth": "PROVED", "num_segments": len(segs_c), "segment_meta": meta_c}),
+            ]
+        )
+    )
+    assert pg is not None
+    accepted = tito.apply_turn_verified_split_credit(pg, max_neg_pos_ratio=1.2)
+    assert accepted is True
+    # Run A T1 > 0, Run B T1 < 0 (even though Run B won on T3!), Run B T3 > 0, Run C T1 < 0, Run C T3 < 0
+    assert pg.advantages[0] > 0.0
+    assert pg.advantages[1] < 0.0
+    assert pg.advantages[2] > 0.0
+    assert pg.advantages[3] < 0.0
+    assert pg.advantages[4] < 0.0
+
+    counts = {"pos_token_mass": 0.0, "neg_token_mass": 0.0, "winning_turn_pos_mass": 0.0, "rejected_turn_pos_mass": 0.0, "trunc_thinking_neg_mass": 0.0}
+    tito.accumulate_group_token_mass(pg, counts)
+    assert counts["rejected_turn_pos_mass"] == 0.0, f"Rejected turn got positive credit: {counts}"
+    assert abs(counts["winning_turn_pos_mass"] - counts["pos_token_mass"]) < 1e-6
+    assert counts["neg_token_mass"] <= 1.201 * counts["pos_token_mass"]
+
+    # Case 2: ALL Turn-1s fail, recovery has variance -> T1 advantages MUST all be 0.0, recovery accepted!
+    pg2 = rollout_to_prompt_group(
+        Rollout(
+            runs=[
+                RolloutRun(segments=segs_b, metadata={"ground_truth": "PROVED", "num_segments": len(segs_b), "segment_meta": meta_b}),
+                RolloutRun(segments=segs_c, metadata={"ground_truth": "PROVED", "num_segments": len(segs_c), "segment_meta": meta_c}),
+            ]
+        )
+    )
+    assert pg2 is not None
+    assert tito.apply_turn_verified_split_credit(pg2, max_neg_pos_ratio=1.2) is True
+    assert pg2.advantages[0] == 0.0 and pg2.advantages[2] == 0.0  # Both Turn-1s masked to 0!
+    assert pg2.advantages[1] > 0.0 and pg2.advantages[3] < 0.0    # Only Turn-3 win vs Turn-3 loss trained!
+
 

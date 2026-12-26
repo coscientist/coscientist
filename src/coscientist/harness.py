@@ -251,7 +251,9 @@ def build_initial_prompt_messages(
     """Shared Harness V3 initial/handoff message builder for eval, probe, and RLVR trainer."""
     prelude_clean = (prelude_code or "").strip()
     prelude_note = (
-        f"\nOpened namespaces/prelude in `Spec`:\n```lean\n{prelude_clean}\n```\n"
+        "\nOpened namespaces/prelude in `Spec` (NOTE: `open` / `open scoped` commands in `Spec` do NOT "
+        "automatically carry into your submission — repeat any needed `open` lines right after `import Spec`):\n"
+        f"```lean\n{prelude_clean}\n```\n"
         if prelude_clean
         else ""
     )
@@ -326,9 +328,13 @@ def build_no_code_fallback_message(reason_detail: str) -> str:
     )
 
 
-def extract_lean_v4_hints(obstruction: str, cleaned_stderr: str = "") -> str:
-    """Deterministic Harness V4 diagnostic hints for the 5 high-frequency failure signatures
-    identified in Opus 5.6's v10->v11 forensic audit (covering 59/140 losses).
+def extract_lean_v4_hints(
+    obstruction: str,
+    cleaned_stderr: str = "",
+    *,
+    candidate_code: str = "",
+) -> str:
+    """Deterministic Harness V4.1 diagnostic hints for high-frequency Lean 4.36 failure signatures.
     Shared identically by eval, probe, and RLVR trainer."""
     combined = f"{obstruction or ''}\n{cleaned_stderr or ''}"
     low = combined.lower()
@@ -388,8 +394,18 @@ def extract_lean_v4_hints(obstruction: str, cleaned_stderr: str = "") -> str:
         dedup_open = list(dict.fromkeys(need_open))
         hints.append("Missing namespace opens: add " + ", ".join(dedup_open) + " right after `import Spec`.")
 
-    # 4. Forbidden `sorry` / `admit`
-    if "sorry" in low or "admit" in low:
+    # 4. Forbidden `sorry` / `admit` (Harness V4.1: fire ONLY on actual hygiene violation or candidate token,
+    #    NOT when Lean mentions `sorry` inside an unrelated compiler error message — closes Opus 5.6 30/50 FP bug!)
+    has_candidate_sorry = bool(
+        candidate_code
+        and re.search(r"\b(?:sorry|admit|sorryAx)\b", strip_lean_comments_and_strings(candidate_code))
+    )
+    has_hygiene_sorry = (
+        "hygiene violation" in low
+        or "forbidden `sorry`" in low
+        or "declaration uses 'sorry'" in low
+    )
+    if has_candidate_sorry or has_hygiene_sorry:
         hints.append(
             "Do NOT submit `sorry` or `admit` placeholders — complete every subgoal or pivot to a simpler "
             "self-contained algebraic/elementary proof."
@@ -413,13 +429,14 @@ def build_lean_rejection_feedback(
     repeated_submission: bool = False,
     suggestions: str = "",
     helper_block: str = "",
+    candidate_code: str = "",
 ) -> str:
-    """Shared Harness V4 Lean compiler rejection feedback (includes deterministic V4 hints)."""
+    """Shared Harness V4.1 Lean compiler rejection feedback (includes deterministic V4.1 hints)."""
     feedback = (
         f"Trusted Lean 4 Grader rejected attempt ({outcome}):\n{obstruction}\n\n"
         "Diagnose the exact obstruction and pivot strategy (or test ¬P counterexample)."
     )
-    v4_hints = extract_lean_v4_hints(obstruction)
+    v4_hints = extract_lean_v4_hints(obstruction, candidate_code=candidate_code)
     if v4_hints:
         feedback += f"\n\n{v4_hints}"
     if repeated_submission:
@@ -477,28 +494,29 @@ def compute_turn_splice_budget(
     think_cap: int,
     raw_rem: int,
     answer_splice_tokens: int,
+    turn_index: int = 1,
+    max_turns: int = 4,
+    reserve_final_turn_tokens: int = 0,
+    splice_turn1_only: bool = True,
 ) -> tuple[int, int]:
-    """Adjust `(think_cap, splice_budget)` so answer-splice NEVER overruns `raw_rem`.
+    """Adjust `(think_cap, splice_budget)` for Harness V4.1 answer-splice:
 
-    - When `raw_rem - think_cap >= answer_splice_tokens + 3` (e.g. Turn 1 at 6144 out of 15.8k):
-      `think_cap` is untouched and full `answer_splice_tokens` is available.
-    - When late-turn `raw_rem` is tight (`raw_rem >= 2400` and headroom < `answer_splice_tokens + 3`):
-      carves up to `min(answer_splice_tokens, think_cap // 3)` from `think_cap` so the turn can
-      still splice & grade a complete Lean proof strictly inside `max_episode_tokens` (0 budget_overrun!).
-    - Always guarantees `think_cap + 3 + splice_budget <= raw_rem`.
+    - Turn-1 only by default (`splice_turn1_only=True`): post-Turn-1 splices win immediately only
+      8/145 times and risk starving late turns (Opus 5.6 v11->v12 Defect #2).
+    - Protects `reserve_final_turn_tokens` on non-final turns so splicing NEVER starves the final turn.
+    - Always guarantees `think_cap + 3 + splice_budget <= effective_rem`.
     """
     if answer_splice_tokens <= 0 or think_cap <= 0 or raw_rem <= 0:
         return (think_cap, 0)
-    headroom = raw_rem - think_cap - 3
+    if splice_turn1_only and turn_index > 1:
+        return (think_cap, 0)
+    protected_reserve = max(0, int(reserve_final_turn_tokens)) if turn_index < max_turns else 0
+    effective_rem = max(0, raw_rem - protected_reserve)
+    if effective_rem < think_cap + 67:
+        return (think_cap, 0)
+    headroom = effective_rem - think_cap - 3
     if headroom >= answer_splice_tokens:
         return (think_cap, int(answer_splice_tokens))
-    if think_cap >= 2400:
-        target_splice = min(int(answer_splice_tokens), max(512, think_cap // 3))
-        needed_carve = max(0, target_splice - max(0, headroom))
-        new_think = max(1200, think_cap - needed_carve)
-        actual_splice = min(int(answer_splice_tokens), max(0, raw_rem - new_think - 3))
-        if actual_splice >= 64:
-            return (new_think, actual_splice)
     return (think_cap, max(0, min(int(answer_splice_tokens), headroom)) if headroom >= 64 else 0)
 
 
@@ -596,7 +614,7 @@ SYSTEM_PROMPT_PERSISTENT = (
 )
 
 
-_TEMP_PATH_RE = re.compile(r"(?:/private)?/(?:var/folders|tmp)/[^\s:]+/(Candidate\.lean):")
+_TEMP_PATH_RE = re.compile(r"(?:/[^\s:]+)+/(Candidate\.lean):")
 _UNKNOWN_IDENT_RE = re.compile(r"Unknown (?:identifier|constant) `([^`]+)`")
 _LEMMA_SUGGEST_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
 _SUGGEST_LEAN_ENV_CACHE: dict[str, tuple[str, str]] = {}
@@ -977,6 +995,9 @@ class OrchestrationHarness:
                 think_cap=remaining_for_completion,
                 raw_rem=raw_remaining_for_completion,
                 answer_splice_tokens=self.answer_splice_tokens,
+                turn_index=turns_used + 1,
+                max_turns=budget.max_turns,
+                reserve_final_turn_tokens=self.reserve_final_turn_tokens,
             )
 
             # Enforce cancellable wall-clock deadline around model.generate() AND re-check deadline
@@ -1356,6 +1377,7 @@ class OrchestrationHarness:
                 repeated_submission=repeated_submission,
                 suggestions=suggestions,
                 helper_block=helper_block,
+                candidate_code=extraction.code,
             )
             # Always record feedback diagnostics on every rejected turn (including branch-reset & final turns).
             if turn_traces:

@@ -603,4 +603,43 @@ def test_eval_dcps_base_sentinel_snapshots_before_load_state() -> None:
     assert "perm_p_two_sided" in d and 0.0 < d["perm_p_two_sided"] < 0.01
 
 
+def test_thinking_preserving_token_datum_enforces_markers_and_prompt_mask() -> None:
+    from training.utils.tokenizers import load_tokenizer
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "train_and_eval_free_sft.py"
+    spec = importlib.util.spec_from_file_location("train_and_eval_free_sft_tok", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_and_eval_free_sft_tok"] = mod
+    spec.loader.exec_module(mod)
+
+    tok = load_tokenizer(INKLING_TOKENIZER_MODEL)
+    p_ids = tok.encode("<|message_user|><|content_text|>Prove ∀ x : ℝ, x = x.<|end_message|>", add_special_tokens=False)
+    c_with_think = tok.encode(
+        "<|message_model|><|content_thinking|>Use rfl cleanly.<|end_message|>"
+        "<|message_model|><|content_text|>```lean\nimport Spec\n```<|end_message|><|content_model_end_sampling|>",
+        add_special_tokens=False,
+    )
+    c_no_think = tok.encode(
+        "<|message_model|><|content_text|>```lean\nimport Spec\n```<|end_message|><|content_model_end_sampling|>",
+        add_special_tokens=False,
+    )
+
+    datum, err = mod.build_thinking_preserving_token_datum(
+        p_ids, c_with_think, tokenizer=tok, max_seq_len=4096, require_thinking_markers=True
+    )
+    assert err is None and datum is not None
+    w = datum.loss_fn_inputs["weights"].data
+    assert len(w) == len(p_ids) + len(c_with_think) - 1
+    assert all(float(v) == 0.0 for v in w[: len(p_ids) - 1]), "Prompt tokens must have weight 0.0!"
+    assert abs(sum(float(v) for v in w) - 1.0) < 1e-5, "Mean reduction weights must sum to 1.0!"
+
+    # Stripped-thinking completions MUST be rejected so we never regress to v1/v2 stripped-thinking SFT!
+    d_bad, err_bad = mod.build_thinking_preserving_token_datum(
+        p_ids, c_no_think, tokenizer=tok, max_seq_len=4096, require_thinking_markers=True
+    )
+    assert d_bad is None and err_bad == "missing_thinking_marker"
+
+
+
 

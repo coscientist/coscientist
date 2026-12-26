@@ -228,35 +228,39 @@ def _evaluate_checkpoint(
         w_tok, w_renderer, w_rlock = _get_worker_tok_and_renderer()
         eff_v2 = bool(harness_v2 or harness_v3)
         eff_sticky = bool(sticky_low_effort_after_truncation or harness_v3)
-        solver = GuardedFreeSessionSolver(
-            guard=guard,
-            service=service,
-            checkpoint_path=checkpoint_path,
-            tokenizer=w_tok,
-            renderer=w_renderer,
-            renderer_lock=w_rlock,
-            tinker_module=tinker,
-            get_text_content_fn=get_text_content,
-            temperature=temperature,
-            repeat_resample_temperature=repeat_resample_temperature,
-            truncation_recovery_effort=truncation_recovery_effort,
-            max_completion_cap=max_completion_cap,
-            sticky_low_effort_after_truncation=eff_sticky,
-            answer_splice_tokens=answer_splice_tokens,
-        )
-        harness = OrchestrationHarness(
-            grader=grader,
-            mode=harness_mode,
-            prompt_token_counter=solver.count_prompt_tokens,
-            independent_resample=independent_resample,
-            harness_v2=eff_v2,
-            harness_v3=harness_v3,
-            per_turn_completion_cap=max_completion_cap if eff_v2 else None,
-            turn1_completion_cap=turn1_completion_cap,
-            reserve_final_turn_tokens=reserve_final_turn_tokens,
-            sticky_low_effort_after_truncation=eff_sticky,
-            answer_splice_tokens=answer_splice_tokens,
-        )
+        def _make_solver_and_harness() -> tuple[GuardedFreeSessionSolver, OrchestrationHarness]:
+            s = GuardedFreeSessionSolver(
+                guard=guard,
+                service=service,
+                checkpoint_path=checkpoint_path,
+                tokenizer=w_tok,
+                renderer=w_renderer,
+                renderer_lock=w_rlock,
+                tinker_module=tinker,
+                get_text_content_fn=get_text_content,
+                temperature=temperature,
+                repeat_resample_temperature=repeat_resample_temperature,
+                truncation_recovery_effort=truncation_recovery_effort,
+                max_completion_cap=max_completion_cap,
+                sticky_low_effort_after_truncation=eff_sticky,
+                answer_splice_tokens=answer_splice_tokens,
+            )
+            h = OrchestrationHarness(
+                grader=grader,
+                mode=harness_mode,
+                prompt_token_counter=s.count_prompt_tokens,
+                independent_resample=independent_resample,
+                harness_v2=eff_v2,
+                harness_v3=harness_v3,
+                per_turn_completion_cap=max_completion_cap if eff_v2 else None,
+                turn1_completion_cap=turn1_completion_cap,
+                reserve_final_turn_tokens=reserve_final_turn_tokens,
+                sticky_low_effort_after_truncation=eff_sticky,
+                answer_splice_tokens=answer_splice_tokens,
+            )
+            return s, h
+
+        solver, harness = _make_solver_and_harness()
         try:
             spec = ProblemSpec(
                 problem_id=item["problem_id"],
@@ -267,7 +271,31 @@ def _evaluate_checkpoint(
             )
             gt = item["ground_truth"]
             t_p = time.monotonic()
-            dec = harness.solve(spec=spec, model=solver, budget=budget)
+            dec = None
+            for attempt_5xx in range(4):
+                try:
+                    dec = harness.solve(spec=spec, model=solver, budget=budget)
+                    break
+                except Exception as exc_5xx:
+                    if isinstance(exc_5xx, BillingGuardError):
+                        raise
+                    exc_txt = f"{type(exc_5xx).__name__}: {exc_5xx}"
+                    is_5xx = (
+                        type(exc_5xx).__name__ == "SamplingRequestError"
+                        and any(code in exc_txt for code in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 52"))
+                    )
+                    if (not is_5xx) or attempt_5xx >= 3:
+                        raise
+                    wait_s = (20.0, 45.0, 90.0)[attempt_5xx]
+                    print(
+                        f"  [{label}] TRANSIENT 5xx retry {attempt_5xx+1}/3 on {item['problem_id']}#{sample_idx} "
+                        f"(sleep {wait_s:.0f}s): {exc_txt[:220]}",
+                        flush=True,
+                    )
+                    solver.close(timeout_s=20.0)
+                    time.sleep(wait_s)
+                    solver, harness = _make_solver_and_harness()
+            assert dec is not None
             dt_p = time.monotonic() - t_p
 
             solved = (gt == "PROVED" and dec.status == EpistemicStatus.PROVED) or (

@@ -1260,8 +1260,8 @@ def main() -> int:
                             tinker.AdamParams(learning_rate=lr_now, grad_clip_norm=float(args.grad_clip_norm)),
                             emit_grad_norm_metrics=True,
                         )
-                        fb_res = future_result_once(fb_fut, 240.0)
-                        opt_res = future_result_once(opt_fut, 240.0)
+                        fb_res = future_result_once(fb_fut, 900.0)
+                        opt_res = future_result_once(opt_fut, 900.0)
                         dt_st = time.monotonic() - t_st
                         global_step += 1
 
@@ -1297,6 +1297,14 @@ def main() -> int:
                                 f"loss={_fmt_num(loss_val)} grad_norm={_fmt_num(gn_val)} lr={lr_now:.2e} ({dt_st:.1f}s)",
                                 flush=True,
                             )
+
+                    if ep < args.epochs:
+                        ep_dcp_name = f"d-ep{ep}"
+                        d_ep_res = future_result_once(tc.save_state(ep_dcp_name), 600.0)
+                        ep_dcp_path = guard.register_dcp_checkpoint(ep_dcp_name, d_ep_res.path)
+                        summary[f"dcp_epoch_{ep}"] = ep_dcp_path
+                        print(f"[cloud] Saved intermediate epoch {ep} DCP={ep_dcp_path}", flush=True)
+                        _write_json_atomic(summary_path, summary)
 
                 # Save DCP (for future continuation!) + Sampler checkpoint (`s1`) for immediate $0 eval!
                 progress("checkpoint_saving", step=global_step)

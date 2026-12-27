@@ -1,0 +1,17 @@
+{"step": 1, "accepted_proved": 5, "accepted_disproved": 3, "rejected_proved": 2, "rejected_disproved": 0, "accepted_disproved_share": 0.375}
+{"step": 2, "accepted_proved": 10, "accepted_disproved": 6, "rejected_proved": 16, "rejected_disproved": 4, "accepted_disproved_share": 0.375}
+{"step": 3, "accepted_proved": 13, "accepted_disproved": 11, "rejected_proved": 16, "rejected_disproved": 5, "accepted_disproved_share": 0.4583}
+{"step": 4, "accepted_proved": 18, "accepted_disproved": 14, "rejected_proved": 20, "rejected_disproved": 6, "accepted_disproved_share": 0.4375}
+{"step": 5, "accepted_proved": 23, "accepted_disproved": 17, "rejected_proved": 24, "rejected_disproved": 7, "accepted_disproved_share": 0.425}
+{"step": 6, "accepted_proved": 27, "accepted_disproved": 21, "rejected_proved": 31, "rejected_disproved": 10, "accepted_disproved_share": 0.4375}
+{"step": 7, "accepted_proved": 30, "accepted_disproved": 26, "rejected_proved": 36, "rejected_disproved": 15, "accepted_disproved_share": 0.4643}
+{"step": 8, "accepted_proved": 32, "accepted_disproved": 32, "rejected_proved": 41, "rejected_disproved": 20, "accepted_disproved_share": 0.5}
+{"step": 9, "accepted_proved": 37, "accepted_disproved": 35, "rejected_proved": 46, "rejected_disproved": 22, "accepted_disproved_share": 0.4861}
+{"step": 10, "accepted_proved": 41, "accepted_disproved": 39, "rejected_proved": 53, "rejected_disproved": 25, "accepted_disproved_share": 0.4875}
+{"step": 11, "accepted_proved": 46, "accepted_disproved": 42, "rejected_proved": 55, "rejected_disproved": 26, "accepted_disproved_share": 0.4773}
+{"step": 12, "accepted_proved": 48, "accepted_disproved": 48, "rejected_proved": 62, "rejected_disproved": 30, "accepted_disproved_share": 0.5}
+{"step": 13, "accepted_proved": 54, "accepted_disproved": 50, "rejected_proved": 65, "rejected_disproved": 32, "accepted_disproved_share": 0.4808}
+{"step": 14, "accepted_proved": 58, "accepted_disproved": 54, "rejected_proved": 68, "rejected_disproved": 34, "accepted_disproved_share": 0.4821}
+{"step": 15, "accepted_proved": 60, "accepted_disproved": 60, "rejected_proved": 72, "rejected_disproved": 39, "accepted_disproved_share": 0.5}
+{"step": 16, "accepted_proved": 61, "accepted_disproved": 67, "rejected_proved": 77, "rejected_disproved": 41, "accepted_disproved_share": 0.5234}
+{"step": 17, "accepted_proved": 66, "accepted_disproved": 70, "rejected_proved": 80, "rejected_disproved": 44, "accepted_disproved_share": 0.5147}

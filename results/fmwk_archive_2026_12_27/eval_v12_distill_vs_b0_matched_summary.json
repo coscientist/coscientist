@@ -1,0 +1,204 @@
+{
+  "run_id": "eval-v12-distill-vs-b0-dev77-k16-20261226T222132Z-d18d6f",
+  "stop_reason": "Orderly deadline wrap-up (Chunks 1-5 100% matched across both arms: 40/77 problems = 640 ep/arm; distill-v12 also completed Chunk 6: 48/77 = 768 ep)",
+  "matched_40_problems": {
+    "b0": {
+      "problems": 40,
+      "episodes": 640,
+      "solved": 511,
+      "solve_rate": 0.798438,
+      "proved_solved": 329,
+      "proved_n": 432,
+      "proved_rate": 0.761574,
+      "disproved_solved": 182,
+      "disproved_n": 208,
+      "disproved_rate": 0.875,
+      "turn1_solved": 256,
+      "turn1_rate": 0.4,
+      "any_solved_problems": 39,
+      "false_certifications": 0,
+      "infra_error_episodes": 0,
+      "termination_raw_counts": {
+        "stop_sequence": 1264,
+        "malformed": 81
+      },
+      "spliced_turns": 44,
+      "avg_tokens_per_ep": 6543.7
+    },
+    "distill_v12": {
+      "problems": 40,
+      "episodes": 640,
+      "solved": 514,
+      "solve_rate": 0.803125,
+      "proved_solved": 338,
+      "proved_n": 432,
+      "proved_rate": 0.782407,
+      "disproved_solved": 176,
+      "disproved_n": 208,
+      "disproved_rate": 0.846154,
+      "turn1_solved": 261,
+      "turn1_rate": 0.407813,
+      "any_solved_problems": 39,
+      "false_certifications": 0,
+      "infra_error_episodes": 0,
+      "termination_raw_counts": {
+        "stop_sequence": 1270,
+        "malformed": 95
+      },
+      "spliced_turns": 27,
+      "avg_tokens_per_ep": 6228.8
+    },
+    "paired_all": {
+      "n_problems": 40,
+      "n_episodes_per_arm": 640,
+      "delta_pp": 0.47,
+      "ci95_lo_pp": -2.34,
+      "ci95_hi_pp": 3.44,
+      "perm_p_two_sided": 0.8423,
+      "problems_up": 8,
+      "problems_down": 10,
+      "problems_tied": 22
+    },
+    "paired_proved": {
+      "n_problems": 27,
+      "n_episodes_per_arm": 432,
+      "delta_pp": 2.08,
+      "ci95_lo_pp": -0.69,
+      "ci95_hi_pp": 5.32,
+      "perm_p_two_sided": 0.2609,
+      "problems_up": 7,
+      "problems_down": 6,
+      "problems_tied": 14
+    },
+    "paired_disproved": {
+      "n_problems": 13,
+      "n_episodes_per_arm": 208,
+      "delta_pp": -2.88,
+      "ci95_lo_pp": -9.13,
+      "ci95_hi_pp": 2.4,
+      "perm_p_two_sided": 0.5012,
+      "problems_up": 1,
+      "problems_down": 4,
+      "problems_tied": 8
+    },
+    "paired_fresh_mathlib": {
+      "n_problems": 8,
+      "n_episodes_per_arm": 128,
+      "delta_pp": 6.25,
+      "ci95_lo_pp": -0.78,
+      "ci95_hi_pp": 14.06,
+      "perm_p_two_sided": 0.2478,
+      "problems_up": 4,
+      "problems_down": 2,
+      "problems_tied": 2
+    }
+  },
+  "distill_v12_chunk6_standalone": {
+    "problems": 8,
+    "episodes": 128,
+    "solved": 80,
+    "solve_rate": 0.625,
+    "proved_solved": 50,
+    "proved_n": 80,
+    "proved_rate": 0.625,
+    "disproved_solved": 30,
+    "disproved_n": 48,
+    "disproved_rate": 0.625,
+    "turn1_solved": 12,
+    "turn1_rate": 0.09375,
+    "any_solved_problems": 8,
+    "false_certifications": 0,
+    "infra_error_episodes": 0,
+    "termination_raw_counts": {
+      "stop_sequence": 331,
+      "malformed": 22
+    },
+    "spliced_turns": 19,
+    "avg_tokens_per_ep": 9354.4
+  },
+  "distill_v12_all_48_completed": {
+    "problems": 48,
+    "episodes": 768,
+    "solved": 594,
+    "solve_rate": 0.773438,
+    "proved_solved": 388,
+    "proved_n": 512,
+    "proved_rate": 0.757812,
+    "disproved_solved": 206,
+    "disproved_n": 256,
+    "disproved_rate": 0.804688,
+    "turn1_solved": 273,
+    "turn1_rate": 0.355469,
+    "any_solved_problems": 47,
+    "false_certifications": 0,
+    "infra_error_episodes": 0,
+    "termination_raw_counts": {
+      "stop_sequence": 1601,
+      "malformed": 117
+    },
+    "spliced_turns": 46,
+    "avg_tokens_per_ep": 6749.7
+  },
+  "notable_problem_swings": {
+    "false_eval_cont_diff_product_rule_wrong": {
+      "b0": 13,
+      "distill_v12": 8,
+      "delta": -5
+    },
+    "mlv3_Analysis.SpecialFunctions.Pow.Continuity_Real.rpow_eq_nhds_of_neg": {
+      "b0": 5,
+      "distill_v12": 9,
+      "delta": 4
+    },
+    "false_eval_periodic_nonzero_limit_at_top": {
+      "b0": 6,
+      "distill_v12": 9,
+      "delta": 3
+    },
+    "mathlib_SpecificLimits.Normed_tendsto_const_div_pow": {
+      "b0": 12,
+      "distill_v12": 15,
+      "delta": 3
+    },
+    "mlv3_MeasureTheory.Integral.IntervalIntegral.Basic_intervalIntegral.integral_Iic_add_Ioi": {
+      "b0": 10,
+      "distill_v12": 13,
+      "delta": 3
+    },
+    "false_eval_ivt_missing_continuity": {
+      "b0": 16,
+      "distill_v12": 14,
+      "delta": -2
+    },
+    "mlv3_Topology.MetricSpace.Lipschitz_lipschitzOnWith_iff_dist_le_mul": {
+      "b0": 4,
+      "distill_v12": 6,
+      "delta": 2
+    },
+    "eval_exp_linear_lower_bound_strict": {
+      "b0": 15,
+      "distill_v12": 16,
+      "delta": 1
+    },
+    "eval_mvt_zero_deriv_constant": {
+      "b0": 13,
+      "distill_v12": 14,
+      "delta": 1
+    },
+    "eval_rolle_from_hasDerivAt_extremum": {
+      "b0": 16,
+      "distill_v12": 15,
+      "delta": -1
+    },
+    "false_eval_convex_implies_differentiable": {
+      "b0": 8,
+      "distill_v12": 7,
+      "delta": -1
+    },
+    "false_eval_open_set_closed_under_limits": {
+      "b0": 15,
+      "distill_v12": 14,
+      "delta": -1
+    }
+  }
+}

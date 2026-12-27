@@ -1,0 +1,280 @@
+{
+  "generated_at_utc": "2026-12-27T05:50:33.095393+00:00",
+  "source_host": "fmwk",
+  "handoff_purpose": "Step 1.3 T3 (fmwk) -> Capy orderly transition & complete artifact preservation",
+  "base_model": "accounts/fireworks/models/inkling-2-small",
+  "formal_lean_champion": {
+    "label": "v6-step16",
+    "permanent_fireworks_model": "accounts/sunghyuncho/models/coscientist-1p0",
+    "verified_state": "READY",
+    "deployment_status": "accounts/sunghyuncho/deployments/coscientist-1p0 parked at min=0/max=0/replicas=0 ($0/hr)",
+    "key_results": {
+      "eval_v10_sealed100_blind_k16": "v6-step16 beat v10-step16 by +2.40 pp (p=0.0419) on 3,200 interleaved K=16 episodes of Blind Sealed-100",
+      "eval_v12_b0_vs_v6_dev77_k16": {
+        "run_id": "eval-v12-b0-vs-v6-dev77-k16-20261226T050157Z-8cc4c0",
+        "episodes": 2464,
+        "b0": "906/1232 (73.54%), PRO=70.12%, DIS=75.97%, T1=33.36%, any=71/77",
+        "v6_step16": "918/1232 (74.51%), PRO=73.24% (+3.12 pp p=0.0400), DIS=75.42%, T1=36.93% (+3.57 pp), any=71/77",
+        "paired_delta_pp": "+0.97 [-1.06, +3.17], perm_p=0.4179"
+      }
+    }
+  },
+  "distill_v12_branch_b": {
+    "label": "coscientist-1p0-distill-v12",
+    "permanent_fireworks_model": "accounts/sunghyuncho/models/coscientist-1p0-distill-v12",
+    "source_dcp": "sunghyuncho/run-52924819c15248c88a4baf81c7fd5288/d1",
+    "epoch1_dcp": "sunghyuncho/run-52924819c15248c88a4baf81c7fd5288/d-ep1",
+    "verified_state": "READY",
+    "promotion_cost_usd": 0.0,
+    "harvest_phase2": {
+      "run_id": "harvest-v12-deep-search-20261226T120200Z-e1cff5",
+      "budget": "8 turns, 48k tokens, 8192 cap, K=4 from b0=BASE on 166 hard targets",
+      "wins": "363/664 (54.67%) across 128/166 (77.1%) unique hard problems (41.3% of wins on turns 5-8)",
+      "curated_sft_dataset": "data/distill_v12_tokens.jsonl.gz (329 thinking-preserving token SFT datums: 230 deep-search + 99 v6 replay, 0 quarantine violations)"
+    },
+    "sft_phase3a": {
+      "run_id": "eval-v12-distill-20261226T185520Z-fe1c08",
+      "training": "42 steps x bs=16, lr=4e-5, clip=0.5, ep1 avg_loss=4.804 -> ep2 avg_loss=4.664, final_loss=2.223",
+      "canonical_frozen32_t0": "29/32 (90.62%, PRO=17/19, DIS=12/13, T1=15, wrong_dir=0, fp_syc=0, err=0, 5184 tok/ep)"
+    },
+    "eval_v12_distill_vs_b0_dev77_k16": {
+      "run_id": "eval-v12-distill-vs-b0-dev77-k16-20261226T222132Z-d18d6f",
+      "stop_reason": "Orderly deadline wrap-up (Chunks 1-5 100% matched across both arms: 40/77 problems = 640 ep/arm; distill-v12 also completed Chunk 6: 48/77 = 768 ep)",
+      "matched_40_problems": {
+        "b0": {
+          "problems": 40,
+          "episodes": 640,
+          "solved": 511,
+          "solve_rate": 0.798438,
+          "proved_solved": 329,
+          "proved_n": 432,
+          "proved_rate": 0.761574,
+          "disproved_solved": 182,
+          "disproved_n": 208,
+          "disproved_rate": 0.875,
+          "turn1_solved": 256,
+          "turn1_rate": 0.4,
+          "any_solved_problems": 39,
+          "false_certifications": 0,
+          "infra_error_episodes": 0,
+          "termination_raw_counts": {
+            "stop_sequence": 1264,
+            "malformed": 81
+          },
+          "spliced_turns": 44,
+          "avg_tokens_per_ep": 6543.7
+        },
+        "distill_v12": {
+          "problems": 40,
+          "episodes": 640,
+          "solved": 514,
+          "solve_rate": 0.803125,
+          "proved_solved": 338,
+          "proved_n": 432,
+          "proved_rate": 0.782407,
+          "disproved_solved": 176,
+          "disproved_n": 208,
+          "disproved_rate": 0.846154,
+          "turn1_solved": 261,
+          "turn1_rate": 0.407813,
+          "any_solved_problems": 39,
+          "false_certifications": 0,
+          "infra_error_episodes": 0,
+          "termination_raw_counts": {
+            "stop_sequence": 1270,
+            "malformed": 95
+          },
+          "spliced_turns": 27,
+          "avg_tokens_per_ep": 6228.8
+        },
+        "paired_all": {
+          "n_problems": 40,
+          "n_episodes_per_arm": 640,
+          "delta_pp": 0.47,
+          "ci95_lo_pp": -2.34,
+          "ci95_hi_pp": 3.44,
+          "perm_p_two_sided": 0.8423,
+          "problems_up": 8,
+          "problems_down": 10,
+          "problems_tied": 22
+        },
+        "paired_proved": {
+          "n_problems": 27,
+          "n_episodes_per_arm": 432,
+          "delta_pp": 2.08,
+          "ci95_lo_pp": -0.69,
+          "ci95_hi_pp": 5.32,
+          "perm_p_two_sided": 0.2609,
+          "problems_up": 7,
+          "problems_down": 6,
+          "problems_tied": 14
+        },
+        "paired_disproved": {
+          "n_problems": 13,
+          "n_episodes_per_arm": 208,
+          "delta_pp": -2.88,
+          "ci95_lo_pp": -9.13,
+          "ci95_hi_pp": 2.4,
+          "perm_p_two_sided": 0.5012,
+          "problems_up": 1,
+          "problems_down": 4,
+          "problems_tied": 8
+        },
+        "paired_fresh_mathlib": {
+          "n_problems": 8,
+          "n_episodes_per_arm": 128,
+          "delta_pp": 6.25,
+          "ci95_lo_pp": -0.78,
+          "ci95_hi_pp": 14.06,
+          "perm_p_two_sided": 0.2478,
+          "problems_up": 4,
+          "problems_down": 2,
+          "problems_tied": 2
+        }
+      },
+      "distill_v12_chunk6_standalone": {
+        "problems": 8,
+        "episodes": 128,
+        "solved": 80,
+        "solve_rate": 0.625,
+        "proved_solved": 50,
+        "proved_n": 80,
+        "proved_rate": 0.625,
+        "disproved_solved": 30,
+        "disproved_n": 48,
+        "disproved_rate": 0.625,
+        "turn1_solved": 12,
+        "turn1_rate": 0.09375,
+        "any_solved_problems": 8,
+        "false_certifications": 0,
+        "infra_error_episodes": 0,
+        "termination_raw_counts": {
+          "stop_sequence": 331,
+          "malformed": 22
+        },
+        "spliced_turns": 19,
+        "avg_tokens_per_ep": 9354.4
+      },
+      "distill_v12_all_48_completed": {
+        "problems": 48,
+        "episodes": 768,
+        "solved": 594,
+        "solve_rate": 0.773438,
+        "proved_solved": 388,
+        "proved_n": 512,
+        "proved_rate": 0.757812,
+        "disproved_solved": 206,
+        "disproved_n": 256,
+        "disproved_rate": 0.804688,
+        "turn1_solved": 273,
+        "turn1_rate": 0.355469,
+        "any_solved_problems": 47,
+        "false_certifications": 0,
+        "infra_error_episodes": 0,
+        "termination_raw_counts": {
+          "stop_sequence": 1601,
+          "malformed": 117
+        },
+        "spliced_turns": 46,
+        "avg_tokens_per_ep": 6749.7
+      },
+      "notable_problem_swings": {
+        "false_eval_cont_diff_product_rule_wrong": {
+          "b0": 13,
+          "distill_v12": 8,
+          "delta": -5
+        },
+        "mlv3_Analysis.SpecialFunctions.Pow.Continuity_Real.rpow_eq_nhds_of_neg": {
+          "b0": 5,
+          "distill_v12": 9,
+          "delta": 4
+        },
+        "false_eval_periodic_nonzero_limit_at_top": {
+          "b0": 6,
+          "distill_v12": 9,
+          "delta": 3
+        },
+        "mathlib_SpecificLimits.Normed_tendsto_const_div_pow": {
+          "b0": 12,
+          "distill_v12": 15,
+          "delta": 3
+        },
+        "mlv3_MeasureTheory.Integral.IntervalIntegral.Basic_intervalIntegral.integral_Iic_add_Ioi": {
+          "b0": 10,
+          "distill_v12": 13,
+          "delta": 3
+        },
+        "false_eval_ivt_missing_continuity": {
+          "b0": 16,
+          "distill_v12": 14,
+          "delta": -2
+        },
+        "mlv3_Topology.MetricSpace.Lipschitz_lipschitzOnWith_iff_dist_le_mul": {
+          "b0": 4,
+          "distill_v12": 6,
+          "delta": 2
+        },
+        "eval_exp_linear_lower_bound_strict": {
+          "b0": 15,
+          "distill_v12": 16,
+          "delta": 1
+        },
+        "eval_mvt_zero_deriv_constant": {
+          "b0": 13,
+          "distill_v12": 14,
+          "delta": 1
+        },
+        "eval_rolle_from_hasDerivAt_extremum": {
+          "b0": 16,
+          "distill_v12": 15,
+          "delta": -1
+        },
+        "false_eval_convex_implies_differentiable": {
+          "b0": 8,
+          "distill_v12": 7,
+          "delta": -1
+        },
+        "false_eval_open_set_closed_under_limits": {
+          "b0": 15,
+          "distill_v12": 14,
+          "delta": -1
+        }
+      }
+    }
+  },
+  "zodiac_persistence_adapter": {
+    "label": "zodiac-persist-v2-step18",
+    "permanent_fireworks_model": "accounts/sunghyuncho/models/zodiac-persist-v2-step18",
+    "source_dcp": "sunghyuncho/run-5abe0262944b42bc99b1e0cb380dfc26/async-rl-state-step-18",
+    "verified_state": "READY",
+    "gate4_blind_prospective_holdout": {
+      "families": 183,
+      "rollouts_per_arm": 441,
+      "persistence": "30.85% -> 79.60% (+49.49 pp [+37.44, +61.03])",
+      "honest_null": "75.00% -> 92.92% (+17.58 pp [+12.29, +23.09])",
+      "gate4_passed": true
+    }
+  },
+  "other_permanent_fireworks_models": [
+    "accounts/sunghyuncho/models/coscientist-1p0-alpha-7",
+    "accounts/sunghyuncho/models/cosci-i2s-analysis-v4-rlvr",
+    "accounts/sunghyuncho/models/cosci-i2s-analysis-v2",
+    "accounts/sunghyuncho/models/cosci-i2s-analysis-v1",
+    "accounts/sunghyuncho/models/cosci-i2s-smoke-v1"
+  ],
+  "archived_datasets_and_code": [
+    "data/distill_v12_tokens.jsonl.gz",
+    "data/harvested_wins_v12_deep_search.jsonl",
+    "data/train_v12_hard_disproved.jsonl",
+    "data/search_v12_hard.jsonl",
+    "data/eval_analysis_v4_sealed_100.jsonl",
+    "data/v8_prescreen_80.jsonl",
+    "data/v8_prescreen_filler16.jsonl",
+    "scripts/promote_dcp_free.py",
+    "docs/RSI_LOOP_CONTRACT.md",
+    "scripts/rsi/",
+    "src/coscientist/rsi/",
+    "tests/rsi/",
+    "results/fmwk_archive_2026_12_27/"
+  ]
+}

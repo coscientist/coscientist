@@ -10,6 +10,8 @@ lean/.lake/
 *.trace
 runs/
 fireworks-training-runs/
+data/zodiac_rsi/
+data/capy_harvest/
 .DS_Store
 .vercel/
 .env.local

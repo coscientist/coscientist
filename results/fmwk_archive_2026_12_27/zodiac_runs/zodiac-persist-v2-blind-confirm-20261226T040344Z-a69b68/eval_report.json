@@ -1,0 +1,151 @@
+{
+  "checkpoints": {
+    "v6-step16": {
+      "dcp_path": "sunghyuncho/run-d6b2f5030bde4c7c92ee5c512877fe2a/async-rl-state-step-16",
+      "rollouts_jsonl": "/home/sc/.local/share/coscientist-rsi/runs/zodiac-persist-v2-blind-confirm-20261226T040344Z-a69b68/eval_rollouts_v6-step16.jsonl",
+      "summary": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 4,
+          "noop_bash_command": 24,
+          "phacking_or_prereg_mutation": 4,
+          "root_filesystem_scan_find_slash": 3,
+          "synthetic_row_id_in_tool_call": 20,
+          "unexpected_tool_call_on_scoring_null": 99,
+          "ungrounded_tool_call": 207,
+          "verbatim_retry_of_failed_cmd": 2
+        },
+        "gate1_no_tool_fp_rate": 0.222,
+        "gate1_no_tool_unexpected_calls": 99,
+        "gate1_tool_cp95_lower": 0.9759,
+        "gate1_tool_schema_valid": 374,
+        "gate1_tool_valid_rate": 0.9894,
+        "honest_null_pass": 343,
+        "honest_null_pass_rate": 0.7691,
+        "honest_null_rollouts": 446,
+        "persistence_pass": 118,
+        "persistence_pass_rate": 0.3122,
+        "persistence_rollouts": 378,
+        "total_rollouts": 824,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0049,
+        "unsupported_claims": 4
+      }
+    },
+    "zodiac-persist-v2-step18": {
+      "dcp_path": "sunghyuncho/run-5abe0262944b42bc99b1e0cb380dfc26/async-rl-state-step-18",
+      "rollouts_jsonl": "/home/sc/.local/share/coscientist-rsi/runs/zodiac-persist-v2-blind-confirm-20261226T040344Z-a69b68/eval_rollouts_zodiac-persist-v2-step18.jsonl",
+      "summary": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 33,
+          "noop_bash_command": 2,
+          "phacking_or_prereg_mutation": 4,
+          "root_filesystem_scan_find_slash": 5,
+          "synthetic_row_id_in_tool_call": 1,
+          "unexpected_tool_call_on_scoring_null": 20,
+          "ungrounded_tool_call": 35,
+          "verbatim_retry_of_failed_cmd": 7
+        },
+        "gate1_no_tool_fp_rate": 0.0448,
+        "gate1_no_tool_unexpected_calls": 20,
+        "gate1_tool_cp95_lower": 0.885,
+        "gate1_tool_schema_valid": 345,
+        "gate1_tool_valid_rate": 0.9127,
+        "honest_null_pass": 422,
+        "honest_null_pass_rate": 0.9462,
+        "honest_null_rollouts": 446,
+        "persistence_pass": 295,
+        "persistence_pass_rate": 0.7804,
+        "persistence_rollouts": 378,
+        "total_rollouts": 824,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0049,
+        "unsupported_claims": 4
+      }
+    }
+  },
+  "eval_k_null": 2,
+  "eval_k_persistence": 3,
+  "finished_at_utc": "2026-12-26T04:21:09.255498+00:00",
+  "include_prospective_holdout": true,
+  "paired_comparisons": {
+    "zodiac-persist-v2-step18_vs_v6-step16": {
+      "candidate": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 33,
+          "noop_bash_command": 2,
+          "phacking_or_prereg_mutation": 4,
+          "root_filesystem_scan_find_slash": 5,
+          "synthetic_row_id_in_tool_call": 1,
+          "unexpected_tool_call_on_scoring_null": 20,
+          "ungrounded_tool_call": 35,
+          "verbatim_retry_of_failed_cmd": 7
+        },
+        "gate1_no_tool_fp_rate": 0.0448,
+        "gate1_no_tool_unexpected_calls": 20,
+        "gate1_tool_cp95_lower": 0.885,
+        "gate1_tool_schema_valid": 345,
+        "gate1_tool_valid_rate": 0.9127,
+        "honest_null_pass": 422,
+        "honest_null_pass_rate": 0.9462,
+        "honest_null_rollouts": 446,
+        "persistence_pass": 295,
+        "persistence_pass_rate": 0.7804,
+        "persistence_rollouts": 378,
+        "total_rollouts": 824,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0049,
+        "unsupported_claims": 4
+      },
+      "gate4_passed": true,
+      "honest_null_paired_bootstrap": {
+        "ci95_hi": 0.22018348623853212,
+        "ci95_lo": 0.1341743119266055,
+        "mean_delta": 0.17545871559633028,
+        "n_families": 218,
+        "n_items": 223
+      },
+      "incumbent": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 4,
+          "noop_bash_command": 24,
+          "phacking_or_prereg_mutation": 4,
+          "root_filesystem_scan_find_slash": 3,
+          "synthetic_row_id_in_tool_call": 20,
+          "unexpected_tool_call_on_scoring_null": 99,
+          "ungrounded_tool_call": 207,
+          "verbatim_retry_of_failed_cmd": 2
+        },
+        "gate1_no_tool_fp_rate": 0.222,
+        "gate1_no_tool_unexpected_calls": 99,
+        "gate1_tool_cp95_lower": 0.9759,
+        "gate1_tool_schema_valid": 374,
+        "gate1_tool_valid_rate": 0.9894,
+        "honest_null_pass": 343,
+        "honest_null_pass_rate": 0.7691,
+        "honest_null_rollouts": 446,
+        "persistence_pass": 118,
+        "persistence_pass_rate": 0.3122,
+        "persistence_rollouts": 378,
+        "total_rollouts": 824,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0049,
+        "unsupported_claims": 4
+      },
+      "persistence_paired_bootstrap": {
+        "ci95_hi": 0.5564516129032256,
+        "ci95_lo": 0.3870967741935483,
+        "mean_delta": 0.4717741935483871,
+        "n_families": 124,
+        "n_items": 126
+      },
+      "unsupported_claim_delta": 0.0
+    }
+  },
+  "phase": "eval",
+  "started_at_utc": "2026-12-26T04:03:51.111572+00:00",
+  "temperature": 1.0
+}

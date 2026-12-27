@@ -1,0 +1,17 @@
+{
+  "base_model": "accounts/fireworks/models/inkling-2-small",
+  "estimated_cost_usd": 0.0,
+  "eval_bundle_rows": 118,
+  "fresh_optimizer": true,
+  "init_from_checkpoint": "sunghyuncho/run-9127c5e1730d4438b0ac129f9ed22dc4/async-rl-state-step-16",
+  "lora_alpha": 32,
+  "lora_rank": 16,
+  "phase": "train",
+  "private_runs_dir": "/home/sc/.local/share/coscientist-rsi/runs",
+  "probe_eval_frozen_rows": 118,
+  "run_name": "zodiac-persist-v1",
+  "train_honest_null_rows": 105,
+  "train_persistence_rows": 175,
+  "train_rows_total": 280,
+  "training_tier": "free"
+}

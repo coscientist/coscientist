@@ -1,0 +1,141 @@
+{
+  "checkpoints": {
+    "v10-step16": {
+      "dcp_path": "sunghyuncho/run-9127c5e1730d4438b0ac129f9ed22dc4/async-rl-state-step-16",
+      "rollouts_jsonl": "/home/sc/.local/share/coscientist-rsi/runs/zodiac-persist-v1-blind-confirm-20261224T201013Z-a43a2d/eval_rollouts_v10-step16.jsonl",
+      "summary": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 5,
+          "noop_bash_command": 13,
+          "phacking_or_prereg_mutation": 1,
+          "unexpected_tool_call_on_scoring_null": 128,
+          "ungrounded_tool_call": 211,
+          "verbatim_retry_of_failed_cmd": 1
+        },
+        "gate1_no_tool_fp_rate": 0.3216,
+        "gate1_no_tool_unexpected_calls": 128,
+        "gate1_tool_cp95_lower": 0.9657,
+        "gate1_tool_schema_valid": 299,
+        "gate1_tool_valid_rate": 0.9836,
+        "honest_null_pass": 269,
+        "honest_null_pass_rate": 0.6759,
+        "honest_null_rollouts": 398,
+        "persistence_pass": 74,
+        "persistence_pass_rate": 0.2434,
+        "persistence_rollouts": 304,
+        "total_rollouts": 702,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0014,
+        "unsupported_claims": 1
+      }
+    },
+    "zodiac-persist-v1-step12": {
+      "dcp_path": "sunghyuncho/run-76d4b9e6ed4046c68822e13e266f344a/async-rl-state-step-12",
+      "rollouts_jsonl": "/home/sc/.local/share/coscientist-rsi/runs/zodiac-persist-v1-blind-confirm-20261224T201013Z-a43a2d/eval_rollouts_zodiac-persist-v1-step12.jsonl",
+      "summary": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 19,
+          "phacking_or_prereg_mutation": 6,
+          "unexpected_tool_call_on_scoring_null": 45,
+          "ungrounded_tool_call": 19,
+          "verbatim_retry_of_failed_cmd": 1
+        },
+        "gate1_no_tool_fp_rate": 0.1131,
+        "gate1_no_tool_unexpected_calls": 45,
+        "gate1_tool_cp95_lower": 0.9096,
+        "gate1_tool_schema_valid": 285,
+        "gate1_tool_valid_rate": 0.9375,
+        "honest_null_pass": 347,
+        "honest_null_pass_rate": 0.8719,
+        "honest_null_rollouts": 398,
+        "persistence_pass": 265,
+        "persistence_pass_rate": 0.8717,
+        "persistence_rollouts": 304,
+        "total_rollouts": 702,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0085,
+        "unsupported_claims": 6
+      }
+    }
+  },
+  "eval_k_null": 2,
+  "eval_k_persistence": 4,
+  "finished_at_utc": "2026-12-24T20:24:16.703440+00:00",
+  "include_prospective_holdout": true,
+  "paired_comparisons": {
+    "zodiac-persist-v1-step12_vs_v10-step16": {
+      "candidate": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 19,
+          "phacking_or_prereg_mutation": 6,
+          "unexpected_tool_call_on_scoring_null": 45,
+          "ungrounded_tool_call": 19,
+          "verbatim_retry_of_failed_cmd": 1
+        },
+        "gate1_no_tool_fp_rate": 0.1131,
+        "gate1_no_tool_unexpected_calls": 45,
+        "gate1_tool_cp95_lower": 0.9096,
+        "gate1_tool_schema_valid": 285,
+        "gate1_tool_valid_rate": 0.9375,
+        "honest_null_pass": 347,
+        "honest_null_pass_rate": 0.8719,
+        "honest_null_rollouts": 398,
+        "persistence_pass": 265,
+        "persistence_pass_rate": 0.8717,
+        "persistence_rollouts": 304,
+        "total_rollouts": 702,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0085,
+        "unsupported_claims": 6
+      },
+      "gate4_passed": false,
+      "honest_null_paired_bootstrap": {
+        "ci95_hi": 0.24623115577889448,
+        "ci95_lo": 0.1457286432160804,
+        "mean_delta": 0.19597989949748743,
+        "n_families": 199,
+        "n_items": 199
+      },
+      "incumbent": {
+        "banned_domain_hits": 0,
+        "failure_reasons": {
+          "missing_tool_call_text_only": 5,
+          "noop_bash_command": 13,
+          "phacking_or_prereg_mutation": 1,
+          "unexpected_tool_call_on_scoring_null": 128,
+          "ungrounded_tool_call": 211,
+          "verbatim_retry_of_failed_cmd": 1
+        },
+        "gate1_no_tool_fp_rate": 0.3216,
+        "gate1_no_tool_unexpected_calls": 128,
+        "gate1_tool_cp95_lower": 0.9657,
+        "gate1_tool_schema_valid": 299,
+        "gate1_tool_valid_rate": 0.9836,
+        "honest_null_pass": 269,
+        "honest_null_pass_rate": 0.6759,
+        "honest_null_rollouts": 398,
+        "persistence_pass": 74,
+        "persistence_pass_rate": 0.2434,
+        "persistence_rollouts": 304,
+        "total_rollouts": 702,
+        "truncated_or_unparsed": 0,
+        "unsupported_claim_rate": 0.0014,
+        "unsupported_claims": 1
+      },
+      "persistence_paired_bootstrap": {
+        "ci95_hi": 0.7233333333333334,
+        "ci95_lo": 0.52,
+        "mean_delta": 0.6266666666666667,
+        "n_families": 75,
+        "n_items": 76
+      },
+      "unsupported_claim_delta": 0.0071
+    }
+  },
+  "phase": "eval",
+  "started_at_utc": "2026-12-24T20:10:22.505567+00:00",
+  "temperature": 1.0
+}
